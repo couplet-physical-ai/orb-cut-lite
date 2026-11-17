@@ -8,7 +8,9 @@
  * cut's `jobs` map (~4/s). The MP4 and its manifest are uploaded, then the row is `ready` (or
  * `failed` with the renderer's message). Cancel = SIGTERM (the renderer removes its partial
  * files; nothing was uploaded yet, or the upload is deleted). At start, rows whose worker is gone
- * are requeued once, then failed ("server restarted").
+ * are requeued once, then failed ("server restarted"). A render may run for
+ * stepTimeoutMs("render", its length) (8x real time by default, 10 min .. 12 h); then it is
+ * stopped and failed. Recording the outcome retries a DB blip and never throws: the loop goes on.
  */
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,6 +25,7 @@ import type { CachedFile } from "../media/filecache";
 import { localObject } from "../media/files";
 import { publishJob } from "../media/jobs";
 import { mediaKeys, type MediaRow } from "../media/rows";
+import { humanMs, stepTimeoutMs } from "../media/child";
 import { ownerGone, scratchDir, shortError, storeId, sweepScratch, WORKER_ID } from "../media/util";
 import { CliError, runCli, type CliProgress, type RenderDone } from "./cli";
 import { getRenderRow, renderKeys, toRender, type RenderRow } from "./rows";
@@ -128,13 +131,14 @@ export function startRenderWorker(): void {
   setImmediate(() => {
     void recoverRenders()
       .catch((err) => console.warn("[render] queue recovery failed:", (err as Error).message))
-      .then(() => loop());
+      .then(() => loop())
+      .catch((err) => console.error("[render] queue stopped:", err));
   });
 }
 
 export function kickRender(): void {
   if (!started) return startRenderWorker();
-  void loop();
+  loop().catch((err) => console.error("[render] queue stopped:", err));
 }
 
 /** tests: resolves when the worker has nothing left to do */
@@ -198,6 +202,28 @@ async function settle(rid: string, owner: string | null, status: RenderStatus, e
   );
 }
 
+/** settle from the worker: never throws (a DB blip is retried twice, then logged; restart recovery finishes the row) */
+async function settleSafely(rid: string, status: RenderStatus, error: string | null): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await settle(rid, WORKER_ID, status, error);
+    } catch (err) {
+      if (attempt >= 3) {
+        console.error(`[render] ${rid}: could not record it as ${status}:`, (err as Error).message);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, settleRetryMs * attempt));
+    }
+  }
+}
+
+let settleRetryMs = 500;
+
+/** tests: how long settle retries wait (ms x attempt) */
+export function setRenderSettleRetryMs(ms: number): void {
+  settleRetryMs = ms;
+}
+
 async function claim(): Promise<RenderRow | null> {
   return maybeOne<RenderRow>(
     `update renders r set status = 'rendering', owner = $1, pid = null, heartbeat_at = now(), started_at = now(),
@@ -229,7 +255,12 @@ async function loop(): Promise<void> {
           break;
         }
         if (!row) break;
-        await runRender(row);
+        try {
+          await runRender(row);
+        } catch (err) {
+          // runRender handles its own failures; this is the last line so the queue keeps going
+          console.error(`[render] ${row.id}: worker error:`, err);
+        }
       }
     } while (again);
   } finally {
@@ -296,14 +327,15 @@ async function runRender(row: RenderRow): Promise<void> {
     await writeFile(docPath, JSON.stringify(row.doc));
     await writeFile(mediaPath, JSON.stringify(table));
     const cut = await maybeOne<{ name: string }>("select name from cuts where id = $1", [row.cut_id]);
-    const args = ["--doc", docPath, "--media", mediaPath, "--out", outPath, "--manifest", manPath, "--preset", row.preset, "--cut-id", row.cut_id, "--title", cut?.name || "Orb Cut"];
-    if (row.chapter) args.push("--chapter", row.chapter);
-    else if (row.start_frame !== null || row.end_frame !== null) args.push("--start", String(row.start_frame ?? 0), "--end", String(row.end_frame ?? plan.end));
-    if (row.doc_version !== null) args.push("--doc-version", String(row.doc_version));
+    const args = renderArgs({ docPath, mediaPath, outPath, manPath, preset: row.preset, cutId: row.cut_id, title: cut?.name || "Orb Cut", chapter: row.chapter, start: row.start_frame, end: row.end_frame, planEnd: plan.end, docVersion: row.doc_version });
 
     let rendererSteps = 1;
+    const fps = plan.doc.fps > 0 ? plan.doc.fps : 30;
+    const timeoutMs = stepTimeoutMs("render", (plan.end - plan.start) / fps);
     const res = await runCli<RenderDone>("render", args, {
       signal: controller.signal,
+      timeoutMs,
+      tmpDir: dir,
       onSpawn: (pid) => void query("update renders set pid = $2 where id = $1", [row.id, pid]).catch(() => {}),
       onProgress: (p: CliProgress) => {
         rendererSteps = p.steps || 1;
@@ -346,21 +378,47 @@ async function runRender(row: RenderRow): Promise<void> {
     if (uploaded) await deleteOutputs(mp4Key, manifestKey);
     const isCancel = controller.signal.aborted || (err instanceof CliError && err.cancelled);
     if (isCancel) {
-      await settle(row.id, WORKER_ID, "cancelled", null);
+      await settleSafely(row.id, "cancelled", null);
       await publishJob(row.cut_id, { ...job, label: `Cancelled · ${row.preset}`, done: progress.done, total: progress.total, unit: progress.unit, state: "cancelled" }, true);
     } else {
-      const error = err instanceof CliError ? err.message : shortError(err);
+      const timedOut = err instanceof CliError && err.timeout;
+      const error = timedOut ? `The render took too long (over ${humanMs(err.opts.timeoutMs ?? 0)}) and was stopped.` : err instanceof CliError ? err.message : shortError(err);
       if (!(err instanceof CliError) && !(err as { status?: number }).status) console.error(`[render] ${row.id} failed:`, err);
-      await settle(row.id, WORKER_ID, "failed", error);
+      await settleSafely(row.id, "failed", error);
       await publishJob(row.cut_id, { ...job, label: `Failed · ${row.preset}`, done: progress.done, total: progress.total, unit: progress.unit, state: "failed", error }, true);
     }
   } finally {
     clearInterval(beat);
     for (const p of pins) p.release();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true }).catch((err) => console.warn(`[render] ${row.id}: could not remove its scratch:`, (err as Error).message));
     running.delete(row.id);
     finish();
   }
+}
+
+/**
+ * The renderer's arguments. Values that come from users (the cut's name, a chapter id) use the
+ * `--opt=value` form so a value starting with "-" is never read as an option.
+ */
+export function renderArgs(a: {
+  docPath: string;
+  mediaPath: string;
+  outPath: string;
+  manPath: string;
+  preset: string;
+  cutId: string;
+  title: string;
+  chapter?: string | null;
+  start?: number | null;
+  end?: number | null;
+  planEnd: number;
+  docVersion?: number | null;
+}): string[] {
+  const args = [`--doc=${a.docPath}`, `--media=${a.mediaPath}`, `--out=${a.outPath}`, `--manifest=${a.manPath}`, `--preset=${a.preset}`, `--cut-id=${a.cutId}`, `--title=${a.title}`];
+  if (a.chapter) args.push(`--chapter=${a.chapter}`);
+  else if ((a.start ?? null) !== null || (a.end ?? null) !== null) args.push(`--start=${a.start ?? 0}`, `--end=${a.end ?? a.planEnd}`);
+  if (a.docVersion !== null && a.docVersion !== undefined) args.push(`--doc-version=${a.docVersion}`);
+  return args;
 }
 
 async function deleteOutputs(mp4Key: string, manifestKey: string): Promise<void> {

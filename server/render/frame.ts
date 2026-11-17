@@ -99,20 +99,23 @@ export async function renderFrameJpeg(cutId: string, f: number, opts: FrameReque
         await writeFile(docPath, JSON.stringify(doc));
         await writeFile(mediaPath, JSON.stringify(table));
         try {
-          await runCli("frame", ["--doc", docPath, "--media", mediaPath, "--frame", String(f), "--out", out, "--width", String(width), "--quality", "4"], { timeoutMs: FRAME_TIMEOUT_MS });
+          await runCli("frame", ["--doc", docPath, "--media", mediaPath, "--frame", String(f), "--out", out, "--width", String(width), "--quality", "4"], { timeoutMs: FRAME_TIMEOUT_MS, tmpDir: dir });
         } catch (err) {
           if (err instanceof CliError && err.timeout) throw apiError(503, `Drawing frame ${f} took too long; try again.`, { code: "frame_timeout" });
           if (err instanceof CliError && err.opts.problems?.length) {
             throw apiError(422, "The doc is not a valid orb-cut/1 document.", { code: "invalid_doc", errors: err.opts.problems.slice(0, 50).map((p) => ({ path: p.split(":")[0] ?? "", message: p })) });
           }
-          throw apiError(500, `Frame ${f} could not be drawn: ${(err as Error).message}`, { code: "render_failed" });
+          // the renderer's message and stderr (paths, tracebacks) go to the server log only
+          const stderr = err instanceof CliError ? (err.opts.stderr ?? "").trim().slice(-2000) : "";
+          console.warn(`[frame] cut ${cutId} frame ${f} failed: ${(err as Error).message}${stderr ? `\n${stderr}` : ""}`);
+          throw apiError(500, `Frame ${f} could not be drawn.`, { code: "render_failed" });
         }
         const buf = await readFile(out);
         cache.set(cacheKey, buf);
         return buf;
       } finally {
         for (const p of pins) p.release();
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, { recursive: true, force: true }).catch((err) => console.warn("[frame] could not remove its scratch:", (err as Error).message));
       }
     }),
   );

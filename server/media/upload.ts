@@ -4,8 +4,13 @@
  * (sha256) and counting it; nothing is buffered beyond the stream's own chunks. Then the row goes
  * `processing` and the queue takes it, unless the same bytes are already in the cut (same sha256):
  * then this upload is dropped and the existing media is answered (dedupe).
+ *
+ * At most MEDIA_UPLOAD_SLOTS (default 4) bodies stream at once (each may hold a multipart part in
+ * memory with S3); one more is refused at once with 429 `busy` (Retry-After) rather than queued.
+ * The bytes declared by uploads in flight count against the free-disk check (507).
  */
 import { createHash } from "node:crypto";
+import { HTTPException } from "hono/http-exception";
 import { Readable, Transform } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { mediaKindOf, MAX_UPLOAD_BYTES, type Media } from "../../shared/protocol/media";
@@ -21,6 +26,8 @@ import { envInt, freeBytes } from "./util";
 /** limits (tests lower them) */
 export const mediaLimits = {
   maxUploadBytes: MAX_UPLOAD_BYTES,
+  /** uploads streaming at once (MEDIA_UPLOAD_SLOTS, default 4); one more gets 429 busy */
+  uploadSlots: envInt("MEDIA_UPLOAD_SLOTS", 4),
   /** keep at least this much disk free after an upload and its processing (MEDIA_MIN_FREE_BYTES, default 1 GiB) */
   minFreeBytes: envInt("MEDIA_MIN_FREE_BYTES", 1024 ** 3),
 };
@@ -76,9 +83,17 @@ export async function declareUpload(cutId: string, email: string, store: string,
   return row!;
 }
 
-/** refuse (507) when the work disk (and the filesystem store) cannot take `size` more bytes plus the reserve */
+/** uploads streaming now, and the bytes they declared (not yet on disk: counted as used) */
+const inflight = { uploads: 0, bytes: 0 };
+
+/** tests: uploads streaming now and their declared bytes */
+export function uploadsInFlight(): { uploads: number; bytes: number } {
+  return { ...inflight };
+}
+
+/** refuse (507) when the work disk (and the filesystem store) cannot take `size` more bytes, the uploads in flight and the reserve */
 async function requireDisk(size: number): Promise<void> {
-  const need = size + mediaLimits.minFreeBytes;
+  const need = size + inflight.bytes + mediaLimits.minFreeBytes;
   const dirs = [config.workDir, ...(storage().kind === "fs" ? [config.storageDir] : [])];
   for (const dir of dirs) {
     const free = await freeBytes(dir);
@@ -97,8 +112,30 @@ export async function receiveUpload(row: MediaRow, req: Request): Promise<Media>
   const len = Number(req.headers.get("content-length") ?? NaN);
   if (Number.isFinite(len) && len > declared) throw apiError(413, `The body is ${len} bytes; ${declared} were declared.`, { code: "too_large" });
   if (!req.body) throw apiError(400, "Send the file's bytes as the request body.", { code: "no_body" });
-  await requireDisk(declared);
+  if (inflight.uploads >= mediaLimits.uploadSlots) {
+    throw new HTTPException(429, {
+      message: "busy",
+      res: new Response(JSON.stringify({ detail: `The server is taking ${mediaLimits.uploadSlots} uploads right now. Try again in a few seconds.`, code: "busy" }), {
+        status: 429,
+        headers: { "content-type": "application/json; charset=utf-8", "retry-after": "5" },
+      }),
+    });
+  }
+  // take the slot before any await, so concurrent requests cannot all pass the check
+  inflight.uploads++;
+  let counted = 0;
+  try {
+    await requireDisk(declared);
+    inflight.bytes += declared;
+    counted = declared;
+    return await streamUpload(row, req, declared);
+  } finally {
+    inflight.uploads--;
+    inflight.bytes -= counted;
+  }
+}
 
+async function streamUpload(row: MediaRow, req: Request, declared: number): Promise<Media> {
   const key = mediaKeys.original(row.cut_id, row.id);
   const hash = createHash("sha256");
   let bytes = 0;

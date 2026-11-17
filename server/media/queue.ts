@@ -9,6 +9,10 @@
  * (rows of another storage are never taken, see util.storeId). At start, rows whose owner is gone
  * are requeued (3 attempts, then failed). There is no polling: an upload kicks the worker, and the
  * worker keeps going until the queue is empty. Live progress goes to the cut's `jobs` map.
+ * Every step has a timeout scaled to the media's length (child.ts `stepTimeoutMs`); a step that
+ * runs over is stopped (its whole process group) and the job fails with "took too long". Nothing
+ * here may reject unhandled: a job's failure (even of its scratch directory or of the DB) fails
+ * that job and the loop goes on.
  */
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,7 +20,8 @@ import { POSTER_MAX_BYTES } from "../../shared/protocol/media";
 import { readCutDoc } from "../collab";
 import { dbConfigured, maybeOne, query } from "../db";
 import { storage } from "../storage";
-import { runCli, type ProbeResult, type ProxyDone } from "../render/cli";
+import { CliError, runCli, type ProbeResult, type ProxyDone } from "../render/cli";
+import { humanMs, stepTimeoutMs } from "./child";
 import { localObject } from "./files";
 import { publishJob } from "./jobs";
 import { computePeaks } from "./peaks";
@@ -52,14 +57,15 @@ export function startMediaWorker(): void {
   setImmediate(() => {
     void recover()
       .catch((err) => console.warn("[media] queue recovery failed:", (err as Error).message))
-      .then(() => loop());
+      .then(() => loop())
+      .catch((err) => console.error("[media] queue stopped:", err));
   });
 }
 
 /** there is new work: run it (starts the worker when needed) */
 export function kickMedia(): void {
   if (!started) return startMediaWorker();
-  void loop();
+  loop().catch((err) => console.error("[media] queue stopped:", err));
 }
 
 /** cancel the job running on `mid` (if any) and wait for it to stop */
@@ -142,7 +148,12 @@ async function loop(): Promise<void> {
           break;
         }
         if (!row) break;
-        await runJob(row);
+        try {
+          await runJob(row);
+        } catch (err) {
+          // runJob handles its own failures; this is the last line so the queue keeps going
+          console.error(`[media] job ${row.id}: worker error:`, err);
+        }
       }
     } while (again);
   } finally {
@@ -166,8 +177,16 @@ async function runJob(row: MediaRow): Promise<void> {
       .catch(() => {});
   }, HEARTBEAT_MS);
   beat.unref();
-  const tmp = await scratchDir(`media-${row.id.slice(0, 8)}`);
+  let tmp: string | null = null;
   try {
+    // inside the try: a full or unwritable WORK_DIR (ENOSPC, EACCES) fails this job, not the process
+    try {
+      tmp = await scratchDir(`media-${row.id.slice(0, 8)}`);
+    } catch (err) {
+      console.error(`[media] job ${row.id}: no scratch directory:`, err);
+      const code = (err as NodeJS.ErrnoException).code ?? "error";
+      throw new Error(`The server's work disk is full or not writable right now (${code}). Upload the file again later.`, { cause: err });
+    }
     if (row.status === "processing") await processMedia(row, tmp, controller.signal);
     else await makeProxy(row, tmp, controller.signal);
   } catch (err) {
@@ -177,7 +196,7 @@ async function runJob(row: MediaRow): Promise<void> {
     else await proxyFailed(row, shortError(err)).catch(() => {});
   } finally {
     clearInterval(beat);
-    await rm(tmp, { recursive: true, force: true });
+    if (tmp) await rm(tmp, { recursive: true, force: true }).catch((err) => console.warn(`[media] job ${row.id}: could not remove its scratch:`, (err as Error).message));
     await query("update media set owner = null, heartbeat_at = null where id = $1 and owner = $2", [row.id, WORKER_ID]).catch(() => {});
     running.delete(row.id);
     finish();
@@ -204,9 +223,11 @@ async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Pr
     // probe
     let pr: ProbeResult;
     try {
-      pr = await runCli<ProbeResult>("probe", [src.path], { signal, timeoutMs: 120_000 });
+      pr = await runCli<ProbeResult>("probe", [src.path], { signal, timeoutMs: stepTimeoutMs("probe", null), tmpDir: tmp });
     } catch (err) {
-      return await fail(row, signal.aborted ? "cancelled" : `This file can't be read as video, audio or an image (${shortError(err, 300)}).`);
+      if (signal.aborted) return await fail(row, "cancelled");
+      if (err instanceof CliError && err.timeout) return await fail(row, `Reading this file took too long (over ${humanMs(err.opts.timeoutMs ?? 0)}); it was stopped.`);
+      return await fail(row, `This file can't be read as video, audio or an image (${shortError(err, 300)}).`);
     }
     cancelled(signal);
     const kind = pr.kind;
@@ -231,7 +252,7 @@ async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Pr
     let posterKey: string | null = null;
     try {
       const out = join(tmp, "poster.jpg");
-      await runCli("poster", [src.path, "--out", out, "--max-bytes", String(POSTER_MAX_BYTES), "--width", "480"], { signal, timeoutMs: 120_000 });
+      await runCli("poster", [src.path, `--out=${out}`, `--max-bytes=${POSTER_MAX_BYTES}`, "--width=480"], { signal, timeoutMs: stepTimeoutMs("poster", pr.duration_seconds), tmpDir: tmp });
       cancelled(signal);
       posterKey = mediaKeys.poster(row.cut_id, row.id);
       await storage().putFile(posterKey, out, { contentType: "image/jpeg" });
@@ -248,7 +269,7 @@ async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Pr
     if (kind !== "image" && pr.has_audio) {
       try {
         const out = join(tmp, "peaks.bin");
-        const p = await computePeaks(src.path, out, { signal, timeoutMs: 30 * 60_000 });
+        const p = await computePeaks(src.path, out, { signal, timeoutMs: stepTimeoutMs("peaks", pr.duration_seconds) });
         cancelled(signal);
         peaksKey = mediaKeys.peaks(row.cut_id, row.id);
         await storage().putFile(peaksKey, out, { contentType: "application/octet-stream" });
@@ -297,8 +318,11 @@ async function makeProxy(row: MediaRow, tmp: string, signal: AbortSignal): Promi
   }
   try {
     const out = join(tmp, "proxy.mp4");
-    const res = await runCli<ProxyDone>("proxy", [src.path, "--out", out], {
+    const seconds = row.duration_seconds !== null ? Number(row.duration_seconds) : row.duration_frames && row.fps ? row.duration_frames / row.fps : null;
+    const res = await runCli<ProxyDone>("proxy", [src.path, `--out=${out}`], {
       signal,
+      timeoutMs: stepTimeoutMs("proxy", seconds),
+      tmpDir: tmp,
       onProgress: (p) => void publishJob(row.cut_id, { ...job, done: p.done, total: p.total, unit: "frames", state: "running" }),
     });
     cancelled(signal);
@@ -320,7 +344,7 @@ async function makeProxy(row: MediaRow, tmp: string, signal: AbortSignal): Promi
     await publishJob(row.cut_id, { ...job, label: `Proxy ready · ${row.name}`, done: res.frames, total: res.frames, unit: "frames", state: "done" });
   } catch (err) {
     if (signal.aborted) return;
-    await proxyFailed(row, shortError(err));
+    await proxyFailed(row, err instanceof CliError && err.timeout ? `Making the edit proxy took too long (over ${humanMs(err.opts.timeoutMs ?? 0)}); it was stopped.` : shortError(err));
   } finally {
     src.release();
   }

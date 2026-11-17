@@ -3,10 +3,10 @@
  * the ffmpeg binary, free disk space, this process's worker identity and the storage identity
  * that partitions job rows (see migrations/0003_media.sql).
  */
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, statfs } from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { config } from "../config";
 import { storage } from "../storage";
 import { workPaths } from "../workdir";
@@ -130,6 +130,13 @@ export function envInt(name: string, dflt: number): number {
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
 
+/** a positive number from the environment (fractions allowed), else the default */
+export function envNum(name: string, dflt: number): number {
+  const raw = process.env[name]?.trim();
+  const v = raw ? Number(raw) : NaN;
+  return Number.isFinite(v) && v > 0 ? v : dflt;
+}
+
 // ---------------------------------------------------------------- scratch directories
 
 /** true when a process with this pid exists (any user) */
@@ -148,29 +155,62 @@ export function scratchRoot(): string {
   return workPaths().tmp;
 }
 
+/** scratch directory names this process made (a container restarts with the same pid: the rest is a dead boot's) */
+const madeHere = new Set<string>();
+
 /** a fresh scratch directory for one job (remove it when the job ends) */
 export async function scratchDir(what: string): Promise<string> {
   await mkdir(scratchRoot(), { recursive: true });
-  return mkdtemp(join(scratchRoot(), `${process.pid}-${what}-`));
+  const dir = await mkdtemp(join(scratchRoot(), `${process.pid}-${what}-`));
+  madeHere.add(basename(dir));
+  return dir;
+}
+
+/**
+ * WORK_DIR/pytmp: the TMPDIR of child processes (Python's tempfile, ffmpeg) that are not given a
+ * job's scratch directory, one directory per server process (`pytmp/<pid>`). Nothing a child
+ * writes to a temp file lands in the system temp dir.
+ */
+export function pyTmpRoot(): string {
+  return join(workPaths().root, "pytmp");
+}
+
+let pyTmp: string | null = null;
+
+/** this process's `pytmp/<pid>`: created (and wiped: an earlier boot with this pid left it) on first use */
+export function processTmpDir(): string {
+  if (pyTmp && existsSync(pyTmp)) return pyTmp;
+  const dir = join(pyTmpRoot(), String(process.pid));
+  if (!pyTmp) rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  pyTmp = dir;
+  return dir;
 }
 
 let swept = false;
 
-/** once per process: remove scratch directories left by processes that are gone (a crash, a kill) */
+/**
+ * Once per process (the workers' start): remove scratch directories and `pytmp/<pid>` directories
+ * left by processes that are gone (a crash, a kill, an earlier boot of this pid).
+ */
 export async function sweepScratch(): Promise<void> {
   if (swept) return;
   swept = true;
-  let names: string[];
-  try {
-    names = await readdir(scratchRoot());
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    const pid = Number(name.split("-")[0]);
-    if (pid === process.pid || pidAlive(pid)) continue;
-    await rm(join(scratchRoot(), name), { recursive: true, force: true }).catch(() => {});
-  }
+  const sweep = async (root: string, keep: (name: string, pid: number) => boolean) => {
+    let names: string[];
+    try {
+      names = await readdir(root);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const pid = Number(name.split("-")[0]);
+      if (keep(name, pid)) continue;
+      await rm(join(root, name), { recursive: true, force: true }).catch(() => {});
+    }
+  };
+  await sweep(scratchRoot(), (name, pid) => (pid === process.pid ? madeHere.has(name) : pidAlive(pid)));
+  await sweep(pyTmpRoot(), (_name, pid) => (pid === process.pid ? pyTmp !== null : pidAlive(pid)));
 }
 
 // ---------------------------------------------------------------- identities

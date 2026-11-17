@@ -3,8 +3,8 @@
  * input seek to the frame, scaled to a height or a width (even), full-range JFIF like the
  * renderer's frames so browsers show the colours the MP4 has.
  */
-import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
+import { killGroup, spawnChild } from "./child";
 import { ffmpegBin } from "./util";
 
 export interface GrabOptions {
@@ -20,10 +20,10 @@ export interface GrabOptions {
 
 function run(args: string[], timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(ffmpegBin(), args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawnChild(ffmpegBin(), args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
-    child.stderr.on("data", (d: Buffer) => (stderr = (stderr + d.toString("utf8")).slice(-4096)));
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stderr!.on("data", (d: Buffer) => (stderr = (stderr + d.toString("utf8")).slice(-4096)));
+    const timer = setTimeout(() => killGroup(child.pid), timeoutMs);
     child.on("error", (err) => {
       clearTimeout(timer);
       reject(new Error(`ffmpeg could not start: ${err.message}`));
