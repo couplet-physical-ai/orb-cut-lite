@@ -1,7 +1,7 @@
 <script lang="ts">
   /**
-   * /settings/keys: personal API keys (create, see the secret once, revoke) and how to connect phi
-   * or Claude Code to /mcp with one.
+   * /settings/keys: personal API keys (create, see the secret once, revoke), how to connect phi
+   * or Claude Code to /mcp with one, and how to install the `ocl` command line that signs in with one.
    */
   import { onMount } from "svelte";
   import type { ApiKey, CreateApiKeyResponse } from "../../shared/protocol";
@@ -73,6 +73,9 @@
   const snippet = $derived(snippets.find((s) => s.id === tab) ?? snippets[0]);
   const live = $derived((keys ?? []).filter((k) => !k.revoked_at));
   const revoked = $derived((keys ?? []).filter((k) => k.revoked_at));
+  // the installer is served by this server (public: /install.sh), so a local `ocl serve` shows its own
+  const installCmd = `curl -fsSL ${location.origin}/install.sh | sh`;
+  const installSteps = `${installCmd}\nocl login`;
 </script>
 
 <div class="page">
@@ -167,6 +170,22 @@
         <span class="cc"><CopyButton text={snippet.code} /></span>
       </div>
       <p class="faint small">{snippet.note}</p>
+    </section>
+
+    <section class="block" aria-labelledby="cli">
+      <h2 id="cli" class="h2">Command line</h2>
+      <p class="muted small">
+        <code>ocl</code> signs in with a key from this page, then lists cuts, uploads, edits, asks the agent and exports from your terminal.
+        <code>ocl serve</code> runs the whole editor on your own machine.
+      </p>
+      <div class="code">
+        <pre><code>{installSteps}</code></pre>
+        <span class="cc"><CopyButton text={installCmd} /></span>
+      </div>
+      <p class="faint small">
+        On a Mac with Homebrew it installs the <code>orb-cut-lite</code> formula and needs <code>gh</code> signed in (the release is private).
+        Elsewhere it unpacks into <code>~/.local</code>. <code>ocl mcp</code> prints the agent setup above with your key.
+      </p>
     </section>
   </main>
 </div>

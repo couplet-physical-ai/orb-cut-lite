@@ -2,11 +2,12 @@
  * The built SPA (dist/web, `vite build`) with history fallback: a path that is a file is served
  * as that file (hashed /assets/* cached forever), any other extension-less path gets index.html
  * so the client router handles /c/:id, /w/:rid, /settings/keys. Plus the public /preview card
- * for the app catalog's screenshotter (no data, no SSO, framable).
+ * for the app catalog's screenshotter (no data, no SSO, framable) and the public CLI installer
+ * /install.sh.
  */
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import { extname, resolve, sep } from "node:path";
+import { dirname, extname, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { Context } from "hono";
 import { config } from "./config";
@@ -49,7 +50,7 @@ async function fileResponse(path: string, method: string, cache: string): Promis
   }
 }
 
-/** GET/HEAD handler for everything that is not /api, /collab, /mcp, /preview */
+/** GET/HEAD handler for everything that is not /api, /collab, /mcp, /preview (incl. /install.sh) */
 export async function serveSpa(c: Context): Promise<Response> {
   const root = resolve(config.webDir);
   let pathname: string;
@@ -59,16 +60,34 @@ export async function serveSpa(c: Context): Promise<Response> {
     return c.text("Bad path", 400);
   }
   if (pathname.includes("\0")) return c.text("Bad path", 400);
+  if (pathname === "/install.sh") return installScript(c);
   const file = resolve(root, `.${pathname}`);
   if (file !== root && !file.startsWith(root + sep)) return c.text("Not found", 404);
   if (pathname !== "/") {
     const immutable = pathname.startsWith("/assets/");
     const r = await fileResponse(file, c.req.method, immutable ? "public, max-age=31536000, immutable" : "no-cache");
+    // the install-only service worker (web/public/pwa/sw.js) controls the whole app
+    if (r && pathname === "/pwa/sw.js") r.headers.set("service-worker-allowed", "/");
     if (r) return r;
     if (extname(pathname)) return c.text("Not found", 404);
   }
   const index = await fileResponse(resolve(root, "index.html"), c.req.method, "no-cache");
   return index ?? c.text("The web app is not built (run `npm run build`).", 503);
+}
+
+/**
+ * GET/HEAD /install.sh: the CLI installer, `curl -fsSL <app>/install.sh | sh`. Public (no data):
+ * app-manifest.yml lists it under allow_paths_unauthenticated. It is scripts/install.sh of this
+ * checkout or installed package, found next to the built web app (<root>/dist/web ->
+ * <root>/scripts/install.sh).
+ */
+async function installScript(c: Context): Promise<Response> {
+  const file = resolve(dirname(dirname(resolve(config.webDir))), "scripts", "install.sh");
+  const r = await fileResponse(file, c.req.method, "no-cache");
+  if (!r) return c.text("echo 'orb-cut-lite: this server has no installer' >&2; exit 1\n", 404);
+  // text, so a browser shows it instead of downloading it; `sh` doesn't care
+  r.headers.set("content-type", "text/plain; charset=utf-8");
+  return r;
 }
 
 /** GET /preview: a static card, no data, no SSO */

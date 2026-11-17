@@ -36,9 +36,14 @@ auth:
   enabled: true
   api_auth: both
   # /api/health and /preview are public by default; the OpenAPI document is public too
-  # (FluxBots and the catalog read it without a session). The app answers all three anonymously.
+  # (FluxBots and the catalog read it without a session). So are the CLI installer
+  # (`curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh` has no session) and the
+  # PWA files (browsers fetch the web app manifest and its icons without cookies). None of them
+  # carries data, and the app answers all of them anonymously.
   allow_paths_unauthenticated:
     - /api/openapi.json
+    - /install.sh
+    - /pwa/*
 api:
   openapi_path: /api/openapi.json
   gateway: contributors

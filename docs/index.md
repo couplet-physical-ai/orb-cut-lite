@@ -55,6 +55,31 @@ Below it is the bay:
 
 **Versions** and **Agent** open a drawer on the right; drag its edge to resize it.
 
+## Install the command line and the app
+
+`ocl` (also `orb-cut-lite`) does from a terminal what the editor does: list cuts, upload media,
+apply edit operations, ask the agent, export MP4s and frames. `ocl serve` runs the whole editor on
+your own machine. On the Exowatt network or VPN:
+
+```sh
+curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
+ocl login        # paste a personal key from Settings > Keys
+ocl ls
+```
+
+- On a Mac with Homebrew the installer taps `exowatt-exodyne/orb` and installs the
+  `orb-cut-lite` formula (Node, ffmpeg, Python and Pillow come with it). The release is private,
+  so `gh` must be signed in (`gh auth login`). By hand:
+  `HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-exodyne/orb/orb-cut-lite`.
+- Elsewhere it unpacks the release into `~/.local/share/orb-cut-lite`, links `~/.local/bin/ocl`
+  and tells you which of Node 22.12+, ffmpeg and Python 3.11+ to install.
+- Re-run it to upgrade; `... | sh -s -- --uninstall` removes it (your settings and media stay).
+- The editor installs as an app too: **Install** in Chrome's or Edge's address bar, or Safari's
+  **File > Add to Dock**. It is the same editor in its own window, always online.
+
+The commands, `ocl serve` (native PostgreSQL, never Docker) and the files it writes are in the
+[CLI README](https://github.com/Exowatt-Labs/orb-cut-lite/blob/main/cli/README.md).
+
 ## Relation to Orb Studio
 
 Orb Cut Lite is built from the Orb Studio Cut editor (`Exowatt-ExoDyne/orb`, pinned commit
