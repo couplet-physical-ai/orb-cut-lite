@@ -399,17 +399,59 @@ export function appendLog(ydoc: Y.Doc, entry: Omit<LogEntry, "id" | "at"> & Part
   return full;
 }
 
-export function readLog(ydoc: Y.Doc): LogEntry[] {
-  return cutTypes(ydoc)
-    .log.toArray()
-    .map(fromYMap)
-    .filter((x): x is Fields => !!x) as unknown as LogEntry[];
+// Readers never trust the shape of what they read: a client could have written anything into the
+// log (the server rewrites what it can, server/collab.ts) and an older doc may hold junk. Strings
+// are coerced (`{text: 123}` reads as "123"), entries without an id are dropped, and a repeated id
+// keeps its first entry (keyed lists in the web would otherwise throw).
+
+/** a string field: strings as they are, numbers/booleans as text, anything else `dflt` */
+function text(v: unknown, dflt = ""): string {
+  return typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : dflt;
 }
 
-/** the newest log entry, or null */
+function optText(v: unknown): string | null {
+  return typeof v === "string" ? v : typeof v === "number" ? String(v) : null;
+}
+
+function entryKey(v: unknown): string | null {
+  return typeof v === "string" && v ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : null;
+}
+
+/** one stored log entry as a well-formed `LogEntry`, or null when it is not one */
+export function normalizeLogEntry(raw: unknown): LogEntry | null {
+  const o = raw instanceof Y.Map ? (raw.toJSON() as Fields) : raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Fields) : null;
+  if (!o) return null;
+  const id = entryKey(o.id);
+  if (!id) return null;
+  const out: LogEntry = { id, by: text(o.by), name: text(o.name), summary: text(o.summary), at: num(o.at, 0), kind: o.kind === "agent" ? "agent" : "human" };
+  if ("on_behalf_of" in o) out.on_behalf_of = optText(o.on_behalf_of);
+  if ("run_id" in o) out.run_id = optText(o.run_id);
+  return out;
+}
+
+function dedupe<T extends { id: string }>(list: readonly (T | null)[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const x of list)
+    if (x && !seen.has(x.id)) {
+      seen.add(x.id);
+      out.push(x);
+    }
+  return out;
+}
+
+export function readLog(ydoc: Y.Doc): LogEntry[] {
+  return dedupe(cutTypes(ydoc).log.toArray().map(normalizeLogEntry));
+}
+
+/** the newest well-formed log entry, or null */
 export function lastLog(ydoc: Y.Doc): LogEntry | null {
   const log = cutTypes(ydoc).log;
-  return log.length ? (fromYMap(log.get(log.length - 1)) as unknown as LogEntry | null) : null;
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = normalizeLogEntry(log.get(i));
+    if (e) return e;
+  }
+  return null;
 }
 
 /**
@@ -463,11 +505,32 @@ export function updateChat(ydoc: Y.Doc, id: string, patch: Partial<Omit<ChatMess
   return false;
 }
 
+const CHAT_ROLES = new Set(["user", "agent", "tool"]);
+const CHAT_STATUSES = new Set(["pending", "streaming", "done", "error"]);
+
+/** one stored chat message as a well-formed `ChatMessage` (strings coerced), or null when it is not one */
+export function normalizeChatMessage(raw: unknown): ChatMessage | null {
+  const o = fromYMap(raw);
+  if (!o || Array.isArray(o)) return null;
+  const id = entryKey(o.id);
+  if (!id || !CHAT_ROLES.has(o.role as string)) return null;
+  const out: ChatMessage = {
+    id,
+    role: o.role as ChatMessage["role"],
+    by: text(o.by),
+    name: text(o.name),
+    text: text(o.text),
+    at: num(o.at, 0),
+    run_id: optText(o.run_id),
+    status: CHAT_STATUSES.has(o.status as string) ? (o.status as ChatMessage["status"]) : "done",
+  };
+  if ("tool" in o) out.tool = optText(o.tool);
+  if ("data" in o) out.data = o.data && typeof o.data === "object" && !Array.isArray(o.data) ? (o.data as Record<string, unknown>) : null;
+  return out;
+}
+
 export function readChat(ydoc: Y.Doc): ChatMessage[] {
-  return cutTypes(ydoc)
-    .chat.toArray()
-    .map(fromYMap)
-    .filter((x): x is Fields => !!x) as unknown as ChatMessage[];
+  return dedupe(cutTypes(ydoc).chat.toArray().map(normalizeChatMessage));
 }
 
 export function setJob(ydoc: Y.Doc, job: JobState, origin: unknown = null): void {
@@ -478,9 +541,23 @@ export function deleteJob(ydoc: Y.Doc, id: string, origin: unknown = null): void
   ydoc.transact(() => cutTypes(ydoc).jobs.delete(id), origin);
 }
 
+const JOB_KINDS = new Set(["render", "media", "agent"]);
+const JOB_STATES = new Set(["queued", "running", "done", "failed", "cancelled"]);
+
+/** a `jobs` value as a well-formed `JobState` (the map key is its id), or null */
+export function normalizeJob(key: string, raw: unknown): JobState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw instanceof Y.AbstractType) return null;
+  const o = cloneJson(raw as Fields);
+  if (!JOB_KINDS.has(o.kind as string) || !JOB_STATES.has(o.state as string)) return null;
+  return { ...o, id: key, kind: o.kind, label: text(o.label), done: num(o.done, 0), total: num(o.total, 0), state: o.state, at: num(o.at, 0) } as JobState;
+}
+
 export function readJobs(ydoc: Y.Doc): JobState[] {
   const out: JobState[] = [];
-  for (const [, v] of cutTypes(ydoc).jobs.entries()) if (v && typeof v === "object") out.push(cloneJson(v as JobState));
+  for (const [k, v] of cutTypes(ydoc).jobs.entries()) {
+    const j = normalizeJob(k, v);
+    if (j) out.push(j);
+  }
   return out.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
 }
 

@@ -13,7 +13,9 @@
  *   `tool` message per tool call ("Trimmed “Intro” to 8 s");
  * - edits through server/agent/ops.ts + edit.ts: the shared model's edit functions, validated,
  *   one transaction and one log entry per batch, attributed to the agent on behalf of the asker;
- * - is bounded: AGENT_LIMITS steps, wall clock and tokens; cancel aborts the model stream.
+ * - is bounded: AGENT_LIMITS steps, wall clock and tokens; cancel aborts the model stream; one
+ *   person has at most `RUNS_PER_PERSON` (3) runs queued or running on the server (429
+ *   `too_many_runs`); `edit` and `render` re-check the asker's role before acting.
  * The run row keeps pre/post docs, the ops of every write (for revert), the transcript (no
  * images, no secrets) and token usage.
  */
@@ -30,7 +32,7 @@ import * as yd from "../../shared/ydoc";
 import { cutAccess } from "../access";
 import type { Caller } from "../auth";
 import { appendChat, logEntryFor, presenceOf, readCutDoc, readCutYDoc, setServerPresence, updateChat, withCutDoc, SYSTEM_ORIGIN, type ServerOrigin } from "../collab";
-import { maybeOne } from "../db";
+import { maybeOne, query } from "../db";
 import { apiError } from "../http";
 import { services } from "../services";
 import { commitOps, mediaContext } from "./edit";
@@ -211,10 +213,16 @@ export interface StartRunInput {
   via?: "app" | "mcp";
 }
 
+/** runs one person may have queued or running at once, over every cut (the LLM budget is shared) */
+export const RUNS_PER_PERSON = 3;
+
 export async function startRun(p: StartRunInput): Promise<AgentRun> {
   const prompt = p.prompt.trim();
   if (!prompt) throw apiError(400, "prompt: say what you'd like the agent to do.", { code: "bad_request" });
   if (prompt.length > AGENT_LIMITS.maxPromptChars) throw apiError(400, `prompt: at most ${AGENT_LIMITS.maxPromptChars} characters.`, { code: "bad_request" });
+  const [open] = await query<{ n: number }>("select count(*)::int as n from agent_runs where by_email = $1 and status in ('queued', 'running')", [p.caller.email.toLowerCase()]);
+  if ((open?.n ?? 0) >= RUNS_PER_PERSON)
+    throw apiError(429, `You already have ${open!.n} agent requests waiting or running; let one finish (or stop it) and ask again.`, { code: "too_many_runs" });
   const row = await insertRun({ cutId: p.cutId, by: { email: p.caller.email, name: p.caller.name, picture: p.caller.picture }, prompt, model: p.model, canEdit: roleCanEdit(p.role), via: p.via ?? "app" });
   await appendChat(p.cutId, { role: "user", by: p.caller.email.toLowerCase(), name: p.caller.name, text: prompt, run_id: row.id, status: "done", ...(p.via === "mcp" ? { data: { via: "mcp" } } : {}) }).catch((err) =>
     console.warn(`[agent] chat append failed for run ${row.id}:`, (err as Error).message),
@@ -767,6 +775,12 @@ class AgentRunner {
     if (input.start !== undefined) req.start = toFrames(input.start as string | number, doc.fps, "start");
     if (input.end !== undefined) req.end = toFrames(input.end as string | number, doc.fps, "end");
     return this.step<ToolOutput>("render", `Starting a ${preset} render…`, async () => {
+      // the asker's role now (it may have changed since they asked), like `edit`
+      const access = await cutAccess(this.cutId, this.asker.email);
+      if (!access || !roleCanEdit(access.role)) {
+        this.canEdit = false;
+        return { text: "Can't render: the asker is no longer an editor", status: "error", out: { content: `${this.asker.name} can no longer edit this cut, so no render was started.`, isError: true } };
+      }
       const r = await services.startRender(this.cutId, this.asker.email, req);
       return { text: `Started a ${preset} render`, data: { render_id: r.id }, out: { content: `Render ${r.id} is ${r.status}; it runs in the background and appears in the cut's renders (watch page ${r.watch_url}).` } };
     });

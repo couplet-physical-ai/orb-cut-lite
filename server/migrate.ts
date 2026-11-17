@@ -32,6 +32,9 @@ export async function migrate(opts: { dir?: string; log?: (msg: string) => void 
   const client = await getPool().connect();
   const result: MigrateResult = { applied: [], skipped: [] };
   try {
+    // the pool's 30 s statement_timeout (server/db.ts) is for app queries: waiting for another
+    // runner's lock or a long DDL must not fail a migration
+    await client.query("set statement_timeout = 0");
     await client.query("select pg_advisory_lock($1)", [LOCK_KEY]);
     await client.query(`create table if not exists schema_migrations (
       name text primary key,
@@ -60,6 +63,8 @@ export async function migrate(opts: { dir?: string; log?: (msg: string) => void 
     return result;
   } finally {
     await client.query("select pg_advisory_unlock($1)", [LOCK_KEY]).catch(() => {});
+    // back to the pool's default before the connection is reused
+    await client.query("reset statement_timeout").catch(() => {});
     client.release();
   }
 }

@@ -44,7 +44,8 @@ Everyone in the cut sees new media appear and its progress live.
 
 **Generators**: below the media, editors can drag a **Title**, **Lower third**, **Caption** or
 **Solid color** to the timeline. Edit the text, alignment and style in the **Generator**
-inspector.
+inspector. A lower third has a dark box behind its text; a centred or top title has none (a soft
+shadow) unless you give it a background colour. Exports draw titles exactly like the viewer.
 
 There is no button to delete media from the bin yet. An owner or editor can do it through the
 API (`DELETE /api/media/<id>`, see [REST API](api.md#media)); it refuses while clips use the media.
@@ -84,12 +85,14 @@ cut that is deleted) sees "Your access was removed" or "This cut was deleted".
 **Share** in the top bar.
 
 - **Add people by name or email**: suggestions come from people who have used Orb Cut Lite and
-  from the Exowatt people directory. Pick **Can edit** or **Can view**, then **Add**. Only
+  from the Exowatt people directory; before you type, the people you already share cuts with come
+  first, then other recent users. Pick **Can edit** or **Can view**, then **Add**. Only
   Exowatt addresses can be added. Owners and editors can add people; editors can only add new
   people, not change existing ones.
 - **People with access**: the owner changes anyone's role with the menu next to their name
   (**Can edit**, **Can view**, **Make owner**, **Remove**). Other members see a menu next to their
-  own name only, with **Leave**.
+  own name only, with **Leave**. A viewer on a cut anyone at Exowatt can edit cannot leave (that
+  would make them an editor); the owner can remove them.
 - **Make owner** hands the cut over after a confirmation: they become the owner and manage
   sharing; you become an editor. There is always exactly one owner.
 - **General access** (owner only):

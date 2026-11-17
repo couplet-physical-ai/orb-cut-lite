@@ -55,9 +55,12 @@ npm run dev        # server on :8000 (tsx watch) + Vite on :5173, proxying /api,
 open "http://127.0.0.1:5173/?as=alice@exowatt.com"
 ```
 
-Outside production (`NODE_ENV != production`) `?as=<email>` in the page URL, or an `x-dev-user`
-header, acts as anyone, so two tabs can be two people (`?as=bob@exowatt.com`). `DEV_USER_EMAIL`
-sets the default identity. Without `S3_*` variables, files go under `STORAGE_DIR` (default
+With `NODE_ENV=development` (`npm run dev` and `ocl serve` set it; vitest runs with `test`)
+`?as=<email>` in the page URL, or an `x-dev-user` header, acts as anyone, so two tabs can be two
+people (`?as=bob@exowatt.com`). `DEV_USER_EMAIL` sets the default identity. With `NODE_ENV` unset
+or anything else the dev identities are off. Browser writes must come from the app's own origin
+(the Vite dev server's loopback origin is accepted in development), JSON bodies need
+`content-type: application/json`; see the Operations page's security rules. Without `S3_*` variables, files go under `STORAGE_DIR` (default
 `./storage`); job scratch and caches under `WORK_DIR` (default `$TMPDIR/orb-cut-lite` outside
 production). Without `ANTHROPIC_BASE_URL` /
 `ANTHROPIC_API_KEY` (or `LLM_GATEWAY_URL` / `LLM_API_KEY`) the agent fails with a gateway error.
@@ -68,7 +71,8 @@ controller. Browser checks go through the headless second Copper instance only
 (`SEARCH_PROBE=headless SEARCH_MCP_PORT=4193 copper open|shot|eval|tabs`); there are no
 Playwright suites.
 
-Production-like run: `npm run build && PORT=8000 npm start` (migrations run on start).
+Production-like run: `npm run build && PORT=8000 npm start` (migrations run on start; add
+`NODE_ENV=development` to keep the dev identities).
 
 ## Scripts and tests
 

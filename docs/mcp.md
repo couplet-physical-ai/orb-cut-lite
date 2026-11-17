@@ -12,7 +12,8 @@ Open <https://orb-cut-lite.apps.exowatt.com/settings/keys> (**Keys** in the head
 1. Under **New key**, name it after what will use it ("phi on my laptop") and click
    **Create key**.
 2. Copy the key (`ocl_…`) now. It is shown once: "You won't be able to see it again."
-3. **Revoke** a key there when you no longer need it; anything using it stops working at once.
+3. **Revoke** a key there when you no longer need it; anything using it stops working at once,
+   including live connections it has open.
 
 A key acts as you everywhere (`/api`, `/collab`, `/mcp`), sent as `Authorization: Bearer ocl_…`.
 Treat it like a password. Keys are created and revoked only while signed in through SSO (a key
@@ -57,7 +58,8 @@ claude mcp add --transport http orb-cut-lite https://orb-cut-lite.apps.exowatt.c
 Then ask your agent something like "list my Orb Cut Lite cuts" to check it works.
 
 The server is stateless Streamable HTTP: it answers `POST /mcp` with JSON and has no sessions
-(`GET` answers 405).
+(`GET` answers 405). Request bodies are capped at 9 MB. Calls from a browser page on another site
+are refused (403 `cross_site`); MCP clients send no `Origin` and are not affected.
 
 ## Tools
 
@@ -134,3 +136,5 @@ Run it with `dry_run: true` first to see what it would do, then again without it
   lists yours.
 - "Nothing was written. Fix these and try again: …": a `cut_edit` batch failed validation.
 - HTTP 401 from `/mcp`: the key is missing, mistyped or revoked.
+- `cut_ask_agent` failing with "You already have 3 agent requests waiting or running": each person
+  can have three at once (on any cut); wait for one to finish or cancel one.

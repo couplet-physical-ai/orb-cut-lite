@@ -40,13 +40,19 @@ const path = (k: string, dflt: string) => {
   return isAbsolute(v) ? v : resolve(ROOT, v);
 };
 
-const nodeEnv = str("NODE_ENV", "development");
+/** "" when unset: an unset or misspelt NODE_ENV is NOT development (dev identities stay off) */
+const nodeEnv = str("NODE_ENV");
+/** "true", "1", "yes", "on" (any case) */
+const flag = (k: string): boolean => ["true", "1", "yes", "on"].includes(str(k).toLowerCase());
 
 export const config = {
   nodeEnv,
   production: nodeEnv === "production",
-  /** dev overrides (`?as=`, `x-dev-user`, DEV_USER_EMAIL) are honoured only outside production */
-  devAuth: nodeEnv !== "production",
+  /**
+   * dev overrides (`?as=`, `x-dev-user`, DEV_USER_EMAIL, loopback page origins) are honoured only
+   * when NODE_ENV is exactly `development` or `test`; unset or anything else fails closed
+   */
+  devAuth: nodeEnv === "development" || nodeEnv === "test",
   host: str("HOST", "0.0.0.0"),
   port: int("PORT", 8000),
   baseUrl: str("APP_BASE_URL", ""),
@@ -71,7 +77,7 @@ export const config = {
     audiences: list("EXOWATT_AUTH_AUDIENCE"),
     allowedDomains: list("EXOWATT_AUTH_ALLOWED_EMAIL_DOMAINS").length ? list("EXOWATT_AUTH_ALLOWED_EMAIL_DOMAINS").map((d) => d.toLowerCase()) : ["exowatt.com"],
     /** trust X-Auth-Request-Email without a Bearer (only behind an edge that strips client copies) */
-    trustHeadersWithoutJwt: str("EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT") === "true",
+    trustHeadersWithoutJwt: flag("EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT"),
     devUserEmail: str("DEV_USER_EMAIL"),
   },
 

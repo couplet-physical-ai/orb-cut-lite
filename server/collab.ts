@@ -2,6 +2,10 @@
  * Live collaboration: Hocuspocus on the app's own HTTP server at `/collab` (ws, noServer
  * upgrade), one Y.Doc per cut (document name `cut:<uuid>`, layout in shared/ydoc.ts).
  *
+ * - Origin: a browser upgrade from another site (`Origin` not this app's host, or `Sec-Fetch-Site`
+ *   other than same-origin/none; server/http.ts `crossSiteReason`) gets a 403 before anything
+ *   else: the SSO cookie of *.apps.exowatt.com must not let a sibling app open someone's cuts.
+ *   Upgrades without an Origin (CLI, scripts) are not browsers and pass.
  * - Auth: the upgrade request is resolved like any HTTP request (SSO headers, `ocl_` keys,
  *   `?as=` in dev); unauthenticated upgrades get a 401 before the socket opens. `onAuthenticate`
  *   checks the caller's role on the cut (viewers are read-only) and refuses any document that is
@@ -17,7 +21,19 @@
  * - Awareness: a browser can only speak for itself: `user` is rewritten to the connection's
  *   signed-in identity (`kind: "human"`), agent fields are dropped, and clientIDs owned by someone
  *   else's connection or by the server (`SERVER_CLIENT_ID_MIN`+) are ignored. Agents appear through
- *   `setServerPresence` only.
+ *   `setServerPresence` only. One connection speaks for at most `AWARENESS_LIMITS.clientsPerConnection`
+ *   (4) clientIDs, and a state over `AWARENESS_LIMITS.stateBytes` (4096 bytes of JSON) is dropped.
+ * - Server-owned parts: `chat`, `jobs` and `info` are written by the server only. A client
+ *   transaction that touches them is undone at once (a Y.UndoManager scoped to those parts, run as
+ *   the system) and that connection is closed with `SERVER_OWNED_CLOSE` (1008, reconnectable: a
+ *   browser re-sending server updates a crash lost looks exactly like this, and converges on
+ *   reconnect); after `SERVER_OWNED_LIMIT.strikes` (3) such writes in `windowMs` (10 min) the
+ *   person is shut out of that cut for the rest of the window (4403). Activity-log entries a
+ *   connection adds are rewritten to its own identity (`by`, `name`, `kind: "human"`, no agent
+ *   fields), non-entries it adds are removed, edits to existing entries are undone, and the log is
+ *   trimmed to `LOG_CAP`.
+ * - Keys: revoking an `ocl_` key closes every live connection it opened (`closeKeyConnections`,
+ *   4403).
  * - Validation: after a client transaction that touched the timeline the server re-reads the doc;
  *   if field-level merging left it invalid, the deterministic repair (`repairCutDoc`) is written
  *   by the server only when no client is the repair leader (the lowest awareness clientID belongs
@@ -72,6 +88,7 @@ import {
   COLLAB_CLOSE,
   COLLAB_LIMITS,
   COLLAB_PATH,
+  LOG_CAP,
   SERVER_CLIENT_ID_MIN,
   cutDocName,
   parseCutDocName,
@@ -86,7 +103,7 @@ import { cutAccess } from "./access";
 import { resolveCaller, type Caller } from "./auth";
 import { config } from "./config";
 import { maybeOne, query } from "./db";
-import { apiError } from "./http";
+import { apiError, crossSiteReason } from "./http";
 
 /** who a server-side write is attributed to (log entries, transaction context) */
 export interface ServerOrigin {
@@ -154,6 +171,25 @@ export function setCollabTuning(patch: Partial<typeof collabTuning>): void {
 
 /** module state that a shutdown resets */
 let shuttingDown = false;
+/** set by `closeCollab({final: true})`: the process is exiting; nothing reopens the live layer */
+let closedForGood = false;
+
+/** awareness limits per client connection (M3: a viewer could otherwise flood every client) */
+export const AWARENESS_LIMITS = {
+  /** clientIDs one connection may speak for (a browser tab uses one) */
+  clientsPerConnection: 4,
+  /** bytes of one state's JSON */
+  stateBytes: 4096,
+};
+
+/** a client wrote to `chat`, `jobs` or `info`: undone, socket closed (1008: the client may reconnect) */
+export const SERVER_OWNED_CLOSE: CloseSpec = { code: 1008, reason: "Only the server writes the chat, jobs and cut info; that change was undone." };
+/** the same person did it again and again: shut out of the cut for the rest of the window */
+export const SERVER_OWNED_LOCKOUT: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "Too many changes to parts of this cut only the server writes; try again in a few minutes." };
+/** how many server-owned writes per person and cut before the lockout, and over what window */
+export const SERVER_OWNED_LIMIT = { strikes: 3, windowMs: 10 * 60_000 };
+/** a revoked personal key's connections */
+export const KEY_REVOKED_CLOSE: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "The personal key this connection used was revoked." };
 
 // ---------------------------------------------------------------- persistence
 
@@ -487,6 +523,62 @@ export function closeCutConnections(cutId: string, why: CloseSpec = COLLAB_CLOSE
   return conns.length;
 }
 
+/** keys revoked while this process runs: a connection still authenticating with one is refused too */
+const revokedKeys = new Set<string>();
+
+function keyRevoked(user: Caller | undefined): boolean {
+  return !!user?.keyId && revokedKeys.has(user.keyId);
+}
+
+/**
+ * A personal key was revoked: close every live connection it opened (on every cut) with
+ * `KEY_REVOKED_CLOSE` (4403, no reconnect). Returns how many were closed.
+ */
+export function closeKeyConnections(keyId: string): number {
+  revokedKeys.add(keyId);
+  let n = 0;
+  for (const set of liveConns.values())
+    for (const c of [...set])
+      if (!c.context.revoked && c.context.user?.keyId === keyId) {
+        revoke(c, KEY_REVOKED_CLOSE);
+        n++;
+      }
+  return n;
+}
+
+/** server-owned writes per `${cutId}\n${email}` in the current window */
+const strikes = new Map<string, { n: number; first: number; logged: boolean }>();
+
+function strikesOf(cutId: string, email: string): { n: number; first: number; logged: boolean } | null {
+  const k = roleKey(cutId, email);
+  const s = strikes.get(k);
+  if (s && Date.now() - s.first > SERVER_OWNED_LIMIT.windowMs) {
+    strikes.delete(k);
+    return null;
+  }
+  return s ?? null;
+}
+
+function lockedOut(cutId: string, email: string): boolean {
+  return (strikesOf(cutId, email)?.n ?? 0) > SERVER_OWNED_LIMIT.strikes;
+}
+
+/** a connection wrote to a server-owned part (already undone): close it, and lock out repeat offenders */
+function strike(conn: CollabConnection, parts: readonly string[]): void {
+  const { cutId, user } = conn.context;
+  if (!cutId || !user) return;
+  const s = strikesOf(cutId, user.email) ?? { n: 0, first: Date.now(), logged: false };
+  s.n += 1;
+  strikes.set(roleKey(cutId, user.email), s);
+  const locked = s.n > SERVER_OWNED_LIMIT.strikes;
+  if (!s.logged || s.n === SERVER_OWNED_LIMIT.strikes + 1) {
+    console.warn(`[collab] ${user.email} wrote to ${parts.join(", ")} of cut ${cutId} (server-owned): undone, socket closed${locked ? `; shut out for ${Math.round(SERVER_OWNED_LIMIT.windowMs / 60_000)} min` : ""}`);
+    s.logged = true;
+  }
+  if (locked) revoke(conn, SERVER_OWNED_LOCKOUT);
+  else closeConnection(conn, SERVER_OWNED_CLOSE);
+}
+
 /** how many different people have a cut open right now (this process's live connections) */
 export function livePeopleCount(cutId: string): number {
   const set = liveConns.get(cutId);
@@ -659,6 +751,129 @@ export function setServerPresence(cutId: string, key: string, state: object | nu
   }
 }
 
+// ---------------------------------------------------------------- server-owned parts (chat, jobs, info) and the log
+
+/** the client connection a transaction came from, or null (the server, direct connections) */
+function clientConnection(origin: unknown): CollabConnection | null {
+  if (!origin || typeof origin !== "object") return null;
+  const o = origin as { source?: string; connection?: CollabConnection };
+  return o.source === "connection" && o.connection ? o.connection : null;
+}
+
+/** transaction origin of the server's own corrective writes */
+function systemLocal(cutId: string): { source: "local"; context: CollabContext } {
+  return { source: "local", context: { server: SYSTEM_ORIGIN, cutId } };
+}
+
+/**
+ * Police one loaded document: undo every client write to `chat`, `jobs`, `info` (and close the
+ * writer), and keep the activity log honest (`policeLog`).
+ */
+function guardDocument(document: Document, cutId: string): void {
+  const t = yd.cutTypes(document);
+  const owned: [string, Y.AbstractType<any>][] = [
+    ["chat", t.chat],
+    ["jobs", t.jobs],
+    ["info", t.info],
+  ];
+  // records exactly the client transactions that touched those parts, so they can be undone
+  // (deleted items restored, added ones removed, overwritten keys put back) whatever their shape
+  const undo = new Y.UndoManager(
+    owned.map(([, x]) => x),
+    { captureTimeout: 0, trackedOrigins: new Set<unknown>([Object]), captureTransaction: (tr: Y.Transaction) => clientConnection(tr.origin) !== null },
+  );
+  const offenders = new Map<CollabConnection, Set<string>>();
+  let scheduled = false;
+  const revert = () => {
+    scheduled = false;
+    try {
+      if (!document.isDestroyed && undo.undoStack.length)
+        document.transact(() => {
+          for (let i = 0; i < 10_000 && undo.undoStack.length; i++) undo.undo();
+        }, systemLocal(cutId));
+    } catch (err) {
+      console.warn(`[collab] could not undo a client write to ${cutId}'s server-owned parts:`, (err as Error).message);
+    } finally {
+      undo.clear();
+    }
+    for (const [conn, parts] of offenders) strike(conn, [...parts]);
+    offenders.clear();
+  };
+  document.on("afterTransaction", (tr: Y.Transaction) => {
+    const conn = clientConnection(tr.origin);
+    if (!conn) return;
+    const parts = owned.filter(([, x]) => tr.changedParentTypes.has(x)).map(([k]) => k);
+    if (parts.length) {
+      const set = offenders.get(conn) ?? new Set<string>();
+      for (const p of parts) set.add(p);
+      offenders.set(conn, set);
+      // after this transaction (and Hocuspocus' handling of it) completes: one system transaction
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(revert);
+      }
+    }
+    if (tr.changedParentTypes.has(t.log as unknown as Y.AbstractType<Y.YEvent<any>>)) {
+      try {
+        policeLog(document, cutId, tr, conn);
+      } catch (err) {
+        console.warn(`[collab] could not check ${cutId}'s activity log:`, (err as Error).message);
+      }
+    }
+  });
+}
+
+/**
+ * The activity log as a client changed it: entries it added speak for the connection's own
+ * person (`by`, `name`, `kind: "human"`, no `on_behalf_of` / `run_id`), anything it added that is
+ * not an entry is removed, changes it made to existing entries are undone, and the log is trimmed
+ * to `LOG_CAP`. Runs inside the client transaction's cleanup; the writes are one system transaction.
+ */
+function policeLog(document: Document, cutId: string, tr: Y.Transaction, conn: CollabConnection): void {
+  const user = conn.context.user;
+  if (!user) return;
+  const log = yd.cutTypes(document).log;
+  const fresh: Y.Map<unknown>[] = [];
+  const junk: number[] = [];
+  const restore: { m: Y.Map<unknown>; key: string; action: string; old: unknown }[] = [];
+  for (const ev of tr.changedParentTypes.get(log as unknown as Y.AbstractType<Y.YEvent<any>>) ?? []) {
+    if (ev.target === log) {
+      let i = 0;
+      for (const d of ev.delta) {
+        if (typeof d.retain === "number") i += d.retain;
+        else if (Array.isArray(d.insert))
+          for (const v of d.insert) {
+            if (v instanceof Y.Map) fresh.push(v);
+            else junk.push(i);
+            i++;
+          }
+      }
+    } else if (ev.target instanceof Y.Map && ev.target.parent === log) {
+      for (const [key, ch] of ev.changes.keys) restore.push({ m: ev.target as Y.Map<unknown>, key, action: ch.action, old: ch.oldValue });
+    }
+  }
+  const email = user.email.toLowerCase();
+  const want: Record<string, unknown> = { by: email, name: user.name, kind: "human" };
+  const needs =
+    junk.length > 0 ||
+    restore.length > 0 ||
+    log.length > LOG_CAP ||
+    fresh.some((m) => Object.entries(want).some(([k, v]) => m.get(k) !== v) || (m.get("on_behalf_of") ?? null) !== null || (m.get("run_id") ?? null) !== null);
+  if (!needs) return;
+  document.transact(() => {
+    for (const r of restore) {
+      if (r.action === "add") r.m.delete(r.key);
+      else if (!(r.old instanceof Y.AbstractType)) r.m.set(r.key, yd.cloneJson(r.old));
+    }
+    for (const m of fresh) {
+      for (const [k, v] of Object.entries(want)) if (m.get(k) !== v) m.set(k, v);
+      for (const k of ["on_behalf_of", "run_id"]) if ((m.get(k) ?? null) !== null) m.delete(k);
+    }
+    for (const i of junk.sort((a, b) => b - a)) if (i < log.length) log.delete(i, 1);
+    if (log.length > LOG_CAP) log.delete(0, log.length - LOG_CAP);
+  }, systemLocal(cutId));
+}
+
 // ---------------------------------------------------------------- the Hocuspocus instance
 
 let instance: Hocuspocus<CollabContext> | null = null;
@@ -674,6 +889,7 @@ function originContext(origin: unknown): CollabContext | null {
 
 export function collab(): Hocuspocus<CollabContext> {
   if (instance) return instance;
+  if (closedForGood) throw apiError(503, "The server is shutting down; try again in a moment.", { code: "unavailable" });
   const hp: Hocuspocus<CollabContext> = new Hocuspocus<CollabContext>({
     name: "orb-cut-lite",
     quiet: true,
@@ -697,6 +913,8 @@ export function collab(): Hocuspocus<CollabContext> {
       if (!cutId) throw new CollabDenied("Unknown document: only cut:<uuid> documents exist here.");
       const user = data.context.user ?? (await resolveCaller(data.requestHeaders, new URL(data.request.url)));
       if (!user) throw new CollabDenied("Sign in to open this cut.");
+      if (keyRevoked(user)) throw new CollabDenied(KEY_REVOKED_CLOSE.reason);
+      if (lockedOut(cutId, user.email)) throw new CollabDenied(SERVER_OWNED_LOCKOUT.reason);
       const role = await currentRole(cutId, user.email, true);
       if (!role) throw new CollabDenied("No such cut.");
       if (!roleCanEdit(role)) data.connectionConfig.readOnly = true;
@@ -708,6 +926,8 @@ export function collab(): Hocuspocus<CollabContext> {
 
     async connected({ connection }: connectedPayload<CollabContext>) {
       track(connection);
+      // revoked while this connection was still authenticating
+      if (keyRevoked(connection.context.user)) revoke(connection, KEY_REVOKED_CLOSE);
     },
 
     // runs after the Database extension applied the stored state
@@ -733,6 +953,7 @@ export function collab(): Hocuspocus<CollabContext> {
         else if (ctx?.server && ctx.server !== SYSTEM_ORIGIN) lastWriter.set(cutId, { email: ctx.server.by, name: ctx.server.name });
         if ((tr.origin as { source?: string } | null)?.source === "connection") scheduleValidation(document, cutId);
       });
+      guardDocument(document, cutId);
       for (const p of serverPresence.get(cutId)?.values() ?? []) pushPresence(cutId, p.id, p.clock, p.state, document);
     },
 
@@ -774,9 +995,34 @@ export function collab(): Hocuspocus<CollabContext> {
         const owner = owners.get(id);
         return !!owner && owner !== connection && owner.context.user?.email !== user.email;
       };
+      // at most `clientsPerConnection` clientIDs per connection, each state at most `stateBytes`
+      const mine = document.getClients(connection);
+      let fresh = 0;
       for (const [id, state] of [...states]) {
-        if (foreign(id)) states.delete(id);
-        else states.set(id, sanitizeClientAwareness(state, user) as Record<string, any>);
+        if (foreign(id)) {
+          states.delete(id);
+          continue;
+        }
+        if (!mine.has(id)) {
+          if (mine.size + fresh >= AWARENESS_LIMITS.clientsPerConnection) {
+            states.delete(id);
+            continue;
+          }
+          fresh++;
+        }
+        const clean = sanitizeClientAwareness(state, user) as Record<string, any>;
+        let bytes = Infinity;
+        try {
+          bytes = Buffer.byteLength(JSON.stringify(clean) ?? "");
+        } catch {
+          /* not JSON: dropped */
+        }
+        if (bytes > AWARENESS_LIMITS.stateBytes) {
+          states.delete(id);
+          if (!mine.has(id)) fresh--;
+          continue;
+        }
+        states.set(id, clean);
       }
       for (const id of [...removedClients]) if (foreign(id)) removedClients.delete(id);
     },
@@ -855,10 +1101,12 @@ export function isCollabUpgrade(req: IncomingMessage): boolean {
 /** handle an HTTP upgrade for /collab: authenticate, then hand the socket to Hocuspocus */
 export async function handleCollabUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
   if (shuttingDown) return reject(socket, 503, "Service Unavailable");
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const headers = nodeHeaders(req);
+  // a browser on another site (a sibling *.apps.exowatt.com app carrying the SSO cookie) never gets in
+  if (crossSiteReason((n) => headers.get(n))) return reject(socket, 403, "Forbidden");
+  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const caller = await resolveCaller(headers, url);
-  if (!caller) return reject(socket, 401, "Unauthorized");
+  if (!caller || keyRevoked(caller)) return reject(socket, 401, "Unauthorized");
   // a hard ceiling for ws itself; the 8 MB rule (with a clear reason) is checked per message below
   wss ??= new WebSocketServer({ noServer: true, maxPayload: collabTuning.maxUpdateBytes + 1024 * 1024 });
   wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
@@ -996,11 +1244,17 @@ async function persistNow(hp: Hocuspocus<CollabContext>, doc: Document): Promise
 /**
  * Graceful shutdown: refuse new sockets, persist every pending store (and wait for it), take the
  * pending versions, then close every connection. Safe to call twice; afterwards `collab()` starts
- * a fresh instance.
+ * a fresh instance, except after `{final: true}` (process shutdown, server/index.ts): then the
+ * live layer stays closed (upgrades 503, `withCutDoc` 503) so a late write is refused instead of
+ * landing in a new document nobody persists.
  */
-export async function closeCollab(): Promise<void> {
+export async function closeCollab(opts: { final?: boolean } = {}): Promise<void> {
+  if (opts.final) closedForGood = true;
   const hp = instance;
-  if (!hp) return;
+  if (!hp) {
+    shuttingDown = closedForGood;
+    return;
+  }
   shuttingDown = true;
   if (sweepTimer) clearInterval(sweepTimer);
   if (presenceTimer) clearInterval(presenceTimer);
@@ -1025,6 +1279,7 @@ export async function closeCollab(): Promise<void> {
     roleCache.clear();
     serverPresence.clear();
     heads.clear();
-    shuttingDown = false;
+    strikes.clear();
+    shuttingDown = closedForGood;
   }
 }

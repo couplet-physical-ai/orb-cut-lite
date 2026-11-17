@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { applyEdit, moveClips, normalizeDoc, setClips, type CutDoc } from "../../shared/model";
-import type { CutDocConflict, CutDocResponse, PutCutDocResponse, Version, VersionWithDoc } from "../../shared/protocol";
+import { nameFromEmail, type CutDocConflict, type CutDocResponse, type PutCutDocResponse, type Version, type VersionWithDoc } from "../../shared/protocol";
 import { lastLog } from "../../shared/ydoc";
 import { clip, doc as makeDoc, threeClips } from "../model/helpers";
 import { apiClient, createCut, openClient, people, sleep, startServer, waitFor, type TestServer } from "./collab-helpers";
@@ -149,7 +149,8 @@ describe.skipIf(!DB)("docs and versions (Postgres)", () => {
       return v.length === 2 ? v : null;
     }, 3000, "auto version");
     expect(Date.now() - t0).toBeGreaterThanOrEqual(SNAP_MS - 50);
-    expect(list[0]).toMatchObject({ n: 2, kind: "auto", by: { email: owner, name: "Olga" } });
+    // log entries from a connection speak for its signed-in person (the server rewrites by/name)
+    expect(list[0]).toMatchObject({ n: 2, kind: "auto", by: { email: owner, name: nameFromEmail(owner) } });
     // distinct summaries, in the log's (CRDT-merged) order
     expect(list[0].summary.split("; ").sort()).toEqual(["moved C", "renamed A"]);
     const v2 = (await api<VersionWithDoc>(`/api/cuts/${cut.id}/versions/2`, { as: owner })).body;

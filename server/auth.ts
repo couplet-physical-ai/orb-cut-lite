@@ -8,10 +8,11 @@
  *   default exowatt.com). A Bearer request is strict: a bad token never falls back to headers.
  * - Personal API keys: `Authorization: Bearer ocl_…` resolve through `setApiKeyResolver` (the
  *   agent-mcp module installs the real resolver; until then keys authenticate nobody).
- * - `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT=true`: trust `X-Auth-Request-Email` alone (only behind
- *   an edge that strips client copies of it).
- * - Local dev (NODE_ENV != production): `?as=<email>` or `x-dev-user: <email>` act as anyone (one
- *   machine simulates several people), else DEV_USER_EMAIL.
+ * - `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT=true` (or `1`, `yes`): trust `X-Auth-Request-Email`
+ *   alone (only behind an edge that strips client copies of it).
+ * - Local dev (NODE_ENV exactly `development` or `test`; unset fails closed): `?as=<email>` or
+ *   `x-dev-user: <email>` act as anyone (one machine simulates several people), else DEV_USER_EMAIL.
+ * - A rejected Bearer is logged at most once a minute per reason, with the count since.
  *
  * The same resolution runs for HTTP requests and for WebSocket upgrades (/collab).
  */
@@ -116,6 +117,25 @@ export function setApiKeyResolver(fn: ApiKeyResolver): void {
 
 // ---------------------------------------------------------------- resolution
 
+/** `[auth] rejected:` lines: one per reason per `REJECT_LOG_MS`, with how many were folded into it */
+const REJECT_LOG_MS = 60_000;
+const rejectLog = new Map<string, { at: number; folded: number }>();
+
+/** log a rejected credential, rate-limited per reason (exported for tests) */
+export function logRejected(reason: string, now = Date.now(), log: (msg: string) => void = (m) => console.warn(m)): boolean {
+  const key = reason.slice(0, 200);
+  const seen = rejectLog.get(key);
+  if (seen && now - seen.at < REJECT_LOG_MS) {
+    seen.folded += 1;
+    return false;
+  }
+  if (!seen && rejectLog.size >= 200) rejectLog.clear(); // many distinct reasons: start over rather than grow
+  const more = seen?.folded ? ` (+${seen.folded} more in the last ${Math.round((now - seen.at) / 1000)} s)` : "";
+  rejectLog.set(key, { at: now, folded: 0 });
+  log(`[auth] rejected: ${key}${more}`);
+  return true;
+}
+
 function devIdentity(email: string): Caller | null {
   const e = email.trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+$/.test(e)) return null;
@@ -146,7 +166,7 @@ export async function resolveCaller(headers: HeaderSource, url: URL | null): Pro
     if (config.devAuth && config.auth.devUserEmail) return devIdentity(config.auth.devUserEmail);
     return null;
   } catch (err) {
-    console.warn("[auth] rejected:", (err as Error).message);
+    logRejected((err as Error).message || String(err));
     return null;
   }
 }

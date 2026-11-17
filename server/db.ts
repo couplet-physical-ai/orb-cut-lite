@@ -3,6 +3,11 @@
  *
  *   const cut = await maybeOne<CutRow>("select * from cuts where id = $1", [id]);
  *   await tx(async (q) => { await q.query(...); await q.query(...); });
+ *
+ * Timeouts: a connection attempt gives up after 10 s (`connectionTimeoutMillis`) and every
+ * statement after 30 s (`statement_timeout`, a session setting): nothing the app does legitimately
+ * takes that long (row reads/writes, one Y.Doc state of at most 32 MB, `for update` on one cut
+ * row, `skip locked` queue claims). Migrations lift it for their own session (server/migrate.ts).
  */
 import pg from "pg";
 import { config } from "./config";
@@ -11,6 +16,11 @@ export type Queryable = Pick<pg.Pool | pg.PoolClient, "query">;
 
 let pool: pg.Pool | null = null;
 
+/** give up on a connection attempt after this long */
+export const DB_CONNECT_TIMEOUT_MS = 10_000;
+/** Postgres cancels any statement running longer than this (per session; migrations set 0) */
+export const DB_STATEMENT_TIMEOUT_MS = 30_000;
+
 export function dbConfigured(): boolean {
   return !!config.databaseUrl;
 }
@@ -18,7 +28,7 @@ export function dbConfigured(): boolean {
 export function getPool(): pg.Pool {
   if (!pool) {
     if (!config.databaseUrl) throw new Error("DATABASE_URL is not set");
-    pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10, idleTimeoutMillis: 30_000 });
+    pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10, idleTimeoutMillis: 30_000, connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS, statement_timeout: DB_STATEMENT_TIMEOUT_MS });
     pool.on("error", (err) => console.error("[db] idle client error:", err.message));
   }
   return pool;

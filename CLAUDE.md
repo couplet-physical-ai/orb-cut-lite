@@ -36,6 +36,7 @@ CLI and releases: `cli/**` is the `ocl` command line (`npm run ocl -- --help`, t
 release tarball (`packaging/`, `packaging/README.md`) and `.woodpecker/release.yaml` publishes a
 pushed `vX.Y.Z` tag (GitHub release, release feed, Homebrew formula in Exowatt-ExoDyne/homebrew-orb).
 
-Dev identities: `?as=alice@exowatt.com` in the page URL (or `x-dev-user` header) when
-`NODE_ENV != production`. In the editor page, `window.ocl.session` is the live session and
+Dev identities: `?as=alice@exowatt.com` in the page URL (or `x-dev-user` header) only when
+`NODE_ENV` is `development` or `test` (unset = off). Scripted writes need `content-type:
+application/json` and no foreign `Origin` (403 `cross_site`). In the editor page, `window.ocl.session` is the live session and
 `window.__orbCutBay` the bay controller.

@@ -44,9 +44,24 @@ SPA (`server/static.ts`). Each module exports `registerXRoutes(app: Hono<AppEnv>
 today: all endpoints are implemented. `tests/server/api-collab.test.ts` checks every `ENDPOINTS`
 entry is routed.
 
-Middleware: `authMiddleware` on `/api/*` and `/mcp*` sets `c.var.caller` (`Caller | null`).
-Public: `/api/health`, `/api/openapi.json`, `/preview`. Errors: `throw apiError(status, detail,
-extra)`; any other exception becomes 500 `{detail, code: "internal"}`.
+Middleware, in order, on `/api/*`, `/mcp` and `/mcp/*`:
+
+1. `sameOriginOnly` (`server/http.ts`): a POST/PUT/PATCH/DELETE whose `Sec-Fetch-Site` is present
+   and not `same-origin`/`none`, or whose `Origin` is not the request's Host / X-Forwarded-Host, an
+   `EXOWATT_APP_HOSTNAMES` name, `APP_BASE_URL`'s host (or, with dev identities, a loopback origin
+   for a loopback host: Vite) is 403 `{code: "cross_site"}`. Only those two headers count (Node's
+   fetch, i.e. the `ocl` CLI, sends `Sec-Fetch-Mode: cors` and neither of them: allowed). The
+   `/collab` upgrade applies the same `crossSiteReason` (403 before auth).
+2. A 9 MB body cap (`MAX_BODY_BYTES`, hono `bodyLimit`, counted while streaming): 413
+   `{code: "too_large"}`. `PUT /api/media/:mid/content` (the raw upload) is exempt.
+3. `authMiddleware` sets `c.var.caller` (`Caller | null`).
+
+JSON bodies: `readJson` (and the cuts module's bounded reader) refuse anything but
+`content-type: application/json` (or `+json`) with 415 `{code: "unsupported_media_type"}`; a
+new route that reads JSON must go through `readJson` (or call `requireJsonBody(c)` first).
+Public: `/api/health`, `/api/openapi.json`, `/preview`, `GET /install.sh`, `/pwa/*`. Errors:
+`throw apiError(status, detail, extra)`; any other exception becomes 500 `{detail, code:
+"internal"}`.
 
 ```ts
 export function registerMediaRoutes(app: Hono<AppEnv>): void {
@@ -75,9 +90,11 @@ unless binary, ISO timestamps, integer frames, errors `{detail, code?, errors?}`
 | keys | `keys.ts` | `GET/POST /api/keys`, `DELETE /api/keys/:id` |
 | live doc | `collab.ts`, `awareness.ts` | WebSocket `/collab`, document `cut:<uuid>`; `LogEntry`, `ChatMessage`, `JobState`, `CutInfo`, `AwarenessState`, `COLLAB_LIMITS`, `COLLAB_CLOSE` |
 
-Status codes in use: 400, 401, 403, 404, 409, 413, 415 (unsupported media type), 416, 422, 500,
-503, 507 (`insufficient_storage`: an upload would leave less than `MEDIA_MIN_FREE_BYTES` free).
-A cut the caller cannot see is 404, never 403.
+Status codes in use: 400, 401, 403 (role too low, or `cross_site`), 404, 409, 413 (`too_large`),
+415 (`unsupported_media_type`, or a media type that is not video/audio/image), 416, 422, 429
+(`too_many_runs`: agent; `busy` + `Retry-After: 5`: uploads), 500, 503, 507
+(`insufficient_storage`: an upload would leave less than `MEDIA_MIN_FREE_BYTES` free). A cut the
+caller cannot see is 404, never 403.
 
 Notable semantics:
 
@@ -85,20 +102,39 @@ Notable semantics:
   `PUT /doc` takes `base_version` for optimistic concurrency (409 `{code: "conflict", version,
   doc}`), repairs or 422s invalid docs, and writes a `manual` version. JSON bodies of `POST
   /api/cuts` and `PUT /doc` are capped at `COLLAB_LIMITS.maxUpdateBytes` (413).
+- `GET /api/cuts` (`CutSummary[]`): besides `member_count`, `members` (the owner, then members by
+  name, at most `CARD_MEMBERS` 4) and `live` (`livePeopleCount`: distinct people connected now).
 - Members: owner may change anything, including `role: "owner"` (transfer; the old owner becomes
   an editor); editors add new people only; every change applies live (`refreshCutAccess`).
-  `DELETE /api/cuts/:id` archives and closes every connection (`COLLAB_CLOSE.archived`).
+  Removing yourself is 403 when general access would give you more than your row (a `viewer`
+  row on an `edit` cut). `DELETE /api/cuts/:id` archives and closes every connection
+  (`COLLAB_CLOSE.archived`).
+- People: `GET /api/people` with an empty `q` suggests the caller's collaborators first (by
+  shared cuts, then last seen), then other recent users, never the caller; Bingo only for a real
+  query.
 - Media: `POST` checks type (415), size against `MAX_UPLOAD_BYTES` 8 GiB (413) and free disk
-  (507); the `PUT` streams to storage while hashing; same sha256 in the cut = the upload is
-  dropped and the existing media is answered. `DELETE` is 409 `in_use` while live clips use it
-  unless `?force=1`.
+  (507, counting the declared bytes of uploads in flight); the `PUT` streams to storage while
+  hashing, at most `MEDIA_UPLOAD_SLOTS` (4) at once per server (one more: 429 `busy`, `Retry-After:
+  5`, body unread); same sha256 in the cut = the upload is dropped and the existing media is
+  answered. `DELETE` is 409 `in_use` while live clips use it unless `?force=1`. Audio over
+  `MEDIA_PEAKS_MAX_SECONDS` (6 h) gets no peaks (`/peaks` 404 `no_peaks`).
 - Renders: snapshot the live doc at queue time; 409 `media_not_ready`, 422 `media_missing` /
-  `empty_range`.
-- Agent: `POST /runs` for viewers gives a read-only run (`can_edit: false`). `cancel`: the asker
-  or an editor. `revert` (editor): undoes the run's writes that nobody changed since, as one
-  change logged "reverted the agent's edit"; 409 `run_active`, `no_edits`, `already_reverted`.
+  `empty_range`. `/frame` failures are 500 `{code: "render_failed"}` "Frame N could not be
+  drawn." (the renderer's message goes to the log only).
+- Downloads (`storage.ts` `contentDisposition`): `filename="<ASCII fallback>"` plus
+  `filename*=UTF-8''<the real name>`; header values stay Latin-1.
+- Agent: `POST /runs` for viewers gives a read-only run (`can_edit: false`); 429
+  `too_many_runs` when the asker has `RUNS_PER_PERSON` (3) runs queued or running on the server
+  (app and MCP alike, `startRun`). `cancel`: the asker or an editor. `revert` (editor): undoes the
+  run's writes that nobody changed since, as one change logged "reverted the agent's edit"; a
+  clip or scene the run only shifted (ripple) is shifted back from its current values, so a later
+  human trim rides along; 409 `run_active`, `no_edits`, `already_reverted`. The `edit` and `render`
+  tools re-check the asker's current role before acting.
 - Keys: create/revoke need an SSO (or dev) caller (403 `key_cannot_manage_keys`); 25 active per
-  person (409 `too_many_keys`).
+  person (409 `too_many_keys`). Revoking closes the key's live `/collab` connections
+  (`closeKeyConnections`, 4403).
+- Renderer titles: lower thirds get the default box; centre/top titles only with `style.bg`
+  (else a soft shadow), like the editor's preview.
 
 Media/render URLs: build them with `mediaUrls` / `renderUrls`. The web adds `?as=` in dev for
 URLs the browser loads itself (`<video>`, `<img>`); `authMiddleware` reads it.
@@ -148,11 +184,13 @@ snapshotCut(cutId, { kind, summary, by })      // a version when the timeline di
 flushSnapshot(cutId) / hasPendingSnapshot(cutId) // take the pending automatic version now
 refreshCutAccess(cutId, emails?)               // re-check roles of open connections and apply them live
 closeCutConnections(cutId, why = COLLAB_CLOSE.archived)
+closeKeyConnections(keyId)                     // a revoked ocl_ key: close every connection it opened (4403)
 connectionsOf(cutId)                           // {email, role, readOnly}[] (tests, diagnostics)
 livePeopleCount(cutId)                         // distinct people connected now (CutSummary.live)
 collabTuning / setCollabTuning(patch)          // knobs (env defaults; tests lower them)
-isCollabUpgrade(req) / handleCollabUpgrade(req, socket, head) / closeCollab()
+isCollabUpgrade(req) / handleCollabUpgrade(req, socket, head) / closeCollab({ final? })
 SYSTEM_ORIGIN, logEntryFor(origin, summary), type ServerOrigin = { by, name, kind, on_behalf_of?, run_id? }
+AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, KEY_REVOKED_CLOSE
 ```
 
 - `withCutDoc`'s callback is synchronous (a Y transaction); do async work before or after. It
@@ -164,12 +202,30 @@ SYSTEM_ORIGIN, logEntryFor(origin, summary), type ServerOrigin = { by, name, kin
 - Live access: each incoming message re-checks the role (cached `accessTtlMs`); a demoted
   connection turns read-only (the server re-sends `authenticated` with scope `readonly`); a person
   without access gets `permission-denied` and the socket closes.
+- Upgrade: a browser from another site (`crossSiteReason`: `Origin`, `Sec-Fetch-Site`) is 403
+  before auth; an unauthenticated one 401; a revoked key 401.
 - Limits: `COLLAB_LIMITS.maxUpdateBytes` (8 MB) per message closes with 1009; growth past
   `maxDocBytes` (32 MB) closes with 4413. Close codes are `COLLAB_CLOSE`: `revoked` 4403,
   `archived` 4404, `updateTooBig` 1009, `docTooBig` 4413, `restarting` 1012. A client should not
-  reconnect after the first four (`collabCloseKind(code)`).
+  reconnect after the first four (`collabCloseKind(code)`). 4403 is also a revoked personal key
+  (`KEY_REVOKED_CLOSE`) and the server-owned lockout below.
+- Server-owned parts: `chat`, `jobs`, `info` are written by the server only. A client
+  transaction touching them is undone at once (a `Y.UndoManager` scoped to those three that
+  captures only client-connection transactions; the undo runs in one `SYSTEM_ORIGIN` transaction
+  on the next microtask) and that connection is closed with `SERVER_OWNED_CLOSE` (1008, not a
+  `COLLAB_CLOSE` kind, so the web reconnects and converges: a browser re-sending server updates
+  that a crash lost looks exactly the same). More than `SERVER_OWNED_LIMIT.strikes` (3) in
+  `windowMs` (10 min) by one person on one cut: `SERVER_OWNED_LOCKOUT` (4403) and
+  `onAuthenticate` refuses them on that cut until the window ends; one log line per offender.
+- Activity log: entries a client connection adds are rewritten to its user (`by`, `name`,
+  `kind: "human"`, `on_behalf_of` / `run_id` removed), non-`Y.Map` elements it adds are deleted,
+  key changes to existing entries are restored, and the log is trimmed to `LOG_CAP`. Readers
+  (`readLog`, `lastLog`, `readChat`, `readJobs`) normalize anyway: strings coerced, entries
+  without an id (or a valid role/kind/state) dropped, duplicate ids keep the first.
 - Awareness: a browser speaks only for itself (`user` is rewritten to its signed-in identity,
-  `run_id` dropped); clientIDs at or above `SERVER_CLIENT_ID_MIN` are server-only.
+  `run_id` dropped); clientIDs at or above `SERVER_CLIENT_ID_MIN` are server-only; at most
+  `AWARENESS_LIMITS.clientsPerConnection` (4) clientIDs per connection and
+  `AWARENESS_LIMITS.stateBytes` (4096) bytes of JSON per state (larger states are dropped).
 - Persistence: `ydocs`, debounced (`COLLAB_STORE_DEBOUNCE_MS`, at most
   `COLLAB_STORE_MAX_DEBOUNCE_MS`) and at once when the last connection leaves; a store with a
   timeline change refreshes `cuts.updated_at`, `duration_frames`, `fps`.
@@ -177,8 +233,12 @@ SYSTEM_ORIGIN, logEntryFor(origin, summary), type ServerOrigin = { by, name, kin
   disconnects; `manual`, `restore` (a snapshot is taken just before), `import`; newest
   `keepVersions` (500) kept.
 - Shutdown (`server/index.ts`): `abortAllRuns()` + `idleAgent()` (running agent runs stop and
-  close their chat message; queued runs stay for the next boot), then `closeCollab()`: persist
-  every document, take pending versions, close sockets with 1012.
+  close their chat message; queued runs stay for the next boot), then `closeCollab({final:
+  true})`: persist every document, take pending versions, close sockets with 1012, and stay
+  closed while `server.close()` drains (upgrades 503; `withCutDoc` / `collab()` throw 503
+  `unavailable`). A plain `closeCollab()` (tests) lets the next `collab()` start afresh. The
+  process logs unhandled rejections (`[server] unhandled rejection (kept running)`) instead of
+  dying.
 
 **`server/services.ts`**: cross-module calls without imports between modules. The media/render
 area installs the provider in `registerMediaRoutes` / `registerRenderRoutes`
@@ -201,7 +261,8 @@ operations: `OP_SCHEMAS`, `EditOpsSchema`, pure `applyBatch` on the model's edit
 `edit.ts` (`commitOps`: builds the batch on the live doc inside the writing transaction, so it is
 never stale; `mediaContext`), `revert.ts` (`revertWrites`: three-way undo that keeps later edits),
 `llm.ts` (gateway client; `setAgentLlmForTests`), `prompt.ts`, `timeline.ts`. Limits:
-`AGENT_LIMITS` in `shared/protocol/agent.ts`.
+`AGENT_LIMITS` in `shared/protocol/agent.ts`; `RUNS_PER_PERSON` (3 queued/running per asker,
+429 `too_many_runs`) in `runner.ts`.
 
 **Media and render (`server/media/`, `server/render/`)**: one media job and one render at a time
 per server, persistent in their tables; rows carry `store` (a server claims only rows of its own
@@ -212,22 +273,50 @@ S3 copy in the capped `mediaCache()` (`MEDIA_CACHE_BYTES`, default 4 GiB, LRU, p
 use; a lowered cap is applied at start); filmstrip thumbs use `thumbCache()` (`THUMB_CACHE_BYTES`,
 default 256 MiB). Layout of `WORK_DIR` (`server/workdir.ts`: `workPaths()`, `ensureWorkDirs()` at
 start): `tmp/`, `cache/media/`, `cache/thumbs/`. Timeline frames
-(`render/frame.ts`): 2 at once, 5 s timeout, in-memory LRU. The renderer is spawned through
-`render/cli.ts` (`python -m cutrender`, `OCL_PYTHON`/`PYTHON`, `ORB_FFMPEG`).
+(`render/frame.ts`): 2 at once, 5 s timeout, in-memory LRU; a failure is 500 `render_failed`
+with a generic detail (the renderer's output is logged as `[frame] …`). The renderer is spawned
+through `render/cli.ts` (`python -m cutrender`, `OCL_PYTHON`/`PYTHON`, `ORB_FFMPEG`; options as
+`--opt=value` so names starting with `-` are safe).
+
+- Uploads: `MEDIA_UPLOAD_SLOTS` (4) `PUT`s stream at once; one more is 429 `busy` with
+  `Retry-After: 5` (body unread); the free-disk check counts the declared bytes in flight.
+- Step timeouts: `clamp(seconds × MEDIA_TIMEOUT_FACTOR (4) × share, floor, MEDIA_TIMEOUT_MAX_MS
+  (12 h))`; probe 2 min (length unknown), poster 1/10 (floor 2 min), peaks 1/4 (2 min), proxy 1
+  (5 min), render 2 × the range (10 min); `MEDIA_TIMEOUT_MIN_MS` replaces every floor. Timeline
+  frames 5 s, filmstrip thumbs 20 s. Over the limit the process group is killed and the job fails
+  with a readable error ("Reading this file took too long (over 2 min); it was stopped.", "The
+  render took too long (over …) and was stopped."); the queue moves on.
+- Peaks stream to their file; audio over `MEDIA_PEAKS_MAX_SECONDS` (6 h) gets none.
+- Children (`media/child.ts`): their own process group (killed when they exit, and with the
+  server); `TMPDIR` is the job's scratch dir (`WORK_DIR/tmp/<pid>-<job>-*`) or
+  `WORK_DIR/pytmp/<pid>` (wiped on first use; dead pids' swept at worker start); environment is
+  an allowlist: `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
+  ORB_FFPROBE, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (+ `PYTHONUNBUFFERED=1` for the
+  renderer). Cancel: SIGTERM to the renderer, SIGKILL of the group 10 s later.
+- Media and render error messages carry no stderr tails (logged as `[renderer] …`); a scratch
+  dir that cannot be made (ENOSPC/EACCES) fails the job with "The server's work disk is full or
+  not writable right now…".
 
 **`server/auth.ts`**: `resolveCaller(headers, url)`, `requireCaller(c)` (401), `type Caller`
 (`email, name, picture, auth: "sso" | "key" | "dev", keyId?`), `type AppEnv`,
 `setApiKeyResolver(fn)` (installed by `registerKeyRoutes`), `ensureUser`, `touchUser`,
-`parseAudiences`, `emailAllowed`.
+`parseAudiences`, `emailAllowed`, `logRejected(reason)` (`[auth] rejected:` at most once a
+minute per reason, with the folded count). Dev identities (`?as=`, `x-dev-user`,
+`DEV_USER_EMAIL`) only when `config.devAuth`: `NODE_ENV` exactly `development` or `test`.
 
 **`server/access.ts`**: `cutAccess(cutId, email)`, `requireCutRole(cutId, email, min)` (404 if
 invisible, 403 if too low), `roleFor`, `atLeast(role, min)`, `resolveRole`, `type CutRow`.
 
 **`server/db.ts`**: `query`, `maybeOne`, `one`, `tx(fn)`, `iso(date)`, `getPool()`, `dbHealthy()`,
-`dbConfigured()`, `closeDb()`.
+`dbConfigured()`, `closeDb()`. The pool gives up connecting after `DB_CONNECT_TIMEOUT_MS` (10 s)
+and Postgres cancels any statement after `DB_STATEMENT_TIMEOUT_MS` (30 s, a session setting);
+nothing the app does takes that long. `server/migrate.ts` sets `statement_timeout = 0` for its
+own session (lock waits, DDL) and resets it before releasing the connection.
 
-**`server/http.ts`**: `apiError(status, detail, extra)`, `readJson(c, zodSchema?)` (400),
-`uuidParam(c, name, what)` (404 for non-UUIDs), `isUuid`.
+**`server/http.ts`**: `apiError(status, detail, extra)`, `readJson(c, zodSchema?)` (415 unless
+JSON, 400), `requireJsonBody(c)` / `isJsonContentType(v)`, `uuidParam(c, name, what)` (404 for
+non-UUIDs), `isUuid`, and the same-origin rule: `originAllowed(origin, host | hosts)`,
+`crossSiteReason(get)` (null = allowed), `sameOriginOnly` (the middleware).
 
 **`server/storage.ts`**: `storage()` -> `Storage` (S3/MinIO when `S3_*` is set, else
 `STORAGE_DIR`): `putStream`, `putFile`, `getStream`, `toFile`, `getRange`, `head`, `exists`,
@@ -258,9 +347,11 @@ and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agen
 - `npm run test:renderer` (Python >= 3.11: `PYTHON=$(uv python find 3.11)`).
 - A live server in a test: `createApp()` + `serve({fetch: app.fetch, port: 0})` + the `/collab`
   upgrade; `tests/server/collab-helpers.ts` has `startServer`, `openClient`, `waitFor`.
-- Run the app: `npm run build && PORT=87xx STORAGE_DIR=/tmp/ocl-<you>/storage DATABASE_URL=… npm start`,
+- Run the app: `npm run build && NODE_ENV=development PORT=87xx STORAGE_DIR=/tmp/ocl-<you>/storage DATABASE_URL=… npm start`,
   open `http://127.0.0.1:87xx/?as=alice@exowatt.com` (dev identities: `?as=` / `x-dev-user`,
-  only when `NODE_ENV != production`). Browser QA only through the headless second Copper.
+  only when `NODE_ENV` is `development` or `test`; vitest sets `test`). Scripted writes against a
+  local server: send `content-type: application/json` and no foreign `Origin`. Browser QA only
+  through the headless second Copper.
 - In the page: `window.ocl.session` (YjsCutSession) and `window.__orbCutBay` (the bay controller,
   e.g. `__orbCutBay.dropOnTimeline({mediaId: null, generator: {kind: "title", text: "Hi"}}, "t_o1", 30, false)`).
 
@@ -270,7 +361,7 @@ Read by the server (defaults in brackets):
 
 | Variable | Use |
 | --- | --- |
-| `NODE_ENV` [`development`] | `production` disables dev identities |
+| `NODE_ENV` [unset] | `development` / `test`: dev identities on; `production`: production defaults (`WORK_DIR`); unset or anything else: dev identities off |
 | `PORT` [8000], `HOST` [`0.0.0.0`] | listen address |
 | `APP_BASE_URL`, `APP_VERSION` | public URL; version in `/api/health` |
 | `DATABASE_URL` | Postgres |
@@ -280,9 +371,9 @@ Read by the server (defaults in brackets):
 | `WORK_DIR` [production `/var/tmp/orb-cut-lite`, else `$TMPDIR/orb-cut-lite`] | job scratch and caches (`server/workdir.ts`) |
 | `EXOWATT_AUTH_AUDIENCE` | Google ID token audiences, comma-separated |
 | `EXOWATT_AUTH_ALLOWED_EMAIL_DOMAINS` [`exowatt.com`] | allowed email domains |
-| `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT` | `true`: trust `X-Auth-Request-Email` alone |
-| `EXOWATT_APP_HOSTNAMES` | allowed Host headers for `/mcp` |
-| `DEV_USER_EMAIL` | default dev identity (non-production) |
+| `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT` | `true` / `1` / `yes` (any case): trust `X-Auth-Request-Email` alone |
+| `EXOWATT_APP_HOSTNAMES` | allowed Host headers for `/mcp`; also accepted page origins for the same-origin rule (with `APP_BASE_URL`'s host) |
+| `DEV_USER_EMAIL` | default dev identity (`NODE_ENV` development/test only) |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | LLM gateway for the agent |
 | `LLM_GATEWAY_URL`, `LLM_API_KEY` | fallback gateway settings |
 | `BINGO_API_KEY`, `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory for `/api/people` |
@@ -290,7 +381,10 @@ Read by the server (defaults in brackets):
 | `ORB_FFMPEG` | ffmpeg (ffprobe beside it), for the server and the renderer |
 | `RENDERER_DIR` [`renderer`], `WEB_DIR` [`dist/web`], `MIGRATIONS_DIR` [`migrations`] | paths |
 | `MEDIA_CACHE_BYTES` [4 GiB], `THUMB_CACHE_BYTES` [256 MiB] | local caches under `WORK_DIR/cache` |
-| `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk reserve for uploads (507) |
+| `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk reserve for uploads (507; uploads in flight count) |
+| `MEDIA_UPLOAD_SLOTS` [4] | uploads streamed at once (429 `busy` beyond) |
+| `MEDIA_TIMEOUT_FACTOR` [4], `MEDIA_TIMEOUT_MIN_MS` [per step], `MEDIA_TIMEOUT_MAX_MS` [12 h] | media/render step time limits |
+| `MEDIA_PEAKS_MAX_SECONDS` [21600] | no waveform for longer audio |
 | `COLLAB_STORE_DEBOUNCE_MS` [2000], `COLLAB_STORE_MAX_DEBOUNCE_MS` [10000] | persistence debounce |
 | `COLLAB_TIMEOUT_MS` [30000] | socket timeout |
 | `COLLAB_MAX_UPDATE_BYTES` [8 MiB], `COLLAB_MAX_DOC_BYTES` [32 MiB] | live size limits |

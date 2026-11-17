@@ -8,7 +8,8 @@
  *   DELETE /api/cuts/:id                       owner: archive + close every live connection
  *   GET    /api/cuts/:id/members               viewer+
  *   PUT    /api/cuts/:id/members               owner: any change incl. ownership transfer; editor: add new people
- *   DELETE /api/cuts/:id/members/:email        owner: anyone but themselves; anyone: themselves
+ *   DELETE /api/cuts/:id/members/:email        owner: anyone but themselves; anyone: themselves (not when
+ *                                              leaving would give them more through general access)
  *   GET    /api/cuts/:id/doc                   viewer+: the live doc + the version it exactly is
  *   PUT    /api/cuts/:id/doc                   editor+: replace the timeline (422 invalid, 409 stale base_version)
  *   GET    /api/cuts/:id/versions[/:n]         viewer+
@@ -27,6 +28,7 @@ import { COLLAB_CLOSE, COLLAB_LIMITS, COLLAB_PATH, cutDocName } from "../../shar
 import { nameFromEmail, type Person } from "../../shared/protocol/common";
 import {
   roleCanEdit,
+  roleFromGeneralAccess,
   type Cut,
   type CutDocConflict,
   type CutDocResponse,
@@ -45,7 +47,7 @@ import { atLeast, cutAccess, requireCutRole, type CutRow } from "../access";
 import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
 import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDoc, type ServerOrigin } from "../collab";
 import { iso, maybeOne, one, query, tx } from "../db";
-import { apiError, readJson, uuidParam } from "../http";
+import { apiError, readJson, requireJsonBody, uuidParam } from "../http";
 import { registerStubs } from "./stubs";
 
 /** endpoints of this module that are still 501 (none: every cuts-area endpoint is real) */
@@ -126,6 +128,7 @@ const warn = (what: string) => (err: unknown) => {
 
 /** a JSON body of at most `limit` bytes (413 above), validated with `schema` (400) */
 async function readBoundedJson<T>(c: Context, schema: ZodType<T>, limit: number): Promise<T> {
+  requireJsonBody(c); // 415 unless content-type: application/json
   const declared = Number(c.req.header("content-length") ?? "");
   if (Number.isFinite(declared) && declared > limit) throw apiError(413, `The request body is limited to ${Math.round(limit / (1024 * 1024))} MB.`, { code: "too_large" });
   const text = await c.req.text();
@@ -488,6 +491,13 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
       const cut = await maybeOne<CutRow>(`select * from cuts where id = $1 for update`, [id], q);
       if (!cut) throw apiError(404, "No such cut.", { code: "not_found" });
       if (target === cut.owner_email.toLowerCase()) throw apiError(400, "The owner can't be removed: hand the cut to someone else first.", { code: "owner_required" });
+      if (self) {
+        // a viewer row on an "anyone can edit" cut must not turn into edit access by leaving
+        const row = await maybeOne<{ role: Role }>(`select role from cut_members where cut_id = $1 and email = $2`, [id, target], q);
+        const after = roleFromGeneralAccess(cut.general_access);
+        if (row && after && atLeast(after, row.role) && after !== row.role)
+          throw apiError(403, "Leaving would give you more access through the cut's general access; ask the owner to remove you.", { code: "forbidden", role: row.role });
+      }
       const gone = await query(`delete from cut_members where cut_id = $1 and email = $2 returning email`, [id, target], q);
       if (!gone.length) throw apiError(404, `${target} is not a member of this cut.`, { code: "not_member" });
     });

@@ -9,6 +9,7 @@
  *   12-character prefix. Resolution looks the row up by hash and compares the hashes in constant
  *   time; revoked keys and keys of people outside the allowed domains authenticate nobody.
  * - `last_used_at` is written at most once a minute per key.
+ * - Revoking a key also closes every live /collab connection it opened (4403, `closeKeyConnections`).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Hono } from "hono";
@@ -16,6 +17,7 @@ import { z } from "zod";
 import { nameFromEmail } from "../../shared/protocol/common";
 import { API_KEY_PREFIX, looksLikeApiKey, type ApiKey, type CreateApiKeyResponse } from "../../shared/protocol/keys";
 import { emailAllowed, requireCaller, setApiKeyResolver, type AppEnv, type Caller } from "../auth";
+import { closeKeyConnections } from "../collab";
 import { dbConfigured, iso, maybeOne, query } from "../db";
 import { apiError, isUuid, readJson } from "../http";
 
@@ -126,6 +128,8 @@ export function registerKeyRoutes(app: Hono<AppEnv>): void {
     const row = await maybeOne<KeyRow>("select * from api_keys where id = $1 and owner_email = $2", [id.toLowerCase(), caller.email.toLowerCase()]);
     if (!row) throw apiError(404, "No such key.", { code: "not_found" });
     if (!row.revoked_at) await query("update api_keys set revoked_at = now() where id = $1 and revoked_at is null", [row.id]);
+    // a socket it opened would otherwise keep reading and writing the person's cuts
+    closeKeyConnections(row.id);
     return c.body(null, 204);
   });
 }

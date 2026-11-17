@@ -26,15 +26,15 @@ Set by the manifest or injected by the platform:
 
 | Variable | Use |
 | --- | --- |
-| `NODE_ENV` | `production` turns off the dev identities (`?as=`, `x-dev-user`, `DEV_USER_EMAIL`) |
+| `NODE_ENV` | `production`. The dev identities (`?as=`, `x-dev-user`, `DEV_USER_EMAIL`, the Vite dev origin) exist only when it is exactly `development` or `test`; unset or anything else turns them off (the server logs a warning when it is neither production nor development) |
 | `PORT`, `HOST` | listen address (8000, `0.0.0.0`) |
 | `APP_BASE_URL` | `https://orb-cut-lite.apps.exowatt.com` |
 | `DATABASE_URL` | PostgreSQL |
 | `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION` | object storage (region default `us-east-1`); without them the server stores files under `STORAGE_DIR` |
 | `EXOWATT_AUTH_AUDIENCE` | accepted Google ID token audiences (comma-separated) |
 | `EXOWATT_AUTH_ALLOWED_EMAIL_DOMAINS` | who can sign in (default `exowatt.com`) |
-| `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT` | `true`: trust `X-Auth-Request-Email` alone (only behind an edge that strips it) |
-| `EXOWATT_APP_HOSTNAMES` | when set, `/mcp` refuses other `Host` headers |
+| `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT` | `true`, `1` or `yes`: trust `X-Auth-Request-Email` alone (only behind an edge that strips it) |
+| `EXOWATT_APP_HOSTNAMES` | when set, `/mcp` refuses other `Host` headers; these names (and `APP_BASE_URL`'s host) are also the page origins the same-origin rule accepts besides the request's own `Host` |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | the LLM gateway for the agent (`LLM_GATEWAY_URL`, `LLM_API_KEY` as a fallback) |
 | `OCL_PYTHON` | the renderer's python (`python3`; else `PYTHON`, else `python3`) |
 | `WORK_DIR` | `/var/tmp/orb-cut-lite` |
@@ -47,7 +47,10 @@ Optional knobs (defaults in brackets):
 | `WORK_DIR` [production `/var/tmp/orb-cut-lite`, else `$TMPDIR/orb-cut-lite`] | scratch for media and render jobs (`tmp/`) and the local caches (`cache/media`, `cache/thumbs`); created at start, which fails if it is not writable; keep it on a real disk, never `/tmp` |
 | `MEDIA_CACHE_BYTES` [4 GiB] | local cache of media originals pulled from S3 for processing and renders (LRU; files in use are never evicted) |
 | `THUMB_CACHE_BYTES` [256 MiB] | local cache of filmstrip thumbs |
-| `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk an upload must leave, else 507 |
+| `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk an upload must leave, else 507 (uploads in flight count with their declared size) |
+| `MEDIA_UPLOAD_SLOTS` [4] | uploads streamed at once; one more is 429 `busy` with `Retry-After: 5` |
+| `MEDIA_TIMEOUT_FACTOR` [4], `MEDIA_TIMEOUT_MIN_MS` [per step], `MEDIA_TIMEOUT_MAX_MS` [12 h] | step time limits (see Limits) |
+| `MEDIA_PEAKS_MAX_SECONDS` [6 h] | longer audio gets no waveform (the media is still ready) |
 | `ORB_FFMPEG` | the ffmpeg to use (ffprobe beside it); else `ffmpeg` on `PATH` |
 | `BINGO_API_KEY` (manifest secret, optional), `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory for the Share search; without a key it lists only people who have used the app |
 | `COLLAB_STORE_DEBOUNCE_MS` [2000], `COLLAB_STORE_MAX_DEBOUNCE_MS` [10000] | how soon a live change is written to the database |
@@ -64,23 +67,65 @@ Optional knobs (defaults in brackets):
 
 | What | Limit |
 | --- | --- |
-| Upload | 8 GB per file; refused (507) when it would leave less than `MEDIA_MIN_FREE_BYTES` free |
+| Upload | 8 GB per file; refused (507) when it would leave less than `MEDIA_MIN_FREE_BYTES` free; at most `MEDIA_UPLOAD_SLOTS` (4) streaming at once (429 `busy`) |
 | Media processing | one job at a time per server (probe, poster, peaks first; proxies after) |
 | Renders | one at a time per server; others queue |
 | Timeline frames (`/frame`, agent looks) | 2 drawn at once, 5 s each, small in-memory cache |
-| Agent | one run per cut at a time; 40 tool steps, 10 min, 600k tokens per run |
+| Media steps | `clamp(media seconds × MEDIA_TIMEOUT_FACTOR × share, floor, MEDIA_TIMEOUT_MAX_MS)`: probe 2 min; poster share 1/10, floor 2 min; peaks 1/4, 2 min; edit proxy 1, 5 min; render 2 × the range, 10 min (1 h of media: poster 24 min, peaks 1 h, proxy 4 h, render 8 h); filmstrip thumbs 20 s. A step over its limit is killed and the job fails with a readable error; the queue moves on |
+| Agent | one run per cut at a time; at most 3 queued or running per person (429 `too_many_runs`); 40 tool steps, 10 min, 600k tokens per run |
 | Live updates | 8 MB per update, 32 MB per cut document |
-| JSON bodies (`POST /api/cuts`, `PUT /doc`) | 8 MB |
+| Awareness (presence) | 4 client ids per connection, 4096 bytes per state |
+| Request bodies (`/api`, `/mcp`; not the raw upload) | 9 MB (413 `too_large`); JSON bodies of `POST /api/cuts` and `PUT /doc` 8 MB |
+| Database | 10 s to connect, 30 s per statement (migrations: none) |
 | Activity log / chat kept in a cut | 500 entries / 1000 messages |
 | Versions kept | 500 per cut |
 | Personal keys | 25 active per person |
+
+## Security rules
+
+- **Same origin only for browsers**: every state-changing request under `/api` and `/mcp`, and
+  every `/collab` upgrade, is refused (403 `cross_site`) when it comes from a browser page on
+  another site: an `Origin` that is not the request's `Host` / `X-Forwarded-Host`, a name in
+  `EXOWATT_APP_HOSTNAMES` or `APP_BASE_URL`'s host, or a `Sec-Fetch-Site` of `same-site` /
+  `cross-site`. The `*.apps.exowatt.com` SSO cookie is shared by every internal app, so this is
+  what stops a sibling app from acting as the person. Requests with neither header (the `ocl` CLI,
+  MCP clients, curl with a key or a Google bearer) pass. In development (`NODE_ENV=development`)
+  a loopback page origin on another port (Vite) is accepted for a loopback host.
+- **JSON bodies** must be `content-type: application/json` (415), so a cross-site form or
+  `text/plain` body never reaches a handler.
+- **Server-owned live-doc parts**: only the server writes a cut's `chat`, `jobs` and `info`. A
+  client change to them is undone and its socket closed (1008); after 3 in 10 minutes the person is
+  shut out of that cut for the rest of the window (4403). Activity-log entries a client adds are
+  rewritten to its own identity. One line per offender is logged (`[collab] … (server-owned):
+  undone, socket closed`).
+- **Revoking a personal key** closes every live `/collab` socket it opened (4403).
+- **Leaving a cut** is refused when it would give the person more access through general access.
+
+## Child processes
+
+- ffmpeg and the renderer write temp files under `WORK_DIR`, never the system temp dir: a job's
+  own scratch directory (`WORK_DIR/tmp/<pid>-<job>-*`, removed when the job ends) or
+  `WORK_DIR/pytmp/<pid>` (wiped when the server starts using it; those of dead processes are swept
+  when the workers start). Size the disk for it like `WORK_DIR/tmp`.
+- Children see only `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
+  ORB_FFPROBE, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (plus `PYTHONUNBUFFERED=1` for
+  the renderer): no API keys, S3 or database credentials.
+- Every child leads its own process group; when it ends (done, cancelled, timed out, killed) what
+  is left of the group is killed, and so are the groups still running when the server exits.
+  Cancel is SIGTERM to the renderer first (it removes its partial files), SIGKILL of the group
+  10 s later.
+- A media job that cannot make its scratch directory (full or unwritable `WORK_DIR`) fails "The
+  server's work disk is full or not writable right now…" instead of stalling the queue.
 
 ## Restarts
 
 On SIGTERM the server stops agent runs in progress (each closes its chat message as stopped by
 the server; queued runs wait for the next start), writes every pending live document to the
 database, takes the pending automatic versions, then closes the sockets with code 1012 (clients
-reconnect by themselves). It exits within 10 s.
+reconnect by themselves). It exits within 10 s. From then on the live layer stays closed while the
+last HTTP requests finish: a late live write answers 503 instead of landing in a document nobody
+would save. An unhandled promise rejection anywhere is logged (`[server] unhandled rejection (kept
+running)`) and never takes the process down.
 
 After a start:
 
@@ -100,7 +145,10 @@ The server logs to stdout/stderr; read them where the platform keeps app logs. L
 the module: `[server]`, `[collab]`, `[api]`, `[auth]`, `[cuts]`, `[media]`, `[render]`,
 `[renderer]`, `[jobs]`, `[agent]`, `[mcp]`, `[migrate]`, `[db]`. MCP writes one JSON line per
 write call: `{"audit": "mcp", "tool", "caller", "auth", "cut", "outcome", "audit_id", "at"}`
-(never the arguments).
+(never the arguments). `[auth] rejected: <reason>` (a bad Bearer token) is written at most once
+a minute per reason, with how many were folded into it (`(+12 more in the last 60 s)`). The
+renderer's stderr of a failed timeline frame is logged as `[frame] …`; a failed render or media
+step logs its tail as `[renderer] …` while users only see the readable message.
 
 Quick check: open <https://orb-cut-lite.apps.exowatt.com/api/health> in a signed-in browser (the
 app itself needs no auth for it; the platform's SSO edge may still ask you to sign in):

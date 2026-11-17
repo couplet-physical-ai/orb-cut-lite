@@ -55,8 +55,10 @@ remembered in this browser. Both run through the Exowatt LLM gateway (`claude-so
 
 A finished request that changed the timeline gets a **Revert** button (editors only). Revert undoes
 what that request changed, except what somebody has changed since: a clip you moved after the
-agent trimmed it keeps your move. It lands as one change everyone sees ("reverted the agent's
-edit"). A request can be reverted once.
+agent trimmed it keeps your move. When the agent only shifted clips (a ripple pulled later clips
+earlier), revert shifts them back from where they are now, so a trim someone made to them since
+stays too. It lands as one change everyone sees ("reverted the agent's edit"). A request can be
+reverted once.
 
 Your own ⌘Z does not undo the agent's edits; Revert does. [Versions](guide.md#versions-and-activity)
 can take the whole cut further back.
@@ -65,7 +67,8 @@ can take the whole cut further back.
 
 Viewers can ask too. Their requests get read-only tools: the agent looks and answers, and does not
 offer to make changes ("You can ask questions. Edits need editor access."). The agent always acts
-with the role of the person who asked, never more.
+with the role of the person who asked, never more: each edit and each export re-checks it, so a
+person made a viewer mid-request gets no further changes or exports from that request.
 
 ## Limits
 
@@ -79,6 +82,7 @@ Per request:
 | Prompt | 4,000 characters |
 | Operations per edit batch | 50 |
 | Frames per look | 6, at 480 px wide |
+| Requests waiting or running per person | 3, across all cuts ("You already have 3 agent requests waiting or running…") |
 
 When a request hits a limit, the agent stops and says so ("I reached the limit of 40 tool steps
 per request."); what it changed so far stays and can be reverted. If the model cannot be reached

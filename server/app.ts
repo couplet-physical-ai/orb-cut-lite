@@ -5,13 +5,25 @@
  *
  * Route modules (server/routes/*.ts, server/mcp.ts) each export one `registerXRoutes(app)`; this
  * file mounts them once and never needs editing when a module grows.
+ *
+ * Before any route, /api/* and /mcp get:
+ * - the same-origin rule (server/http.ts `sameOriginOnly`): a non-GET/HEAD/OPTIONS request from
+ *   another site (Sec-Fetch-Site, Origin) is 403 `cross_site`; clients without those headers (CLI,
+ *   MCP clients, curl) pass;
+ * - a 9 MB request-body cap (`MAX_BODY_BYTES`, 413 `too_large`), counted while streaming so a
+ *   chunked body cannot dodge it; the raw upload `PUT /api/media/:mid/content` is exempt (it
+ *   streams to storage with its own limits). JSON bodies must say `content-type:
+ *   application/json` (415 `unsupported_media_type`, `readJson`).
  */
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import type { Health, Me } from "../shared/protocol";
+import type { ApiError } from "../shared/protocol/common";
 import { authMiddleware, requireCaller, type AppEnv } from "./auth";
 import { config, storageKind } from "./config";
 import { dbHealthy } from "./db";
+import { sameOriginOnly } from "./http";
 import { registerMcp } from "./mcp";
 import { openApiDocument } from "./openapi";
 import { registerAgentRoutes } from "./routes/agent";
@@ -22,6 +34,26 @@ import { registerRenderRoutes } from "./routes/renders";
 import { previewCard, serveSpa } from "./static";
 
 const started = Date.now();
+
+/** request bodies under /api (except the raw upload) and /mcp */
+export const MAX_BODY_BYTES = 9 * 1024 * 1024;
+
+/** the raw media upload: streamed to storage, not JSON, not capped here */
+const RAW_UPLOAD = /^\/api\/media\/[^/]+\/content\/?$/;
+
+function capBodies(): MiddlewareHandler<AppEnv> {
+  const limit = bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) => {
+      const body: ApiError = { detail: `The request body is limited to ${MAX_BODY_BYTES / (1024 * 1024)} MB.`, code: "too_large" };
+      return c.json(body, 413);
+    },
+  });
+  return async (c, next) => {
+    if (c.req.method === "PUT" && RAW_UPLOAD.test(c.req.path)) return next();
+    return limit(c, next);
+  };
+}
 
 export function createApp(): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -39,6 +71,13 @@ export function createApp(): Hono<AppEnv> {
     console.error(`[api] ${c.req.method} ${c.req.path}:`, err);
     return c.json({ detail: "Something went wrong on the server.", code: "internal" }, 500);
   });
+
+  // browsers on other sites may not change anything (CSRF); bodies are capped
+  const cap = capBodies();
+  for (const path of ["/api/*", "/mcp", "/mcp/*"]) {
+    app.use(path, sameOriginOnly);
+    app.use(path, cap);
+  }
 
   // no auth: liveness for the platform
   app.get("/api/health", async (c) => {

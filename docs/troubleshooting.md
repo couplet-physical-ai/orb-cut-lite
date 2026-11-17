@@ -40,6 +40,16 @@ panel; to go back further use **Versions** > **Restore…**.
 **"This cut is view-only."**
 You are a viewer. Ask the owner or an editor for **Can edit**.
 
+**"Leaving would give you more access through the cut's general access; ask the owner to remove
+you."**
+You are a viewer on a cut anyone at Exowatt can edit: leaving would make you an editor. Ask the
+owner to remove you instead.
+
+**"Too many changes to parts of this cut only the server writes; try again in a few minutes."**
+Something in that tab (an extension or a script) kept writing the cut's chat, jobs or name
+directly, which only the server may do; the server undid it and shut that person out of this
+cut for 10 minutes. The normal editor never does this: reload without the extension.
+
 ## Media
 
 **"Skipped file.pdf: only video, audio and image files can be added."**
@@ -55,6 +65,15 @@ later or try a smaller file, and tell the owner.
 **The item says Processing failed.**
 The server could not read the file ("This file can't be read as video, audio or an image").
 Re-encode it (H.264 MP4 for video) and upload it again.
+
+**"The server is taking 4 uploads right now. Try again in a few seconds."**
+The server streams at most four uploads at once (for everyone together). In the editor the upload
+fails with this message; add the file again in a moment. A script should retry the same
+`upload_url` after the `Retry-After` seconds.
+
+**"Reading this file took too long…" or "Making the edit proxy took too long…".**
+A processing step has a time limit that grows with the media's length; a file that is very slow
+to decode hit it. Re-encode it (H.264 MP4) and upload it again.
 
 **The item stays on Processing for a long time.**
 Processing runs one file at a time for the whole server; a long video's proxy can keep others
@@ -92,6 +111,10 @@ request)" or "I used up this request's token budget".**
 The request was too big for one go. What it changed so far stays (and can be reverted). Ask for
 the rest in a follow-up, or split the request.
 
+**"You already have 3 agent requests waiting or running…" (429).**
+Each person can have three requests waiting or running at once, across all cuts. Let one finish,
+or **Cancel** one, then ask again.
+
 **Revert answers "The agent is still working on this request; stop it first."**
 Cancel the request, then Revert.
 
@@ -100,6 +123,18 @@ Cancel the request, then Revert.
 **401 from `/mcp` or `/api`.**
 The `Authorization: Bearer ocl_…` header is missing or the key was revoked. Make a new key at
 `/settings/keys`.
+
+**403 `cross_site`: "Cross-site requests are not allowed…".**
+The request came from a browser page on another site (its `Origin` or `Sec-Fetch-Site` said so).
+Call the API from the app itself, or from a script, the `ocl` CLI or an MCP client, which send
+neither header.
+
+**415 `unsupported_media_type`: "Send the request body as JSON with the header content-type:
+application/json."**
+Add `-H 'content-type: application/json'` (curl's `-d` sends a form type by default).
+
+**413 `too_large`: "The request body is limited to 9 MB."**
+Split the request; media goes through the upload (`PUT` to `upload_url`), which has no such cap.
 
 **"A personal key can't create or revoke keys".**
 Manage keys in the browser at `/settings/keys`.
