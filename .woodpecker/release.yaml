@@ -1,0 +1,38 @@
+# Release (Roadrunner): a pushed vX.Y.Z tag builds orb-cut-lite-X.Y.Z.tar.gz in a Dagger node:22
+# container and publishes it: the GitHub release (as exowatt-woodpecker-bot), the internal release
+# feed (forca.apps.exowatt.com, when the forca_feed_upload_token secret exists) and the Homebrew
+# formula in Exowatt-ExoDyne/homebrew-orb. Same steps as `scripts/release.sh --publish` on a laptop;
+# a release that already has the tarball is left as it is (see scripts/release.sh --help).
+#
+# Manual run with the variable RELEASE_BUILD=1 (optionally VERSION=X.Y.Z): build only, nothing is
+# published. Secrets (repo, event tag): github_release_token, forca_feed_upload_token (optional).
+# `$$` escapes `$` for Woodpecker. Docs: packaging/README.md, https://cicd.docs.exowatt.com/macos/
+labels:
+  tier: "0"
+when:
+  - event: tag
+    ref: refs/tags/v*
+  - event: manual
+    evaluate: 'RELEASE_BUILD != nil && RELEASE_BUILD == "1"'
+steps:
+  - name: build
+    image: bash
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - bash packaging/rr-release.sh build
+  - name: publish
+    image: bash
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    environment:
+      GH_TOKEN:
+        from_secret: github_release_token
+      FORCA_FEED_UPLOAD_TOKEN:
+        from_secret: forca_feed_upload_token
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - bash packaging/rr-release.sh publish

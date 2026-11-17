@@ -1,0 +1,11 @@
+{
+  // The CLI (cli/) and its tests (tests/cli/): Node, strict. It imports pure modules from shared/,
+  // server/agent/{timeline,format}.ts and web/lib/mcp-snippets.ts, which are checked with it.
+  // npx tsc --noEmit -p cli/tsconfig.json
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  "include": ["./**/*.ts", "../tests/cli/**/*.ts"]
+}
