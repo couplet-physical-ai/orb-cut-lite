@@ -300,7 +300,9 @@ describe.skipIf(!DB)("security review: live server (Postgres)", () => {
     applyAwarenessUpdate(m.provider.awareness!, encodeAwarenessUpdate(a, ids), "test");
     a.destroy();
     d.destroy();
-    await sleep(400);
+    // the server applies one awareness message at once: some forged state showing up means all of
+    // it was handled (a fixed sleep would pass without checking anything on a slow box)
+    await waitFor(() => presenceOf(cut.id).length > 1, 4000, "the forged states to be handled");
     expect(presenceOf(cut.id).length).toBeLessThanOrEqual(4);
     // a huge state for its own clientID is dropped (the previous state stays)
     m.present({ frame: 7, selection: ["x".repeat(5000)] });
@@ -336,6 +338,8 @@ describe.skipIf(!DB)("security review: live server (Postgres)", () => {
     expect((await api(`/api/keys/${made.body.key.id}`, { method: "DELETE", as: carol })).status).toBe(204);
     await waitFor(() => closes.includes(4403), 4000, "the keyed socket to close");
     expect(denied.join(" ")).toMatch(/key .* was revoked/);
+    await waitFor(() => connectionsOf(cut.id).every((c) => c.email !== carol), 4000, "the server to drop carol's connection");
+    // and the client's reconnects with the revoked key stay out
     await sleep(500);
     expect(connectionsOf(cut.id).filter((c) => c.email === carol)).toHaveLength(0);
     expect((await api<ApiKey[]>("/api/keys", { as: carol })).body.find((k) => k.id === made.body.key.id)?.revoked_at).toBeTruthy();

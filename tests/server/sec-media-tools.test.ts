@@ -8,7 +8,7 @@
  *  - L3: a title and a chapter starting with "-" reach the renderer as values.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -22,14 +22,37 @@ if (tools) process.env.OCL_PYTHON = tools.python;
 
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
-/** pids in the process group `pgid` (ps works the same on macOS and Linux) */
+/**
+ * Live (not zombie) processes in the process group `pgid`. Linux: /proc/<pid>/stat (CI's
+ * node:22-bookworm-slim image has no `ps`); macOS: ps. Throws when neither can be read.
+ */
 function groupMembers(pgid: number): { pid: number; comm: string }[] {
-  const r = spawnSync("ps", ["-A", "-o", "pid=,pgid=,comm="], { encoding: "utf8" });
+  if (process.platform === "linux" && existsSync("/proc/self/stat")) {
+    const out: { pid: number; comm: string }[] = [];
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let stat: string;
+      try {
+        stat = readFileSync(`/proc/${name}/stat`, "utf8");
+      } catch {
+        continue; // exited meanwhile
+      }
+      // "pid (comm) state ppid pgrp ...": comm may hold spaces and parentheses, so split after the last ")"
+      const close = stat.lastIndexOf(")");
+      const [state, , pgrp] = stat.slice(close + 2).split(" ");
+      if (Number(pgrp) === pgid && state !== "Z" && state !== "X") out.push({ pid: Number(name), comm: stat.slice(stat.indexOf("(") + 1, close) });
+    }
+    return out;
+  }
+  const r = spawnSync("ps", ["-A", "-o", "pid=,pgid=,stat=,comm="], { encoding: "utf8" });
+  if (r.error || r.status !== 0 || typeof r.stdout !== "string") {
+    throw new Error(`cannot list processes: no /proc (Linux) and ps failed (${r.error?.message ?? `exit ${r.status}: ${r.stderr}`})`);
+  }
   return r.stdout
     .split("\n")
     .map((l) => l.trim().split(/\s+/))
-    .filter((p) => p.length >= 3 && Number(p[1]) === pgid)
-    .map((p) => ({ pid: Number(p[0]), comm: p.slice(2).join(" ") }));
+    .filter((p) => p.length >= 4 && Number(p[1]) === pgid && !p[2].startsWith("Z"))
+    .map((p) => ({ pid: Number(p[0]), comm: p.slice(3).join(" ") }));
 }
 
 async function until(ok: () => boolean, ms = 10_000): Promise<boolean> {

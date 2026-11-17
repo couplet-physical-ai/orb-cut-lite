@@ -10,7 +10,7 @@
  *  - L11: a frame the renderer fails on answers a generic 500; its stderr goes to the server log.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -270,18 +270,22 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     const cut = await createCut("No scratch");
     const tmp = join(process.env.WORK_DIR!, "tmp");
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    chmodSync(tmp, 0o500); // like ENOSPC/EACCES: mkdtemp fails
+    // like ENOSPC/EACCES, mkdir fails: a regular file where the scratch root must be (EEXIST). Not
+    // a chmod: CI runs as root, and root writes into a 0500 directory.
+    rmSync(tmp, { recursive: true, force: true });
+    writeFileSync(tmp, "not a directory\n");
     let failed: Media;
     try {
       const m = await uploadFile(cut, "a.mp4", readBytes(makeVideo(tools!, join(work, "a.mp4"), { seconds: 1, source: "color=c=red" })));
       failed = await waitMedia(m.id, (x) => x.status !== "processing");
       await idle();
     } finally {
-      chmodSync(tmp, 0o700);
+      rmSync(tmp, { force: true });
+      mkdirSync(tmp, { recursive: true });
       errors.mockRestore();
     }
     expect(failed.status).toBe("failed");
-    expect(failed.error).toMatch(/work disk is full or not writable right now \(EACCES\)/);
+    expect(failed.error).toMatch(/work disk is full or not writable right now \(EEXIST\)/);
     expect(failed.error).not.toContain(tmp);
     const ok = await uploadFile(cut, "b.mp4", readBytes(makeVideo(tools!, join(work, "b.mp4"), { seconds: 1, source: "color=c=green" })));
     expect((await waitMedia(ok.id, (x) => x.status !== "processing")).status).toBe("ready");

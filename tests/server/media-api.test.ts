@@ -14,7 +14,7 @@ import { join } from "node:path";
 import v8 from "node:v8";
 import { runInNewContext } from "node:vm";
 import { serve } from "@hono/node-server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { emptyDoc, makeClip } from "../../shared/model/doc";
 import type { CreateMediaResponse, Cut, Media, PeaksMeta } from "../../shared/protocol";
 import { countFrames, findTools, jpegSize, keyframes, makeAudio, makeImage, makeVideo, readBytes } from "../fixtures/media/make";
@@ -146,9 +146,9 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     const d = await declare(cut, "big.mp4", size, "video/mp4");
     expect(d.status).toBe(201);
     // the client runs in its own process, like a browser: generate the body on the fly (1 MiB
-    // chunks), hash it as it goes, PUT it, print {status, body, sha256}. Only the server is measured
-    // here (an in-process undici client buffers ahead of the socket on Node 22/24 and would be
-    // counted as server memory).
+    // chunks), hash it as it goes, PUT it, print a "progress" line every 2 MiB handed to fetch,
+    // then {status, body, sha256}. Only the server is measured here (an in-process undici client
+    // buffers ahead of the socket on Node 22/24 and would be counted as server memory).
     const client = `
       const { createHash } = require("node:crypto");
       const size = ${size};
@@ -163,34 +163,55 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
           hash.update(out);
           sent += out.length;
           ctl.enqueue(out);
+          if (sent % (2 * 1024 * 1024) === 0) process.stdout.write("progress\\n");
         },
       });
       fetch(${JSON.stringify(base + d.body.upload_url)}, { method: "PUT", headers: { "x-dev-user": ${JSON.stringify(alice)}, "content-type": "video/mp4", "content-length": String(size) }, body, duplex: "half" })
-        .then(async (r) => process.stdout.write(JSON.stringify({ status: r.status, body: await r.json(), sha256: hash.digest("hex") })))
+        .then(async (r) => process.stdout.write(JSON.stringify({ status: r.status, body: await r.json(), sha256: hash.digest("hex") }) + "\\n"))
         .catch((e) => { process.stderr.write(String(e)); process.exit(1); });
     `;
-    // measure live memory, not garbage: a full GC before every sample
+    // measure live memory, not garbage: a full GC before every sample, one sample per 2 MiB the
+    // client sends (~25 for 50 MB, whatever the box's speed). The server runs on this very thread:
+    // sampling on a timer instead (a full GC every 10 ms) starved it on a loaded CI runner, where
+    // one GC took longer than the period: every write round trip of the upload then paid a full
+    // GC, 50 MB took 68 s, the test timed out and its timer slowed every test after it.
     v8.setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
     gc();
     const rss0 = process.memoryUsage().rss;
     let peak = rss0;
-    const sampler = setInterval(() => {
+    let samples = 0;
+    let gcMs = 0;
+    const sample = () => {
+      const g0 = performance.now();
       gc();
       peak = Math.max(peak, process.memoryUsage().rss);
-    }, 10);
+      gcMs += performance.now() - g0;
+      samples++;
+    };
+    let uploader: ReturnType<typeof spawn> | null = null;
+    // a failure or a timeout must not leave the client streaming into the next tests
+    onTestFinished(() => {
+      if (uploader && uploader.exitCode === null && uploader.signalCode === null) uploader.kill("SIGKILL");
+    });
     const t0 = Date.now();
     const out = await new Promise<string>((resolve, reject) => {
       const child = spawn(process.execPath, ["-e", client], { stdio: ["ignore", "pipe", "pipe"] });
+      uploader = child;
       let stdout = "";
       let stderr = "";
-      child.stdout.on("data", (b) => (stdout += b));
+      child.stdout.on("data", (b: Buffer) => {
+        stdout += b;
+        if (b.includes("progress\n")) sample();
+      });
       child.stderr.on("data", (b) => (stderr += b));
       child.on("error", reject);
-      child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(`upload client exited ${code}: ${stderr}`))));
+      child.on("close", (code) => (code === 0 ? resolve(stdout.split("\n").filter((l) => l && l !== "progress").pop() ?? "") : reject(new Error(`upload client exited ${code}: ${stderr}`))));
     });
     timings.upload_50mb = Date.now() - t0;
-    clearInterval(sampler);
+    sample(); // one last look, with the body in
+    timings.upload_gc_samples = samples;
+    timings.upload_gc_ms = Math.round(gcMs);
     const res = JSON.parse(out) as { status: number; body: Media; sha256: string };
     const m = res.body;
     expect(res.status, JSON.stringify(m)).toBe(200);

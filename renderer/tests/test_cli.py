@@ -41,14 +41,48 @@ def write_json(path, obj):
     return path
 
 
+# Linux reads /proc (CI's node:22-bookworm-slim image has no `ps`); macOS asks ps.
+LINUX_PROC = sys.platform.startswith("linux") and os.path.exists("/proc/self/stat")
+
+
+def _proc_stat(pid):
+    """(state, ppid) of `pid` from /proc/<pid>/stat, None when it is gone"""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    rest = stat[stat.rindex(")") + 2:].split()  # "pid (comm) state ppid ...": comm may hold spaces
+    return rest[0], int(rest[1])
+
+
+def _ps(*args):
+    try:
+        return subprocess.run(["ps", *args], capture_output=True, text=True)
+    except FileNotFoundError as e:
+        raise RuntimeError("cannot list processes: no /proc (Linux) and no ps") from e
+
+
 def children_of(pid):
-    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
-    return [int(a) for a, b in (ln.split() for ln in out.splitlines() if ln.strip()) if int(b) == pid]
+    if LINUX_PROC:
+        kids = []
+        for name in os.listdir("/proc"):
+            st = _proc_stat(name) if name.isdigit() else None
+            if st and st[1] == pid:
+                kids.append(int(name))
+        return kids
+    r = _ps("-A", "-o", "pid=,ppid=")
+    if r.returncode != 0:
+        raise RuntimeError(f"ps failed: {r.stderr}")
+    return [int(a) for a, b in (ln.split() for ln in r.stdout.splitlines() if ln.strip()) if int(b) == pid]
 
 
 def alive(pid):
-    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    stat = r.stdout.strip()
+    """running (a zombie is not)"""
+    if LINUX_PROC:
+        st = _proc_stat(pid)
+        return st is not None and st[0] not in ("Z", "X")
+    stat = _ps("-o", "stat=", "-p", str(pid)).stdout.strip()
     return bool(stat) and not stat.startswith("Z")
 
 
