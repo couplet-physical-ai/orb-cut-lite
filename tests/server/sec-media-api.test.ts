@@ -144,54 +144,74 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
         .then((r) => r.status)
         .catch(() => -1);
     });
-    const t0 = Date.now();
-    while (upload.uploadsInFlight().uploads < 4) {
-      if (Date.now() - t0 > 10_000) throw new Error(`only ${upload.uploadsInFlight().uploads} uploads in flight`);
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(upload.uploadsInFlight().bytes).toBe(sizes.reduce((a, b) => a + b, 0));
-
-    // the 5th: refused at once, before its body is read
-    const fifth = await declare(cut, "fifth.mp4", 10);
-    const busy = await api<{ code: string; detail: string }>(fifth.body.upload_url, { method: "PUT", body: new Uint8Array(10), headers: { "content-type": "video/mp4" } });
-    expect(busy.status).toBe(429);
-    expect(busy.body.code).toBe("busy");
-    expect(busy.headers.get("retry-after")).toBe("5");
-
-    // a reserve that fits the disk only without the 1 GiB in flight
-    const keep = upload.mediaLimits.minFreeBytes;
-    if (diskCheck) {
-      upload.mediaLimits.minFreeBytes = free - GiB / 2;
-      try {
-        const short = await declare(cut, "short.mp4", 1000);
-        expect(short.status).toBe(507);
-      } finally {
-        upload.mediaLimits.minFreeBytes = keep;
+    // release the held uploads whatever happens, so a failure never leaks slots into later tests
+    let released = false;
+    try {
+      // the slot is taken synchronously but the declared bytes only after the disk check's await:
+      // wait for both, or an upload can be seen holding a slot with its bytes not yet counted
+      const sum = sizes.reduce((a, b) => a + b, 0);
+      const t0 = Date.now();
+      for (;;) {
+        const now = upload.uploadsInFlight();
+        if (now.uploads === 4 && now.bytes === sum) break;
+        if (Date.now() - t0 > 10_000) throw new Error(`in flight ${JSON.stringify(now)}, expected 4 uploads and ${sum} bytes`);
+        await new Promise((r) => setTimeout(r, 10));
       }
-    }
 
-    // let them go: the big one is cut off, the small ones finish
-    controllers[0].error(new Error("client went away"));
-    for (let i = 1; i < 4; i++) {
-      controllers[i].enqueue(new Uint8Array(4096 - 1024).fill(i + 1));
-      controllers[i].close();
-    }
-    const statuses = await Promise.all(puts);
-    expect(statuses.slice(1)).toEqual([200, 200, 200]);
-    const t1 = Date.now();
-    while (upload.uploadsInFlight().uploads > 0) {
-      if (Date.now() - t1 > 10_000) throw new Error("uploads never finished");
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(upload.uploadsInFlight()).toEqual({ uploads: 0, bytes: 0 });
-    // a slot is free again
-    expect((await api(fifth.body.upload_url, { method: "PUT", body: new Uint8Array(10).fill(9), headers: { "content-type": "video/mp4" } })).status).toBe(200);
-    if (diskCheck) {
-      upload.mediaLimits.minFreeBytes = free - GiB / 2;
-      try {
-        expect((await declare(cut, "fits.mp4", 1000)).status).toBe(201);
-      } finally {
-        upload.mediaLimits.minFreeBytes = keep;
+      // the 5th: refused at once, before its body is read
+      const fifth = await declare(cut, "fifth.mp4", 10);
+      const busy = await api<{ code: string; detail: string }>(fifth.body.upload_url, { method: "PUT", body: new Uint8Array(10), headers: { "content-type": "video/mp4" } });
+      expect(busy.status).toBe(429);
+      expect(busy.body.code).toBe("busy");
+      expect(busy.headers.get("retry-after")).toBe("5");
+
+      // a reserve that fits the disk only without the 1 GiB in flight
+      const keep = upload.mediaLimits.minFreeBytes;
+      if (diskCheck) {
+        upload.mediaLimits.minFreeBytes = free - GiB / 2;
+        try {
+          const short = await declare(cut, "short.mp4", 1000);
+          expect(short.status).toBe(507);
+        } finally {
+          upload.mediaLimits.minFreeBytes = keep;
+        }
+      }
+
+      // let them go: the big one is cut off, the small ones finish
+      controllers[0].error(new Error("client went away"));
+      for (let i = 1; i < 4; i++) {
+        controllers[i].enqueue(new Uint8Array(4096 - 1024).fill(i + 1));
+        controllers[i].close();
+      }
+      released = true;
+      const statuses = await Promise.all(puts);
+      expect(statuses.slice(1)).toEqual([200, 200, 200]);
+      const t1 = Date.now();
+      while (upload.uploadsInFlight().uploads > 0) {
+        if (Date.now() - t1 > 10_000) throw new Error("uploads never finished");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(upload.uploadsInFlight()).toEqual({ uploads: 0, bytes: 0 });
+      // a slot is free again
+      expect((await api(fifth.body.upload_url, { method: "PUT", body: new Uint8Array(10).fill(9), headers: { "content-type": "video/mp4" } })).status).toBe(200);
+      if (diskCheck) {
+        upload.mediaLimits.minFreeBytes = free - GiB / 2;
+        try {
+          expect((await declare(cut, "fits.mp4", 1000)).status).toBe(201);
+        } finally {
+          upload.mediaLimits.minFreeBytes = keep;
+        }
+      }
+    } finally {
+      if (!released) {
+        for (const c of controllers) {
+          try {
+            c?.close();
+          } catch {
+            // already errored or closed
+          }
+        }
+        await Promise.all(puts);
       }
     }
     await idle();
