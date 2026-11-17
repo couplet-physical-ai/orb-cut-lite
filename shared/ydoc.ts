@@ -513,3 +513,59 @@ export function touchesTimeline(tr: Y.Transaction, ydoc: Y.Doc): boolean {
 export function touchesLog(tr: Y.Transaction, ydoc: Y.Doc): boolean {
   return tr.changed.has(cutTypes(ydoc).log as unknown as Y.AbstractType<Y.YEvent<any>>);
 }
+
+// ---------------------------------------------------------------- versions
+
+/**
+ * JSON with object keys sorted at every level: two docs are the same version exactly when their
+ * `stableJson` is equal, whatever key order they were stored with (Postgres `jsonb` reorders keys).
+ */
+export function stableJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x: unknown) => {
+    if (!x || typeof x !== "object" || Array.isArray(x)) return x;
+    const o = x as Fields;
+    const out: Fields = {};
+    for (const k of Object.keys(o).sort()) out[k] = o[k];
+    return out;
+  });
+}
+
+/**
+ * The log entries after the one with id `lastId` (all of them when `lastId` is null or no longer in
+ * the capped log).
+ */
+export function logSince(entries: readonly LogEntry[], lastId: string | null | undefined): LogEntry[] {
+  if (!lastId) return [...entries];
+  for (let i = entries.length - 1; i >= 0; i--) if (entries[i].id === lastId) return entries.slice(i + 1);
+  return [...entries];
+}
+
+export interface LogSummary {
+  /** distinct summaries in order, joined with "; " and truncated to `maxLen` (with "…"); "" when none */
+  summary: string;
+  /** the most frequent author (ties: the one who wrote last), or null when there are no entries */
+  by: { email: string; name: string } | null;
+}
+
+/** What a version made of these log entries says: "moved a clip; trimmed Intro", by its main author. */
+export function summarizeLog(entries: readonly LogEntry[], maxLen = 500): LogSummary {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  const count = new Map<string, { n: number; last: number; name: string }>();
+  entries.forEach((e, i) => {
+    const s = typeof e.summary === "string" ? e.summary.trim() : "";
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      parts.push(s);
+    }
+    if (typeof e.by === "string" && e.by) {
+      const c = count.get(e.by) ?? { n: 0, last: -1, name: "" };
+      count.set(e.by, { n: c.n + 1, last: i, name: typeof e.name === "string" && e.name ? e.name : c.name || e.by });
+    }
+  });
+  let summary = parts.join("; ");
+  if (summary.length > maxLen) summary = `${summary.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  let best: { email: string; n: number; last: number; name: string } | null = null;
+  for (const [email, c] of count) if (!best || c.n > best.n || (c.n === best.n && c.last > best.last)) best = { email, ...c };
+  return { summary, by: best ? { email: best.email, name: best.name } : null };
+}

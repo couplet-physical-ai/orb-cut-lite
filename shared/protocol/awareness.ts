@@ -42,6 +42,32 @@ export function colorFor(email: string): string {
   return PRESENCE_COLORS[h % PRESENCE_COLORS.length];
 }
 
+/**
+ * What the server keeps of an awareness state a browser sent: `user` is always the connection's
+ * own signed-in identity (a state claiming another email, name or `kind: "agent"` is rewritten),
+ * and agent-only fields (`run_id`) are dropped. Agents are server-side participants only. A state
+ * without `user` keeps having none. Pure; returns a new object (or the input when it is not an
+ * object).
+ */
+export function sanitizeClientAwareness(raw: unknown, caller: { email: string; name: string; picture: string | null }): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const out: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete out.run_id;
+  if ("user" in out) {
+    const email = caller.email.toLowerCase();
+    out.user = { email, name: caller.name, picture: caller.picture, color: colorFor(email), kind: "human" } satisfies AwarenessUser;
+  }
+  return out;
+}
+
+/** true when a client-sent state claims to be someone other than `email` (or an agent) */
+export function impersonates(raw: unknown, email: string): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  const u = (raw as { user?: unknown }).user as Partial<AwarenessUser> | undefined;
+  if (!u || typeof u !== "object") return false;
+  return typeof u.email !== "string" || u.email.toLowerCase() !== email.toLowerCase() || u.kind === "agent";
+}
+
 /** A partial or foreign awareness value -> a full state, or null when it carries no user. */
 export function normalizeAwareness(v: unknown): AwarenessState | null {
   if (!v || typeof v !== "object") return null;

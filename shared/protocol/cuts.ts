@@ -9,9 +9,13 @@
  * anyone else at Exowatt gets the cut's `general_access` (`edit` -> editor, `view` -> viewer,
  * `none` -> no access, 404). Editors and owners edit; only the owner renames-with-access-change,
  * deletes, and manages members (editors may add viewers/editors: see `PUT /members`).
+ *
+ * Role changes are live: a person demoted to viewer keeps their open /collab connection but it
+ * turns read-only at once (the server re-sends `authenticated` with scope `readonly`); a person who
+ * loses access has their socket closed (`COLLAB_CLOSE.revoked`, see ./collab.ts).
  */
 import type { CutDoc } from "../model/types";
-import type { IsoTime, Person, Uuid } from "./common";
+import type { ApiError, IsoTime, Person, Uuid } from "./common";
 
 export type Role = "owner" | "editor" | "viewer";
 export type GeneralAccess = "edit" | "view" | "none";
@@ -56,6 +60,8 @@ export interface CutSummary {
   fps?: number | null;
   /** a poster for the list card (first media poster or a frame), when the server has one */
   poster_url?: string | null;
+  /** people with explicit access: the owner + member rows (general_access not counted) */
+  member_count?: number;
 }
 
 /** A member row (`cut_members`), with the person's profile. */
@@ -100,22 +106,43 @@ export interface UpdateCutRequest {
 
 /** `GET /api/cuts/:id/members` -> `Member[]` (owner first). */
 
-/**
- * `PUT /api/cuts/:id/members` -> `Member[]` (the full list after the change).
- * Upsert: each listed email gets that role (added if new); people not listed are unchanged.
- * Owner: any change. Editor: may add people as editor/viewer, may not demote/remove others.
- * The owner's own row cannot be changed here (400).
- */
-export interface PutMembersRequest {
-  members: { email: string; role: Exclude<Role, "owner"> }[];
+/** One member change of `PUT /api/cuts/:id/members`. */
+export interface PutMemberRequest {
+  /** an allowed-domain address (exowatt.com); case-insensitive */
+  email: string;
+  /** `owner` hands the cut over: that person becomes the owner, the old owner becomes an editor */
+  role: Role;
 }
 
-/** `DELETE /api/cuts/:id/members/:email` -> 204 (owner; or anyone removing themselves). */
+/**
+ * `PUT /api/cuts/:id/members` -> `Member[]` (the full list after the change).
+ * Body: one change `{email, role}`, or several `{members: [{email, role}, …]}` (applied in order).
+ * Upsert: each listed email gets that role (added if new); people not listed are unchanged.
+ * Owner: any change, including `role: "owner"` (ownership transfer; there is always exactly one
+ * owner). Editor: may add NEW people as editor/viewer; may not change anyone already listed.
+ * Viewer: 403. The owner's own role cannot be lowered here (400: hand ownership over first).
+ * Takes effect live on open /collab connections.
+ */
+export interface PutMembersRequest {
+  members?: PutMemberRequest[];
+  email?: string;
+  role?: Role;
+}
+
+/**
+ * `DELETE /api/cuts/:id/members/:email` -> 204 (owner removes anyone but themselves; anyone removes
+ * themselves). 404 `not_member` when the person has no member row. The person keeps whatever
+ * `general_access` gives them; if that is nothing, their open /collab sockets close.
+ */
 
 /** `GET /api/cuts/:id/doc` -> the live doc (the Y.Doc read through shared/ydoc `ydocToCutDoc`). */
 export interface CutDocResponse {
   doc: CutDoc;
-  /** latest saved version number (0 when no version has been snapshotted yet) */
+  /**
+   * the latest version number; the server snapshots the live doc first when it has moved on, so
+   * `doc` is exactly version `version` (pass it back as `base_version`). 0 only for cuts that have
+   * no versions at all.
+   */
   version: number;
   updated_at: IsoTime | null;
 }
@@ -127,8 +154,22 @@ export interface CutDocResponse {
  */
 export interface PutCutDocRequest {
   doc: CutDoc;
-  /** past tense, what changed: "tightened the intro to 8 s" */
+  /** past tense, what changed: "tightened the intro to 8 s" (default "edited the cut") */
   summary: string;
+  /**
+   * optimistic concurrency: the `version` your doc was based on (from `GET /doc`). When the live
+   * timeline is no longer exactly that version, the server answers 409 `CutDocConflict` with the
+   * current doc and its version (rebase onto it and retry). Omit to overwrite unconditionally.
+   */
+  base_version?: number;
+}
+
+/** 409 body of `PUT /api/cuts/:id/doc` when `base_version` is stale. */
+export interface CutDocConflict extends ApiError {
+  code: "conflict";
+  /** the version of `doc` (snapshotted for you when the live doc had moved on) */
+  version: number;
+  doc: CutDoc;
 }
 
 export interface PutCutDocResponse {
@@ -144,8 +185,12 @@ export interface Version {
   by: Person | null;
   summary: string;
   created_at: IsoTime;
-  /** what made it: an explicit save (PUT /doc), an agent run, a restore, or the periodic snapshot */
-  kind?: "save" | "agent" | "restore" | "auto";
+  /**
+   * what made it. The server writes `auto` (the live doc, at most every 60 s of editing and when
+   * the last editor leaves), `manual` (`PUT /doc`), `restore` and `import` (created with a doc).
+   * `save` / `agent` are reserved (never written today).
+   */
+  kind?: "save" | "agent" | "restore" | "auto" | "manual" | "import";
 }
 
 /** `GET /api/cuts/:id/versions` -> `Version[]` (newest first). */
@@ -157,7 +202,19 @@ export interface VersionWithDoc extends Version {
 
 /** `POST /api/cuts/:id/versions/:n/restore` (editor) -> `PutCutDocResponse` (the restore is itself a new version). */
 
-/** `GET /api/people?q=<text>` -> `Person[]` (known users matching name/email, max 20). */
+/**
+ * `GET /api/people?q=<text>` -> `PersonHit[]` (max 20): people who have signed in to Orb Cut Lite
+ * (name/email contains `q`, most recently seen first), then active Exowatt people from the Bingo
+ * directory when the server has a Bingo key. Empty `q`: recent users.
+ */
 export interface PeopleQuery {
   q?: string;
+}
+
+/** One `GET /api/people` result. */
+export interface PersonHit extends Person {
+  title?: string | null;
+  department?: string | null;
+  /** `users`: has signed in here; `bingo`: from the people directory */
+  source?: "users" | "bingo";
 }

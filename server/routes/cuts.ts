@@ -1,50 +1,66 @@
 /**
  * Cuts, members, docs, versions, people (contract: shared/protocol/cuts.ts).
  *
- * Foundation implements what the web shell needs: list, create, get, GET doc. Everything else
- * is a 501 stub that the collab wave replaces (PATCH/DELETE cut, members, PUT doc, versions,
- * restore, people).
+ *   GET    /api/cuts?scope=mine|shared|all     the home list (role, member count, duration)
+ *   POST   /api/cuts                           create (+ version 1)
+ *   GET    /api/cuts/:id                       viewer+
+ *   PATCH  /api/cuts/:id                       name/description: editor+ (live rename); general_access: owner
+ *   DELETE /api/cuts/:id                       owner: archive + close every live connection
+ *   GET    /api/cuts/:id/members               viewer+
+ *   PUT    /api/cuts/:id/members               owner: any change incl. ownership transfer; editor: add new people
+ *   DELETE /api/cuts/:id/members/:email        owner: anyone but themselves; anyone: themselves
+ *   GET    /api/cuts/:id/doc                   viewer+: the live doc + the version it exactly is
+ *   PUT    /api/cuts/:id/doc                   editor+: replace the timeline (422 invalid, 409 stale base_version)
+ *   GET    /api/cuts/:id/versions[/:n]         viewer+
+ *   POST   /api/cuts/:id/versions/:n/restore   editor+: one live change everyone sees + a `restore` version
+ *   GET    /api/people?q=                      signed-in users + the Bingo directory (BINGO_API_KEY)
+ *
+ * Every access change is applied live to open /collab connections (`refreshCutAccess`).
  */
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
+import type { ZodType } from "zod";
 import { z } from "zod";
-import { normalizeDoc, emptyDoc } from "../../shared/model/doc";
+import { emptyDoc, normalizeDoc, sequenceDuration } from "../../shared/model/doc";
 import type { CutDoc } from "../../shared/model/types";
 import { validateDoc } from "../../shared/model/validate";
-import { COLLAB_PATH, cutDocName } from "../../shared/protocol/collab";
+import { COLLAB_CLOSE, COLLAB_LIMITS, COLLAB_PATH, cutDocName } from "../../shared/protocol/collab";
 import { nameFromEmail, type Person } from "../../shared/protocol/common";
-import { roleCanEdit, type Cut, type CutDocResponse, type CutScope, type CutSummary, type Member, type Role } from "../../shared/protocol/cuts";
+import {
+  roleCanEdit,
+  type Cut,
+  type CutDocConflict,
+  type CutDocResponse,
+  type CutScope,
+  type CutSummary,
+  type Member,
+  type PersonHit,
+  type PutCutDocResponse,
+  type Role,
+  type Version,
+  type VersionWithDoc,
+} from "../../shared/protocol/cuts";
 import type { Endpoint } from "../../shared/protocol";
-import { requireCutRole, type CutRow } from "../access";
-import { ensureUser, requireCaller, type AppEnv } from "../auth";
-import { readCutDoc, seedCutState } from "../collab";
-import { iso, one, query } from "../db";
+import { canonicalCutDoc } from "../../shared/ydoc";
+import { atLeast, cutAccess, requireCutRole, type CutRow } from "../access";
+import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
+import { closeCutConnections, flushSnapshot, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDoc, type ServerOrigin } from "../collab";
+import { iso, maybeOne, one, query, tx } from "../db";
 import { apiError, readJson, uuidParam } from "../http";
 import { registerStubs } from "./stubs";
 
-/** endpoints of this module that are still 501 (collab wave: implement and remove) */
-export const CUTS_STUBS: readonly Endpoint[] = [
-  "PATCH /api/cuts/:id",
-  "DELETE /api/cuts/:id",
-  "GET /api/cuts/:id/members",
-  "PUT /api/cuts/:id/members",
-  "DELETE /api/cuts/:id/members/:email",
-  "PUT /api/cuts/:id/doc",
-  "GET /api/cuts/:id/versions",
-  "GET /api/cuts/:id/versions/:n",
-  "POST /api/cuts/:id/versions/:n/restore",
-  "GET /api/people",
-];
+/** endpoints of this module that are still 501 (none: every cuts-area endpoint is real) */
+export const CUTS_STUBS: readonly Endpoint[] = [];
 
 // ---------------------------------------------------------------- serialization
 
-type CutListRow = CutRow & { member_role: Role | null; owner_name: string | null; owner_picture: string | null; role: Role };
+type CutListRow = CutRow & { member_role: Role | null; owner_name: string | null; owner_picture: string | null; role: Role; member_count: number };
 
 export function person(email: string, name?: string | null, picture?: string | null): Person {
   return { email, name: name?.trim() || nameFromEmail(email), picture: picture ?? null };
 }
 
-export function toSummary(row: CutRow & { owner_name?: string | null; owner_picture?: string | null }, role: Role): CutSummary {
-  return {
+export function toSummary(row: CutRow & { owner_name?: string | null; owner_picture?: string | null; member_count?: number | null }, role: Role): CutSummary {
+  const out: CutSummary = {
     id: row.id,
     name: row.name,
     description: row.description,
@@ -58,6 +74,8 @@ export function toSummary(row: CutRow & { owner_name?: string | null; owner_pict
     fps: row.fps,
     poster_url: null,
   };
+  if (typeof row.member_count === "number") out.member_count = row.member_count;
+  return out;
 }
 
 export async function membersOf(cut: CutRow): Promise<Member[]> {
@@ -79,14 +97,68 @@ export async function toCut(cut: CutRow, role: Role): Promise<Cut> {
   const members = await membersOf(cut);
   const owner = members[0];
   return {
-    ...toSummary({ ...cut, owner_name: owner.name, owner_picture: owner.picture }, role),
+    ...toSummary({ ...cut, owner_name: owner.name, owner_picture: owner.picture, member_count: members.length }, role),
     members,
     can_edit: roleCanEdit(role),
     collab: { path: COLLAB_PATH, document: cutDocName(cut.id) },
   };
 }
 
-// ---------------------------------------------------------------- handlers
+/** a person's writes through the API, attributed to them */
+function originOf(caller: Caller): ServerOrigin {
+  return { by: caller.email, name: caller.name, kind: "human" };
+}
+
+const warn = (what: string) => (err: unknown) => {
+  console.warn(`[cuts] ${what}:`, (err as Error).message);
+  return null;
+};
+
+/** a JSON body of at most `limit` bytes (413 above), validated with `schema` (400) */
+async function readBoundedJson<T>(c: Context, schema: ZodType<T>, limit: number): Promise<T> {
+  const declared = Number(c.req.header("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > limit) throw apiError(413, `The request body is limited to ${Math.round(limit / (1024 * 1024))} MB.`, { code: "too_large" });
+  const text = await c.req.text();
+  if (Buffer.byteLength(text) > limit) throw apiError(413, `The request body is limited to ${Math.round(limit / (1024 * 1024))} MB.`, { code: "too_large" });
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw apiError(400, "The request body must be JSON.", { code: "bad_json" });
+  }
+  const r = schema.safeParse(body);
+  if (!r.success) {
+    const issue = r.error.issues[0];
+    const where = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+    throw apiError(400, `${where}${issue?.message ?? "invalid request"}`, { code: "bad_request" });
+  }
+  return r.data;
+}
+
+function invalidDoc(errors: { path: string; message: string }[]) {
+  return apiError(422, "The doc is not a valid orb-cut/1 document.", { code: "invalid_doc", errors: errors.slice(0, 50) });
+}
+
+/** `:n` of a version route: a positive integer, else 404 */
+function versionParam(c: Context): number {
+  const raw = c.req.param("n") ?? "";
+  const n = /^\d{1,9}$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isInteger(n) || n < 1) throw apiError(404, "No such version.", { code: "not_found" });
+  return n;
+}
+
+/** `:email` of a member route, decoded and lowercased */
+function emailParam(c: Context): string {
+  let v = c.req.param("email") ?? "";
+  try {
+    if (v.includes("%")) v = decodeURIComponent(v);
+  } catch {
+    /* keep it raw */
+  }
+  return v.trim().toLowerCase();
+}
+
+// ---------------------------------------------------------------- schemas
 
 const createSchema = z.object({
   name: z.string().trim().min(1, "name is required").max(200),
@@ -94,28 +166,125 @@ const createSchema = z.object({
   doc: z.record(z.string(), z.unknown()).optional(),
 });
 
+const patchSchema = z.object({
+  name: z.string().trim().min(1, "name can't be empty").max(200).optional(),
+  description: z.string().max(5000).optional(),
+  general_access: z.enum(["edit", "view", "none"]).optional(),
+});
+
+const memberSchema = z.object({
+  email: z.string().trim().min(3).max(320),
+  role: z.enum(["owner", "editor", "viewer"]),
+});
+const putMembersSchema = z.union([z.object({ members: z.array(memberSchema).min(1, "members is empty").max(100) }), memberSchema]);
+
+const putDocSchema = z.object({
+  doc: z.record(z.string(), z.unknown()),
+  summary: z.string().max(2000).optional(),
+  base_version: z.number().int().min(0).optional(),
+});
+
+// ---------------------------------------------------------------- people (users + Bingo)
+
+/** knobs of the Bingo lookup (tests shorten them) */
+export const peopleTuning = { timeoutMs: 3000, cacheMs: 60_000, backoffMs: 30_000, cacheMax: 512, limit: 20 };
+
+const bingoCache = new Map<string, { at: number; hits: PersonHit[] }>();
+let bingoDownUntil = 0;
+
+/** forget cached Bingo answers and the error back-off (tests) */
+export function resetPeopleCache(): void {
+  bingoCache.clear();
+  bingoDownUntil = 0;
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+/**
+ * Active Exowatt people whose name or email contains `q`, from Bingo (Exowatt's people
+ * directory: GET {BINGO_URL}/api/v1/people?status=ACTIVE&limit=20&q=, Bearer BINGO_API_KEY; the
+ * orb-studio-cloud people router is the reference). [] without a key; throws when Bingo fails.
+ * Cached 60 s per query; after a failure Bingo is skipped for 30 s.
+ */
+async function searchBingo(q: string): Promise<PersonHit[]> {
+  const key = (process.env.BINGO_API_KEY ?? "").trim();
+  if (!key) return [];
+  if (Date.now() < bingoDownUntil) throw new Error("Bingo failed recently; skipping it for a moment");
+  const base = ((process.env.BINGO_URL ?? "").trim() || "https://bingo.apps.exowatt.com").replace(/\/+$/, "");
+  const ck = `${base}\n${q.toLowerCase()}`;
+  const hit = bingoCache.get(ck);
+  if (hit && Date.now() - hit.at < peopleTuning.cacheMs) return hit.hits;
+  const url = new URL(`${base}/api/v1/people`);
+  url.searchParams.set("status", "ACTIVE");
+  url.searchParams.set("limit", String(peopleTuning.limit));
+  if (q) url.searchParams.set("q", q);
+  let hits: PersonHit[];
+  try {
+    const r = await fetch(url, { headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "orb-cut-lite" }, signal: AbortSignal.timeout(peopleTuning.timeoutMs) });
+    if (!r.ok) throw new Error(`people search answered HTTP ${r.status}`);
+    const body = (await r.json()) as { people?: unknown };
+    const people = Array.isArray(body?.people) ? (body.people as Record<string, unknown>[]) : [];
+    hits = people
+      .filter((p) => p && typeof p === "object" && (p.status ?? "ACTIVE") === "ACTIVE" && typeof p.email === "string" && emailAllowed(p.email))
+      .map((p) => {
+        const email = String(p.email).trim().toLowerCase();
+        const dept = p.department;
+        return {
+          email,
+          name: str(p.name) ?? nameFromEmail(email),
+          picture: str(p.picture),
+          title: str(p.title),
+          department: dept && typeof dept === "object" ? str((dept as { name?: unknown }).name) : str(dept),
+          source: "bingo" as const,
+        };
+      });
+  } catch (err) {
+    bingoDownUntil = Date.now() + peopleTuning.backoffMs;
+    throw err;
+  }
+  bingoCache.set(ck, { at: Date.now(), hits });
+  while (bingoCache.size > peopleTuning.cacheMax) bingoCache.delete(bingoCache.keys().next().value!);
+  return hits;
+}
+
+async function searchUsers(q: string): Promise<PersonHit[]> {
+  const like = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+  const rows = await query<{ email: string; name: string; picture: string | null }>(
+    q
+      ? `select email, name, picture from users where email ilike $1 or name ilike $1 order by last_seen_at desc limit $2`
+      : `select email, name, picture from users order by last_seen_at desc limit $2`,
+    [like, peopleTuning.limit],
+  );
+  return rows.map((r) => ({ ...person(r.email, r.name, r.picture), source: "users" as const }));
+}
+
+// ---------------------------------------------------------------- handlers
+
 export function registerCutRoutes(app: Hono<AppEnv>): void {
   // GET /api/cuts?scope=mine|shared|all
   app.get("/api/cuts", async (c) => {
     const caller = requireCaller(c);
     const scope = (c.req.query("scope") ?? "all") as CutScope;
     if (!["mine", "shared", "all"].includes(scope)) throw apiError(400, "scope must be mine, shared or all.");
+    // mine: I own it (cuts.owner_email or an owner row); shared: someone else's, shared with me
+    // explicitly (a member row); all: everything I can open (adds general_access edit/view)
     const rows = await query<CutListRow>(
       `select c.*, m.role as member_role, u.name as owner_name, u.picture as owner_picture,
               case when c.owner_email = $1 then 'owner'
                    when m.role is not null then m.role
                    when c.general_access = 'edit' then 'editor'
-                   else 'viewer' end as role
+                   else 'viewer' end as role,
+              1 + (select count(*) from cut_members x where x.cut_id = c.id and x.email <> c.owner_email)::int as member_count
          from cuts c
          left join cut_members m on m.cut_id = c.id and m.email = $1
          left join users u on u.email = c.owner_email
         where c.archived_at is null
           and case $2
-                when 'mine' then c.owner_email = $1
-                when 'shared' then c.owner_email <> $1 and m.email is not null
-                else c.owner_email = $1 or m.email is not null or c.general_access <> 'none'
+                when 'mine' then c.owner_email = $1 or m.role = 'owner'
+                when 'shared' then c.owner_email <> $1 and m.role is not null and m.role <> 'owner'
+                else c.owner_email = $1 or m.role is not null or c.general_access <> 'none'
               end
-        order by c.updated_at desc
+        order by c.updated_at desc, c.id
         limit 500`,
       [caller.email, scope],
     );
@@ -125,16 +294,29 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
   // POST /api/cuts {name, description?, doc?}
   app.post("/api/cuts", async (c) => {
     const caller = requireCaller(c);
-    const body = await readJson(c, createSchema);
+    const body = await readBoundedJson(c, createSchema, COLLAB_LIMITS.maxUpdateBytes);
     let doc: CutDoc = emptyDoc();
     if (body.doc) {
       doc = normalizeDoc(body.doc);
       const v = validateDoc(doc);
-      if (!v.ok) throw apiError(422, "The doc is not a valid orb-cut/1 document.", { code: "invalid_doc", errors: v.errors.slice(0, 50) });
+      if (!v.ok) throw invalidDoc(v.errors);
     }
     await ensureUser(caller);
-    const row = await one<CutRow>(`insert into cuts (name, description, owner_email) values ($1, $2, $3) returning *`, [body.name, body.description ?? "", caller.email]);
+    let duration: number | null = null;
+    try {
+      duration = sequenceDuration(doc);
+    } catch {
+      /* leave the cache empty */
+    }
+    const row = await one<CutRow>(`insert into cuts (name, description, owner_email, duration_frames, fps) values ($1, $2, $3, $4, $5) returning *`, [
+      body.name,
+      body.description ?? "",
+      caller.email,
+      duration,
+      typeof doc.fps === "number" ? doc.fps : null,
+    ]);
     await seedCutState(row.id, doc, { name: row.name, description: row.description });
+    await snapshotCut(row.id, { kind: body.doc ? "import" : "auto", summary: body.doc ? "imported the cut" : "created the cut", by: { email: caller.email, name: caller.name } }).catch(warn("first version"));
     return c.json(await toCut(row, "owner"), 201);
   });
 
@@ -145,12 +327,214 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     return c.json(await toCut(cut, role));
   });
 
-  // GET /api/cuts/:id/doc
+  // PATCH /api/cuts/:id {name?, description?, general_access?}
+  app.patch("/api/cuts/:id", async (c) => {
+    const caller = requireCaller(c);
+    const id = uuidParam(c, "id", "cut");
+    await requireCutRole(id, caller.email, "viewer"); // 404 before 400 for cuts the caller can't see
+    const body = await readJson(c, patchSchema);
+    const renames = body.name !== undefined || body.description !== undefined;
+    const need: Role = body.general_access !== undefined ? "owner" : renames ? "editor" : "viewer";
+    const { cut, role } = await requireCutRole(id, caller.email, need);
+    const name = body.name ?? cut.name;
+    const description = body.description ?? cut.description;
+    const access = body.general_access ?? cut.general_access;
+    const changedInfo = name !== cut.name || description !== cut.description;
+    const changedAccess = access !== cut.general_access;
+    if (!changedInfo && !changedAccess) return c.json(await toCut(cut, role));
+    const row = await one<CutRow>(`update cuts set name = $2, description = $3, general_access = $4, updated_at = now() where id = $1 returning *`, [id, name, description, access]);
+    if (changedInfo) await setCutInfo(id, { name, description });
+    if (changedAccess) await refreshCutAccess(id);
+    return c.json(await toCut(row, role));
+  });
+
+  // DELETE /api/cuts/:id (owner): archive, close every live connection
+  app.delete("/api/cuts/:id", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "owner");
+    await flushSnapshot(cut.id).catch(warn("last version before archiving"));
+    await query(`update cuts set archived_at = now() where id = $1 and archived_at is null`, [cut.id]);
+    closeCutConnections(cut.id, COLLAB_CLOSE.archived);
+    return c.body(null, 204);
+  });
+
+  // GET /api/cuts/:id/members
+  app.get("/api/cuts/:id/members", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "viewer");
+    return c.json(await membersOf(cut));
+  });
+
+  // PUT /api/cuts/:id/members {email, role} | {members: [{email, role}]}
+  app.put("/api/cuts/:id/members", async (c) => {
+    const caller = requireCaller(c);
+    const id = uuidParam(c, "id", "cut");
+    await requireCutRole(id, caller.email, "editor");
+    const body = await readJson(c, putMembersSchema);
+    const changes = ("members" in body ? body.members : [body]).map((m) => ({ email: m.email.trim().toLowerCase(), role: m.role as Role }));
+    for (const m of changes) if (!emailAllowed(m.email)) throw apiError(400, `${m.email} is not an Exowatt address.`, { code: "bad_email" });
+    const touched = new Set<string>();
+    const updated = await tx(async (q) => {
+      const cut = await maybeOne<CutRow>(`select * from cuts where id = $1 and archived_at is null for update`, [id], q);
+      if (!cut) throw apiError(404, "No such cut.", { code: "not_found" });
+      const me = await cutAccess(id, caller.email, q);
+      if (!me || !atLeast(me.role, "editor")) throw apiError(403, "Only an editor of this cut can do that.", { code: "forbidden", role: me?.role ?? null });
+      const owner = atLeast(me.role, "owner");
+      for (const m of changes) {
+        const row = await maybeOne<{ role: Role }>(`select role from cut_members where cut_id = $1 and email = $2`, [id, m.email], q);
+        if (!owner) {
+          if (m.role === "owner") throw apiError(403, "Only the owner can hand over a cut.", { code: "forbidden", role: me.role });
+          if (m.email === cut.owner_email || row) throw apiError(403, "Only the owner can change someone's role.", { code: "forbidden", role: me.role });
+        }
+        if (m.email === cut.owner_email) {
+          if (m.role === "owner") continue;
+          throw apiError(400, "The owner's role can't be lowered: hand the cut to someone else first.", { code: "owner_required" });
+        }
+        if (m.role === "owner") {
+          // hand over: the target becomes the owner, the old owner an editor (always exactly one owner)
+          const previous = cut.owner_email;
+          await query(`update cuts set owner_email = $2, updated_at = now() where id = $1`, [id, m.email], q);
+          await query(`delete from cut_members where cut_id = $1 and email = $2`, [id, m.email], q);
+          await query(
+            `insert into cut_members (cut_id, email, role, added_by) values ($1, $2, 'editor', $3)
+             on conflict (cut_id, email) do update set role = 'editor'`,
+            [id, previous, caller.email],
+            q,
+          );
+          cut.owner_email = m.email;
+          touched.add(previous);
+          touched.add(m.email);
+          continue;
+        }
+        await query(
+          `insert into cut_members (cut_id, email, role, added_by) values ($1, $2, $3, $4)
+           on conflict (cut_id, email) do update set role = excluded.role`,
+          [id, m.email, m.role, caller.email],
+          q,
+        );
+        touched.add(m.email);
+      }
+      return one<CutRow>(`select * from cuts where id = $1`, [id], q);
+    });
+    if (touched.size) await refreshCutAccess(id, [...touched]);
+    return c.json(await membersOf(updated));
+  });
+
+  // DELETE /api/cuts/:id/members/:email (owner: anyone else; anyone: themselves)
+  app.delete("/api/cuts/:id/members/:email", async (c) => {
+    const caller = requireCaller(c);
+    const id = uuidParam(c, "id", "cut");
+    const target = emailParam(c);
+    const { role } = await requireCutRole(id, caller.email, "viewer");
+    const self = target === caller.email.toLowerCase();
+    if (!self && !atLeast(role, "owner")) throw apiError(403, "Only the owner can remove other people.", { code: "forbidden", role });
+    await tx(async (q) => {
+      const cut = await maybeOne<CutRow>(`select * from cuts where id = $1 for update`, [id], q);
+      if (!cut) throw apiError(404, "No such cut.", { code: "not_found" });
+      if (target === cut.owner_email.toLowerCase()) throw apiError(400, "The owner can't be removed: hand the cut to someone else first.", { code: "owner_required" });
+      const gone = await query(`delete from cut_members where cut_id = $1 and email = $2 returning email`, [id, target], q);
+      if (!gone.length) throw apiError(404, `${target} is not a member of this cut.`, { code: "not_member" });
+    });
+    await refreshCutAccess(id, [target]);
+    return c.body(null, 204);
+  });
+
+  // GET /api/cuts/:id/doc: the live doc, and the version it exactly is (snapshotted first if needed)
   app.get("/api/cuts/:id/doc", async (c) => {
     const caller = requireCaller(c);
     const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "viewer");
-    const body: CutDocResponse = { doc: await readCutDoc(cut.id), version: 0, updated_at: iso(cut.updated_at) };
+    const snap = await snapshotCut(cut.id).catch(warn("version for GET /doc"));
+    const body: CutDocResponse = { doc: snap?.doc ?? (await readCutDoc(cut.id)), version: snap?.n ?? 0, updated_at: iso(cut.updated_at) };
     return c.json(body);
+  });
+
+  // PUT /api/cuts/:id/doc {doc, summary, base_version?}
+  app.put("/api/cuts/:id/doc", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "editor");
+    const body = await readBoundedJson(c, putDocSchema, COLLAB_LIMITS.maxUpdateBytes);
+    const doc = normalizeDoc(body.doc);
+    const v = validateDoc(doc);
+    if (!v.ok) throw invalidDoc(v.errors);
+    // version what others did before this write (and know exactly what the live doc is)
+    const before = await snapshotCut(cut.id);
+    if (body.base_version !== undefined && body.base_version !== before.n) {
+      const conflict: CutDocConflict = {
+        detail: `The cut changed since version ${body.base_version}: it is version ${before.n} now. Rebase your change onto it and retry.`,
+        code: "conflict",
+        version: before.n,
+        doc: before.doc ?? (await readCutDoc(cut.id)),
+      };
+      return c.json(conflict, 409);
+    }
+    const summary = body.summary?.trim() || "edited the cut";
+    const written = await writeCutDoc(cut.id, doc, originOf(caller), summary);
+    const snap = await snapshotCut(cut.id, { kind: "manual", summary, by: { email: caller.email, name: caller.name } });
+    const res: PutCutDocResponse = { doc: snap.doc ?? written.doc, version: snap.n, repaired: written.repaired };
+    return c.json(res);
+  });
+
+  // GET /api/cuts/:id/versions (newest first, without docs)
+  app.get("/api/cuts/:id/versions", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "viewer");
+    const limit = Math.min(500, Math.max(1, Number.parseInt(c.req.query("limit") ?? "500", 10) || 500));
+    const rows = await query<{ n: number; by_email: string | null; by_name: string | null; picture: string | null; summary: string; kind: Version["kind"]; created_at: Date }>(
+      `select v.n, v.by_email, v.by_name, u.picture, v.summary, v.kind, v.created_at
+         from cut_versions v left join users u on u.email = v.by_email
+        where v.cut_id = $1 order by v.n desc limit $2`,
+      [cut.id, limit],
+    );
+    const out: Version[] = rows.map((r) => ({ n: r.n, by: r.by_email ? person(r.by_email, r.by_name, r.picture) : null, summary: r.summary, created_at: iso(r.created_at)!, kind: r.kind }));
+    return c.json(out);
+  });
+
+  // GET /api/cuts/:id/versions/:n (with the doc)
+  app.get("/api/cuts/:id/versions/:n", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "viewer");
+    const n = versionParam(c);
+    const r = await maybeOne<{ n: number; doc: CutDoc; by_email: string | null; by_name: string | null; picture: string | null; summary: string; kind: Version["kind"]; created_at: Date }>(
+      `select v.n, v.doc, v.by_email, v.by_name, u.picture, v.summary, v.kind, v.created_at
+         from cut_versions v left join users u on u.email = v.by_email
+        where v.cut_id = $1 and v.n = $2`,
+      [cut.id, n],
+    );
+    if (!r) throw apiError(404, `No version ${n}.`, { code: "not_found" });
+    const out: VersionWithDoc = { n: r.n, by: r.by_email ? person(r.by_email, r.by_name, r.picture) : null, summary: r.summary, created_at: iso(r.created_at)!, kind: r.kind, doc: canonicalCutDoc(r.doc) };
+    return c.json(out);
+  });
+
+  // POST /api/cuts/:id/versions/:n/restore (editor): one change everyone sees, then a `restore` version
+  app.post("/api/cuts/:id/versions/:n/restore", async (c) => {
+    const caller = requireCaller(c);
+    const { cut } = await requireCutRole(uuidParam(c, "id", "cut"), caller.email, "editor");
+    const n = versionParam(c);
+    const r = await maybeOne<{ doc: CutDoc }>(`select doc from cut_versions where cut_id = $1 and n = $2`, [cut.id, n]);
+    if (!r) throw apiError(404, `No version ${n}.`, { code: "not_found" });
+    const summary = `restored version ${n}`;
+    await snapshotCut(cut.id).catch(warn("version before restore"));
+    const written = await writeCutDoc(cut.id, canonicalCutDoc(r.doc), originOf(caller), summary);
+    const snap = await snapshotCut(cut.id, { kind: "restore", summary, by: { email: caller.email, name: caller.name } });
+    const res: PutCutDocResponse = { doc: snap.doc ?? written.doc, version: snap.n, repaired: written.repaired };
+    return c.json(res);
+  });
+
+  // GET /api/people?q=
+  app.get("/api/people", async (c) => {
+    requireCaller(c);
+    const q = (c.req.query("q") ?? "").replace(/\s+/g, " ").trim().slice(0, 100);
+    const [users, bingo] = await Promise.all([searchUsers(q), searchBingo(q).catch(warn("Bingo people search"))]);
+    const seen = new Set<string>();
+    const out: PersonHit[] = [];
+    for (const p of [...users, ...(bingo ?? [])]) {
+      const k = p.email.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(p);
+      if (out.length >= peopleTuning.limit) break;
+    }
+    return c.json(out);
   });
 
   registerStubs(app, CUTS_STUBS);

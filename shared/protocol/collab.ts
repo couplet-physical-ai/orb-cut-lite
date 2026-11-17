@@ -129,3 +129,47 @@ export interface CutInfo {
 
 /** finished jobs stay in `jobs` this long (ms) so late joiners see the outcome, then the server deletes them */
 export const JOB_LINGER_MS = 10 * 60 * 1000;
+
+// ---------------------------------------------------------------- limits and close codes
+
+/** Size limits the server enforces on /collab (bytes). */
+export const COLLAB_LIMITS = {
+  /** one WebSocket message (one Yjs update): larger ones close the socket with `COLLAB_CLOSE.updateTooBig` */
+  maxUpdateBytes: 8 * 1024 * 1024,
+  /** the stored Y.Doc of one cut: an update that would grow it past this closes with `COLLAB_CLOSE.docTooBig` */
+  maxDocBytes: 32 * 1024 * 1024,
+} as const;
+
+/**
+ * Why the server closed a /collab socket (WebSocket close code + reason). A client should not
+ * blindly reconnect after `revoked`, `archived`, `updateTooBig` or `docTooBig`: the same thing
+ * will happen again (`revoked`/`archived`: re-authentication is refused; the size limits: the
+ * same unsynced update is re-sent on reconnect).
+ */
+export const COLLAB_CLOSE = {
+  /** the person no longer has access to the cut (removed, or general access turned off) */
+  revoked: { code: 4403, reason: "Your access to this cut was removed." },
+  /** the cut was deleted (archived) */
+  archived: { code: 4404, reason: "This cut was deleted." },
+  /** one update over `COLLAB_LIMITS.maxUpdateBytes` */
+  updateTooBig: { code: 1009, reason: "That change is too large: one update is limited to 8 MB." },
+  /** the cut's document would grow past `COLLAB_LIMITS.maxDocBytes` */
+  docTooBig: { code: 4413, reason: "This cut's document reached its 32 MB limit; the change was not saved." },
+  /** the server is restarting (reconnecting is right) */
+  restarting: { code: 1012, reason: "The server is restarting." },
+} as const;
+
+export type CollabCloseKind = keyof typeof COLLAB_CLOSE;
+
+/** the close kind for a WebSocket close code, or null for codes the server does not use */
+export function collabCloseKind(code: number): CollabCloseKind | null {
+  for (const [k, v] of Object.entries(COLLAB_CLOSE)) if (v.code === code) return k as CollabCloseKind;
+  return null;
+}
+
+/**
+ * Awareness clientIDs at or above this are server-side participants (agents): the server sets
+ * them, clients may never write them (and a client's own random clientID never lands here in
+ * practice). The repair-leader rule (`isRepairLeader`) treats them like anyone else.
+ */
+export const SERVER_CLIENT_ID_MIN = 0xfff00000;

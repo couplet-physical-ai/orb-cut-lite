@@ -3,12 +3,35 @@
  * upgrade), one Y.Doc per cut (document name `cut:<uuid>`, layout in shared/ydoc.ts).
  *
  * - Auth: the upgrade request is resolved like any HTTP request (SSO headers, `ocl_` keys,
- *   `?as=` in dev); `onAuthenticate` checks the caller's role on the cut and makes viewers
- *   read-only. Unauthenticated upgrades get a 401 before the socket opens.
- * - Persistence: `ydocs` (full state as one update), debounced (COLLAB_STORE_DEBOUNCE_MS) via
- *   @hocuspocus/extension-database; a store also refreshes the cut's list cache (updated_at,
- *   duration) when the timeline changed.
- * - New/empty docs are seeded from the model's `emptyDoc()` (or the doc given at create time).
+ *   `?as=` in dev); unauthenticated upgrades get a 401 before the socket opens. `onAuthenticate`
+ *   checks the caller's role on the cut (viewers are read-only) and refuses any document that is
+ *   not `cut:<uuid>`.
+ * - Live access: every connection is tracked per cut. Each incoming message re-checks the
+ *   caller's role (cached `collabTuning.accessTtlMs`, 1 s), and the HTTP routes push changes at
+ *   once (`refreshCutAccess`): a demoted person's connection turns read-only (the server re-sends
+ *   `authenticated` with scope `readonly`); a person without access, or every connection of an
+ *   archived cut (`closeCutConnections`), gets `permission-denied` and the socket closes
+ *   (`COLLAB_CLOSE`, shared/protocol/collab.ts).
+ * - Limits: one message over `COLLAB_LIMITS.maxUpdateBytes` (8 MB) closes the socket (1009); an
+ *   update that would grow the stored doc past `maxDocBytes` (32 MB) closes it with 4413.
+ * - Awareness: a browser can only speak for itself: `user` is rewritten to the connection's
+ *   signed-in identity (`kind: "human"`), agent fields are dropped, and clientIDs owned by someone
+ *   else's connection or by the server (`SERVER_CLIENT_ID_MIN`+) are ignored. Agents appear through
+ *   `setServerPresence` only.
+ * - Validation: after a client transaction that touched the timeline the server re-reads the doc;
+ *   if field-level merging left it invalid, the deterministic repair (`repairCutDoc`) is written
+ *   by the server only when no client is the repair leader (the lowest awareness clientID belongs
+ *   to an editor's connection), or when that leader has not repaired it within
+ *   `leaderGraceMs`. Both write the same values, so they never fight.
+ * - Persistence: `ydocs` (full state as one update), debounced (COLLAB_STORE_DEBOUNCE_MS, at most
+ *   COLLAB_STORE_MAX_DEBOUNCE_MS while changes keep coming) and immediately when the last
+ *   connection leaves; a store refreshes the cut's list cache (updated_at, duration) when the
+ *   timeline changed. A sweep unloads idle documents; `closeCollab` flushes everything.
+ * - Versions (`cut_versions`, `snapshotCut`): when the timeline changed since the last version, a
+ *   snapshot is taken `snapshotMs` (60 s) after the first change and whenever the last editor
+ *   disconnects; summary = the distinct activity-log summaries since the last version, by = their
+ *   most frequent author. The newest `keepVersions` (500) per cut are kept. Routes also write
+ *   `manual` / `restore` / `import` versions.
  *
  * Helpers for other server modules (always use these; never write ydocs yourself):
  *   withCutDoc(cutId, origin, ydoc => …)   transact on the live doc: broadcast + persisted
@@ -16,24 +39,54 @@
  *   readCutDoc(cutId)                       the timeline JSON (memory if loaded, else the DB)
  *   readCutYDoc(cutId)                      a detached Y.Doc snapshot (log, chat, jobs, info)
  *   setJob / removeJob / appendChat / updateChat / setCutInfo   server-written Y.Doc parts
+ *   setServerPresence(cutId, key, state)    an agent's awareness (avatar, playhead), or null
  *   seedCutState(cutId, doc, info)          create-time state (routes/cuts.ts)
+ *   snapshotCut / flushSnapshot             versions (routes/cuts.ts)
+ *   refreshCutAccess / closeCutConnections  live role changes (routes/cuts.ts)
  */
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Database } from "@hocuspocus/extension-database";
-import { Hocuspocus, type onAuthenticatePayload, type onLoadDocumentPayload, type storePayload } from "@hocuspocus/server";
+import {
+  Hocuspocus,
+  OutgoingMessage,
+  type Connection,
+  type Document,
+  type afterLoadDocumentPayload,
+  type beforeHandleAwarenessPayload,
+  type beforeHandleMessagePayload,
+  type connectedPayload,
+  type onAuthenticatePayload,
+  type onChangePayload,
+  type onDisconnectPayload,
+  type onLoadDocumentPayload,
+  type storePayload,
+} from "@hocuspocus/server";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
+import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { emptyDoc, sequenceDuration } from "../shared/model/doc";
 import type { CutDoc } from "../shared/model/types";
-import { COLLAB_PATH, cutDocName, parseCutDocName, type ChatMessage, type CutInfo, type JobState, type LogEntry } from "../shared/protocol/collab";
+import { sanitizeClientAwareness, type ParticipantKind } from "../shared/protocol/awareness";
+import {
+  COLLAB_CLOSE,
+  COLLAB_LIMITS,
+  COLLAB_PATH,
+  SERVER_CLIENT_ID_MIN,
+  cutDocName,
+  parseCutDocName,
+  type ChatMessage,
+  type CutInfo,
+  type JobState,
+  type LogEntry,
+} from "../shared/protocol/collab";
 import { roleCanEdit, type Role } from "../shared/protocol/cuts";
-import type { ParticipantKind } from "../shared/protocol/awareness";
 import * as yd from "../shared/ydoc";
 import { cutAccess } from "./access";
 import { resolveCaller, type Caller } from "./auth";
 import { config } from "./config";
 import { maybeOne, query } from "./db";
+import { apiError } from "./http";
 
 /** who a server-side write is attributed to (log entries, transaction context) */
 export interface ServerOrigin {
@@ -46,7 +99,7 @@ export interface ServerOrigin {
   run_id?: string | null;
 }
 
-/** the system writer (jobs, info, seeding) */
+/** the system writer (jobs, info, seeding, merge repairs) */
 export const SYSTEM_ORIGIN: ServerOrigin = { by: "system@orb-cut-lite", name: "Orb Cut Lite", kind: "agent" };
 
 /** Hocuspocus connection context */
@@ -56,7 +109,51 @@ export interface CollabContext {
   cutId?: string;
   /** set on direct (server) connections */
   server?: ServerOrigin;
+  /** access was taken away: drop everything this connection still sends */
+  revoked?: boolean;
 }
+
+type CollabConnection = Connection<CollabContext>;
+type CloseSpec = { code: number; reason: string };
+
+// ---------------------------------------------------------------- tuning
+
+const envInt = (k: string, dflt: number): number => {
+  const n = Number.parseInt((process.env[k] ?? "").trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+};
+
+/**
+ * Knobs of the live layer (env, else the defaults). Mutable for tests (`setCollabTuning`); read
+ * at use time, so a change applies to the next event.
+ */
+export const collabTuning = {
+  /** one WebSocket message (COLLAB_MAX_UPDATE_BYTES) */
+  maxUpdateBytes: envInt("COLLAB_MAX_UPDATE_BYTES", COLLAB_LIMITS.maxUpdateBytes),
+  /** one stored Y.Doc (COLLAB_MAX_DOC_BYTES) */
+  maxDocBytes: envInt("COLLAB_MAX_DOC_BYTES", COLLAB_LIMITS.maxDocBytes),
+  /** a version is taken this long after the first unversioned timeline change (COLLAB_SNAPSHOT_MS) */
+  snapshotMs: envInt("COLLAB_SNAPSHOT_MS", 60_000),
+  /** versions kept per cut (COLLAB_KEEP_VERSIONS) */
+  keepVersions: envInt("COLLAB_KEEP_VERSIONS", 500),
+  /** a connection's role is re-read from the database at most this often (COLLAB_ACCESS_TTL_MS) */
+  accessTtlMs: envInt("COLLAB_ACCESS_TTL_MS", 1000),
+  /** validate the timeline this long after a client transaction touched it */
+  validateDelayMs: envInt("COLLAB_VALIDATE_DELAY_MS", 150),
+  /** how long a client repair leader gets to write the repair before the server does */
+  leaderGraceMs: envInt("COLLAB_LEADER_GRACE_MS", 2000),
+  /** idle-document sweep interval */
+  sweepMs: envInt("COLLAB_SWEEP_MS", 60_000),
+  /** server presence (agents) is re-announced this often (clients drop states after 30 s) */
+  presenceRenewMs: 15_000,
+};
+
+export function setCollabTuning(patch: Partial<typeof collabTuning>): void {
+  Object.assign(collabTuning, patch);
+}
+
+/** module state that a shutdown resets */
+let shuttingDown = false;
 
 // ---------------------------------------------------------------- persistence
 
@@ -67,6 +164,12 @@ async function fetchState(name: string): Promise<Uint8Array | null> {
 
 /** last stored timeline JSON per document: only a real timeline change bumps cuts.updated_at */
 const lastTimeline = new Map<string, string>();
+/** size of the stored state per loaded document (exact at load/store) */
+const docBytes = new Map<string, number>();
+/** bytes of updates applied since the last store (an upper bound of the growth) */
+const growth = new Map<string, number>();
+/** when each loaded document was last stored (ms) */
+const storedAt = new Map<string, number>();
 
 async function storeState(name: string, state: Uint8Array, doc: Y.Doc | null): Promise<void> {
   await query(
@@ -74,6 +177,9 @@ async function storeState(name: string, state: Uint8Array, doc: Y.Doc | null): P
      on conflict (name) do update set state = excluded.state, updated_at = now()`,
     [name, Buffer.from(state)],
   );
+  docBytes.set(name, state.byteLength);
+  growth.set(name, 0);
+  storedAt.set(name, Date.now());
   const cutId = parseCutDocName(name);
   if (!cutId || !doc) return;
   const timeline = yd.ydocToCutDoc(doc);
@@ -99,13 +205,467 @@ export async function seedCutState(cutId: string, doc: CutDoc, info: CutInfo): P
   y.destroy();
 }
 
+// ---------------------------------------------------------------- versions
+
+export type VersionKind = "auto" | "manual" | "restore" | "import";
+
+interface VersionHead {
+  n: number;
+  /** stableJson of the latest version's doc */
+  key: string | null;
+  logId: string | null;
+}
+
+/** latest version per cut (cache; loaded from cut_versions on first use) */
+const heads = new Map<string, VersionHead>();
+/** per-cut promise chain: one snapshot at a time per cut */
+const cutLocks = new Map<string, Promise<unknown>>();
+/** cuts with an unversioned timeline change -> the timer that snapshots them */
+const pendingSnapshots = new Map<string, ReturnType<typeof setTimeout>>();
+/** the last person/agent that wrote a cut's timeline (fallback author of a version) */
+const lastWriter = new Map<string, { email: string; name: string }>();
+
+function withCutLock<T>(cutId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = cutLocks.get(cutId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  cutLocks.set(cutId, tail);
+  void tail.then(() => {
+    if (cutLocks.get(cutId) === tail) cutLocks.delete(cutId);
+  });
+  return run;
+}
+
+async function loadHead(cutId: string): Promise<VersionHead> {
+  const cached = heads.get(cutId);
+  if (cached) return cached;
+  const row = await maybeOne<{ n: number; doc: unknown; log_id: string | null }>("select n, doc, log_id from cut_versions where cut_id = $1 order by n desc limit 1", [cutId]);
+  const head: VersionHead = row ? { n: row.n, key: yd.stableJson(row.doc), logId: row.log_id } : { n: 0, key: null, logId: null };
+  heads.set(cutId, head);
+  return head;
+}
+
+/** the cut's live timeline and activity log: memory when loaded, else the stored state */
+async function liveState(cutId: string): Promise<{ doc: CutDoc; log: LogEntry[] } | null> {
+  const name = cutDocName(cutId);
+  const loaded = instance?.documents.get(name);
+  if (loaded && !loaded.isLoading && !loaded.isDestroyed) return yd.isYDocInitialized(loaded) ? { doc: yd.ydocToCutDoc(loaded), log: yd.readLog(loaded) } : null;
+  const state = await fetchState(name);
+  if (!state) return null;
+  const y = new Y.Doc();
+  try {
+    Y.applyUpdate(y, state);
+    return yd.isYDocInitialized(y) ? { doc: yd.ydocToCutDoc(y), log: yd.readLog(y) } : null;
+  } finally {
+    y.destroy();
+  }
+}
+
+export interface SnapshotOptions {
+  kind?: VersionKind;
+  /** default: the distinct log summaries since the last version */
+  summary?: string;
+  /** default: the most frequent author of those log entries (null: nobody) */
+  by?: { email: string; name: string } | null;
+}
+
+export interface SnapshotResult {
+  /** the latest version number (the new one when `created`) */
+  n: number;
+  created: boolean;
+  /** the live timeline that version `n` is exactly (undefined when the cut has no live doc yet) */
+  doc?: CutDoc;
+}
+
+const SUMMARY_MAX = 500;
+const clip = (s: string, max = SUMMARY_MAX) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
+
+/**
+ * Snapshot the cut's timeline as a new version when it differs from the latest one (else a no-op
+ * that returns the latest number). Serialized per cut; keeps the newest `keepVersions`.
+ */
+export async function snapshotCut(cutId: string, opts: SnapshotOptions = {}): Promise<SnapshotResult> {
+  return withCutLock(cutId, async () => {
+    const head = await loadHead(cutId);
+    const live = await liveState(cutId);
+    if (!live) return { n: head.n, created: false };
+    const key = yd.stableJson(live.doc);
+    if (key === head.key) return { n: head.n, created: false, doc: live.doc };
+    const since = yd.summarizeLog(yd.logSince(live.log, head.logId), SUMMARY_MAX);
+    const summary = clip(opts.summary?.trim() || since.summary || (head.n === 0 ? "created the cut" : "edited the cut"));
+    const by = opts.by !== undefined ? opts.by : (since.by ?? lastWriter.get(cutId) ?? null);
+    const logId = live.log.length ? live.log[live.log.length - 1].id : head.logId;
+    let n = head.n + 1;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await query(`insert into cut_versions (cut_id, n, doc, by_email, by_name, summary, kind, log_id) values ($1, $2, $3, $4, $5, $6, $7, $8)`, [
+          cutId,
+          n,
+          JSON.stringify(live.doc),
+          by?.email ?? null,
+          by?.name ?? null,
+          summary,
+          opts.kind ?? "auto",
+          logId,
+        ]);
+        break;
+      } catch (err) {
+        // another process took this number: take the next free one
+        if ((err as { code?: string }).code !== "23505" || attempt >= 3) throw err;
+        const row = await maybeOne<{ n: number }>("select coalesce(max(n), 0) as n from cut_versions where cut_id = $1", [cutId]);
+        n = (row?.n ?? n) + 1;
+      }
+    }
+    heads.set(cutId, { n, key, logId });
+    const keep = Math.max(1, collabTuning.keepVersions);
+    await query(`delete from cut_versions where cut_id = $1 and n <= (select n from cut_versions where cut_id = $1 order by n desc offset $2 limit 1)`, [cutId, keep]);
+    return { n, created: true, doc: live.doc };
+  });
+}
+
+/** drop the per-cut version caches of a cut whose doc is no longer in memory */
+function forgetIfUnloaded(cutId: string): void {
+  if (pendingSnapshots.has(cutId) || instance?.documents.has(cutDocName(cutId))) return;
+  heads.delete(cutId);
+  lastWriter.delete(cutId);
+}
+
+/** an unversioned timeline change: snapshot `snapshotMs` after the first one */
+function markDirty(cutId: string): void {
+  if (shuttingDown || pendingSnapshots.has(cutId)) return;
+  const t = setTimeout(() => {
+    pendingSnapshots.delete(cutId);
+    snapshotCut(cutId)
+      .catch((err) => console.warn(`[collab] snapshot of ${cutId} failed:`, (err as Error).message))
+      .finally(() => forgetIfUnloaded(cutId));
+  }, collabTuning.snapshotMs);
+  t.unref?.();
+  pendingSnapshots.set(cutId, t);
+}
+
+/** take the pending automatic version of a cut now (null when nothing is pending) */
+export async function flushSnapshot(cutId: string): Promise<SnapshotResult | null> {
+  const t = pendingSnapshots.get(cutId);
+  if (!t) return null;
+  clearTimeout(t);
+  pendingSnapshots.delete(cutId);
+  try {
+    return await snapshotCut(cutId);
+  } finally {
+    forgetIfUnloaded(cutId);
+  }
+}
+
+/** true when the cut has unversioned changes waiting for their snapshot */
+export function hasPendingSnapshot(cutId: string): boolean {
+  return pendingSnapshots.has(cutId);
+}
+
+// ---------------------------------------------------------------- live access
+
+/** every client connection, by cut */
+const liveConns = new Map<string, Set<CollabConnection>>();
+/** role cache: `${cutId}\n${email}` -> role and when it was read */
+const roleCache = new Map<string, { role: Role | null; at: number }>();
+const roleReads = new Map<string, Promise<Role | null>>();
+
+const roleKey = (cutId: string, email: string) => `${cutId}\n${email.toLowerCase()}`;
+
+/** the caller's current role on a cut (cached `accessTtlMs`; `fresh` skips the cache) */
+async function currentRole(cutId: string, email: string, fresh = false): Promise<Role | null> {
+  const k = roleKey(cutId, email);
+  const hit = roleCache.get(k);
+  if (!fresh && hit && Date.now() - hit.at < collabTuning.accessTtlMs) return hit.role;
+  const inflight = roleReads.get(k);
+  if (!fresh && inflight) return inflight;
+  const read = cutAccess(cutId, email)
+    .then((a) => {
+      const role = a?.role ?? null;
+      roleCache.set(k, { role, at: Date.now() });
+      return role;
+    })
+    .catch((err) => {
+      // the database is unreachable: keep the last known role rather than cutting everyone off
+      console.warn("[collab] access check failed:", (err as Error).message);
+      return hit?.role ?? null;
+    })
+    .finally(() => {
+      if (roleReads.get(k) === read) roleReads.delete(k);
+    });
+  roleReads.set(k, read);
+  return read;
+}
+
+function forgetRoles(cutId: string): void {
+  const prefix = `${cutId}\n`;
+  for (const k of [...roleCache.keys()]) if (k.startsWith(prefix)) roleCache.delete(k);
+}
+
+function track(conn: CollabConnection): void {
+  const cutId = conn.context.cutId;
+  if (!cutId) return;
+  let set = liveConns.get(cutId);
+  if (!set) liveConns.set(cutId, (set = new Set()));
+  set.add(conn);
+  conn.onClose(() => {
+    const s = liveConns.get(cutId);
+    if (!s) return;
+    s.delete(conn);
+    if (!s.size) {
+      liveConns.delete(cutId);
+      forgetRoles(cutId);
+    }
+  });
+}
+
+function sendAuthenticated(conn: CollabConnection, readOnly: boolean): void {
+  conn.send(new OutgoingMessage(conn.messageAddress).writeAuthenticated(readOnly).toUint8Array());
+}
+
+/** take a connection away: tell its provider why (`permission-denied`), then close it */
+function revoke(conn: CollabConnection, why: CloseSpec): void {
+  if (conn.context.revoked) return;
+  conn.send(new OutgoingMessage(conn.messageAddress).writePermissionDenied(why.reason).toUint8Array());
+  closeConnection(conn, why);
+}
+
+/** close a connection's socket with `why` (only this document when the socket carries others) */
+function closeConnection(conn: CollabConnection, why: CloseSpec): void {
+  if (conn.context.revoked) return;
+  conn.context.revoked = true;
+  conn.readOnly = true;
+  const ws = conn.webSocket;
+  let shared = false;
+  for (const set of liveConns.values()) for (const c of set) if (c !== conn && c.webSocket === ws && !c.context.revoked) shared = true;
+  if (shared) conn.close(why);
+  else ws.close(why.code, why.reason);
+}
+
+/** make a connection match `role`: read-only for viewers, read-write for editors, closed for none */
+function applyRole(conn: CollabConnection, role: Role | null): void {
+  if (conn.context.revoked) return;
+  if (!role) return revoke(conn, COLLAB_CLOSE.revoked);
+  conn.context.role = role;
+  const readOnly = !roleCanEdit(role);
+  if (conn.readOnly !== readOnly) {
+    conn.readOnly = readOnly;
+    sendAuthenticated(conn, readOnly);
+    // promoted: ask the client for what we refused while it was read-only (its later updates
+    // depend on those, so without this resync none of them would apply)
+    if (!readOnly) conn.send(new OutgoingMessage(conn.messageAddress).createSyncMessage().writeFirstSyncStepFor(conn.document).toUint8Array());
+  }
+}
+
+/**
+ * Re-check the role of everyone connected to a cut (or only `emails`) and apply it live. Call
+ * after any change to cuts.owner_email / general_access / cut_members.
+ */
+export async function refreshCutAccess(cutId: string, emails?: readonly string[]): Promise<void> {
+  forgetRoles(cutId);
+  const set = liveConns.get(cutId);
+  if (!set?.size) return;
+  const only = emails ? new Set(emails.map((e) => e.toLowerCase())) : null;
+  const conns = [...set].filter((c) => c.context.user && (!only || only.has(c.context.user.email.toLowerCase())));
+  const roles = new Map<string, Role | null>();
+  for (const c of conns) {
+    const email = c.context.user!.email.toLowerCase();
+    if (!roles.has(email)) roles.set(email, await currentRole(cutId, email, true));
+    applyRole(c, roles.get(email)!);
+  }
+}
+
+/** close every live connection to a cut (archived: `COLLAB_CLOSE.archived`) */
+export function closeCutConnections(cutId: string, why: CloseSpec = COLLAB_CLOSE.archived): number {
+  forgetRoles(cutId);
+  const set = liveConns.get(cutId);
+  if (!set) return 0;
+  const conns = [...set];
+  for (const c of conns) revoke(c, why);
+  return conns.length;
+}
+
+/** who is connected to a cut right now (tests, diagnostics) */
+export function connectionsOf(cutId: string): { email: string; role: Role | null; readOnly: boolean }[] {
+  return [...(liveConns.get(cutId) ?? [])].filter((c) => !c.context.revoked).map((c) => ({ email: c.context.user?.email ?? "", role: c.context.role ?? null, readOnly: c.readOnly }));
+}
+
+/** a rejection whose reason reaches the client (and that Hocuspocus does not log as an error) */
+class CollabDenied extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super("");
+    this.reason = reason;
+    this.name = "CollabDenied";
+  }
+}
+
+/**
+ * What to throw from a hook to make Hocuspocus close the connection with this code and reason. A
+ * plain object, not an Error: Hocuspocus logs it once as `{code, reason}` instead of two stack traces.
+ */
+function closeError(why: CloseSpec): CloseSpec {
+  return { code: why.code, reason: why.reason };
+}
+
+// ---------------------------------------------------------------- message inspection
+
+/** read a LEB128 varUint at `pos`: [value, next pos] */
+function readVarUint(buf: Uint8Array, pos: number): [number, number] {
+  let num = 0;
+  let mult = 1;
+  for (let i = 0; i < 8 && pos < buf.length; i++) {
+    const b = buf[pos++];
+    num += (b & 0x7f) * mult;
+    if (b < 0x80) return [num, pos];
+    mult *= 128;
+  }
+  return [-1, pos];
+}
+
+/** true when the message carries document content (sync step 2 or an update) */
+function carriesUpdate(msg: Uint8Array): boolean {
+  let [len, pos] = readVarUint(msg, 0);
+  if (len < 0) return false;
+  pos += len; // the document name
+  let type: number;
+  [type, pos] = readVarUint(msg, pos);
+  if (type !== 0 && type !== 4) return false; // Sync / SyncReply
+  const [sync] = readVarUint(msg, pos);
+  return sync === 1 || sync === 2;
+}
+
+// ---------------------------------------------------------------- validation (merge repair)
+
+const validations = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** the lowest awareness clientID belongs to a client that can edit: it writes repairs itself */
+function clientLeaderExists(document: Document): boolean {
+  let min = Infinity;
+  for (const id of document.awareness.getStates().keys()) if (id < min) min = id;
+  if (min === Infinity) return false;
+  for (const [conn, entry] of document.connections) if (entry.clients.has(min)) return !conn.readOnly && !(conn.context as CollabContext).revoked;
+  return false;
+}
+
+function scheduleValidation(document: Document, cutId: string, delay = collabTuning.validateDelayMs, afterGrace = false): void {
+  if (shuttingDown || validations.has(document.name)) return;
+  const t = setTimeout(() => {
+    validations.delete(document.name);
+    try {
+      validateNow(document, cutId, afterGrace);
+    } catch (err) {
+      console.warn(`[collab] validation of ${cutId} failed:`, (err as Error).message);
+    }
+  }, delay);
+  t.unref?.();
+  validations.set(document.name, t);
+}
+
+function validateNow(document: Document, cutId: string, afterGrace: boolean): void {
+  if (shuttingDown || document.isDestroyed || !yd.isYDocInitialized(document)) return;
+  const r = yd.repairCutDoc(yd.ydocToCutDoc(document));
+  if (!r.repaired || !r.ok) return;
+  if (!afterGrace && clientLeaderExists(document)) {
+    // a client will write the same repair; step in only if it does not
+    scheduleValidation(document, cutId, collabTuning.leaderGraceMs, true);
+    return;
+  }
+  document.transact(
+    () => {
+      yd.commitCutDoc(document, r.doc, { repair: false, log: logEntryFor(SYSTEM_ORIGIN, "repaired a merge") });
+    },
+    { source: "local", context: { server: SYSTEM_ORIGIN, cutId } satisfies CollabContext },
+  );
+}
+
+// ---------------------------------------------------------------- server presence (agents)
+
+interface PresenceEntry {
+  id: number;
+  clock: number;
+  state: Record<string, unknown>;
+}
+
+const serverPresence = new Map<string, Map<string, PresenceEntry>>();
+let presenceTimer: ReturnType<typeof setInterval> | null = null;
+
+/** the awareness clientID of a server participant (stable per key, >= SERVER_CLIENT_ID_MIN) */
+export function serverClientId(key: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619) >>> 0;
+  return SERVER_CLIENT_ID_MIN + (h % 0xfffff);
+}
+
+function pushPresence(cutId: string, id: number, clock: number, state: Record<string, unknown> | null, into?: Document): void {
+  // `into`: a document that is still loading (not yet in `documents`)
+  const doc = into ?? instance?.documents.get(cutDocName(cutId));
+  if (!doc || doc.isDestroyed || (!into && doc.isLoading)) return;
+  const scratchDoc = new Y.Doc();
+  const scratch = new Awareness(scratchDoc);
+  try {
+    scratch.states.delete(scratch.clientID);
+    scratch.meta.delete(scratch.clientID);
+    if (state) scratch.states.set(id, state);
+    scratch.meta.set(id, { clock, lastUpdated: Date.now() });
+    applyAwarenessUpdate(doc.awareness, encodeAwarenessUpdate(scratch, [id]), "server-presence");
+  } finally {
+    scratch.destroy();
+    scratchDoc.destroy();
+  }
+}
+
+/**
+ * Show (or with `state: null`, remove) a server-side participant in a cut, e.g. an agent run:
+ * `setServerPresence(cutId, runId, {user: {email: AGENT_PERSON.email, name, picture, color, kind:
+ * "agent"}, frame, selection, playing: false, tool: null, view: "edit", run_id: runId})`. Kept
+ * alive (re-announced every 15 s) until removed; re-applied when the doc loads again.
+ */
+export function setServerPresence(cutId: string, key: string, state: object | null): void {
+  let m = serverPresence.get(cutId);
+  if (state === null) {
+    const e = m?.get(key);
+    if (!m || !e) return;
+    m.delete(key);
+    if (!m.size) serverPresence.delete(cutId);
+    pushPresence(cutId, e.id, e.clock + 1, null);
+    return;
+  }
+  if (!m) serverPresence.set(cutId, (m = new Map()));
+  const prev = m.get(key);
+  const e: PresenceEntry = { id: prev?.id ?? serverClientId(`${cutId}:${key}`), clock: (prev?.clock ?? 0) + 1, state: { ...(state as Record<string, unknown>), at: Date.now() } };
+  m.set(key, e);
+  pushPresence(cutId, e.id, e.clock, e.state);
+  if (!presenceTimer) {
+    presenceTimer = setInterval(() => {
+      for (const [cut, entries] of serverPresence)
+        for (const p of entries.values()) {
+          p.clock += 1;
+          pushPresence(cut, p.id, p.clock, p.state);
+        }
+    }, collabTuning.presenceRenewMs);
+    presenceTimer.unref?.();
+  }
+}
+
 // ---------------------------------------------------------------- the Hocuspocus instance
 
 let instance: Hocuspocus<CollabContext> | null = null;
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function originContext(origin: unknown): CollabContext | null {
+  if (!origin || typeof origin !== "object") return null;
+  const o = origin as { source?: string; connection?: CollabConnection; context?: CollabContext };
+  if (o.source === "connection") return o.connection?.context ?? null;
+  if (o.source === "local") return o.context ?? null;
+  return null;
+}
 
 export function collab(): Hocuspocus<CollabContext> {
   if (instance) return instance;
-  instance = new Hocuspocus<CollabContext>({
+  const hp: Hocuspocus<CollabContext> = new Hocuspocus<CollabContext>({
     name: "orb-cut-lite",
     quiet: true,
     debounce: config.collab.storeDebounceMs,
@@ -113,41 +673,148 @@ export function collab(): Hocuspocus<CollabContext> {
     timeout: config.collab.timeoutMs,
     extensions: [
       new Database({
-        fetch: async ({ documentName }) => fetchState(documentName),
+        fetch: async ({ documentName }) => {
+          const state = await fetchState(documentName);
+          docBytes.set(documentName, state?.byteLength ?? 0);
+          growth.set(documentName, 0);
+          return state;
+        },
         store: async ({ documentName, state, document }: storePayload) => storeState(documentName, new Uint8Array(state), document),
       }),
     ],
 
     async onAuthenticate(data: onAuthenticatePayload<CollabContext>) {
       const cutId = parseCutDocName(data.documentName);
-      if (!cutId) throw new Error("Unknown document.");
+      if (!cutId) throw new CollabDenied("Unknown document: only cut:<uuid> documents exist here.");
       const user = data.context.user ?? (await resolveCaller(data.requestHeaders, new URL(data.request.url)));
-      if (!user) throw new Error("Sign in to open this cut.");
-      const access = await cutAccess(cutId, user.email);
-      if (!access) throw new Error("No such cut.");
-      if (!roleCanEdit(access.role)) data.connectionConfig.readOnly = true;
+      if (!user) throw new CollabDenied("Sign in to open this cut.");
+      const role = await currentRole(cutId, user.email, true);
+      if (!role) throw new CollabDenied("No such cut.");
+      if (!roleCanEdit(role)) data.connectionConfig.readOnly = true;
       data.context.user = user;
-      data.context.role = access.role;
+      data.context.role = role;
       data.context.cutId = cutId;
-      return { user, role: access.role, cutId };
+      return { user, role, cutId };
+    },
+
+    async connected({ connection }: connectedPayload<CollabContext>) {
+      track(connection);
     },
 
     // runs after the Database extension applied the stored state
     async onLoadDocument({ document, documentName }: onLoadDocumentPayload<CollabContext>) {
-      if (yd.isYDocInitialized(document)) return;
       const cutId = parseCutDocName(documentName);
-      if (!cutId) return;
+      if (!cutId) throw new CollabDenied("Unknown document.");
+      if (yd.isYDocInitialized(document)) return;
       const cut = await maybeOne<{ name: string; description: string }>("select name, description from cuts where id = $1", [cutId]);
-      yd.initYDoc(document, emptyDoc(), { info: cut ? { name: cut.name, description: cut.description } : undefined });
+      if (!cut) throw new CollabDenied("No such cut.");
+      yd.initYDoc(document, emptyDoc(), { info: { name: cut.name, description: cut.description } });
       // updates made while loading are neither broadcast nor stored: persist the seed now
       await storeState(documentName, Y.encodeStateAsUpdate(document), document);
     },
 
+    async afterLoadDocument({ document, documentName }: afterLoadDocumentPayload<CollabContext>) {
+      const cutId = parseCutDocName(documentName);
+      if (!cutId) return;
+      document.on("afterTransaction", (tr: Y.Transaction) => {
+        if (!yd.touchesTimeline(tr, document)) return;
+        markDirty(cutId);
+        const ctx = originContext(tr.origin);
+        if (ctx?.user) lastWriter.set(cutId, { email: ctx.user.email, name: ctx.user.name });
+        else if (ctx?.server && ctx.server !== SYSTEM_ORIGIN) lastWriter.set(cutId, { email: ctx.server.by, name: ctx.server.name });
+        if ((tr.origin as { source?: string } | null)?.source === "connection") scheduleValidation(document, cutId);
+      });
+      for (const p of serverPresence.get(cutId)?.values() ?? []) pushPresence(cutId, p.id, p.clock, p.state, document);
+    },
+
+    async beforeHandleMessage({ connection, context, update }: beforeHandleMessagePayload<CollabContext>) {
+      const { cutId, user } = context;
+      if (!cutId || !user) return;
+      if (context.revoked) throw closeError(COLLAB_CLOSE.revoked);
+      const role = await currentRole(cutId, user.email);
+      if (role !== context.role) applyRole(connection, role);
+      if (!role) throw closeError(COLLAB_CLOSE.revoked);
+      if (!connection.readOnly && carriesUpdate(update)) {
+        const name = connection.document.name;
+        const size = (docBytes.get(name) ?? 0) + (growth.get(name) ?? 0) + update.byteLength;
+        if (size > collabTuning.maxDocBytes) {
+          console.warn(`[collab] ${name}: refusing an update that would grow the doc past ${collabTuning.maxDocBytes} bytes`);
+          closeConnection(connection, COLLAB_CLOSE.docTooBig);
+          throw closeError(COLLAB_CLOSE.docTooBig);
+        }
+      }
+    },
+
+    async onChange({ documentName, update }: onChangePayload<CollabContext>) {
+      growth.set(documentName, (growth.get(documentName) ?? 0) + update.byteLength);
+    },
+
+    async beforeHandleAwareness({ states, removedClients, connection, context, document }: beforeHandleAwarenessPayload<CollabContext>) {
+      if (!connection) return; // server-side update
+      const user = context?.user;
+      if (!user || context?.revoked) {
+        states.clear();
+        removedClients.clear();
+        return;
+      }
+      // clientIDs owned by another person's connection, or by the server, are not this client's to speak for
+      const owners = new Map<number, CollabConnection>();
+      for (const [c, entry] of document.connections) for (const id of entry.clients) owners.set(id, c as CollabConnection);
+      const foreign = (id: number) => {
+        if (id >= SERVER_CLIENT_ID_MIN) return true;
+        const owner = owners.get(id);
+        return !!owner && owner !== connection && owner.context.user?.email !== user.email;
+      };
+      for (const [id, state] of [...states]) {
+        if (foreign(id)) states.delete(id);
+        else states.set(id, sanitizeClientAwareness(state, user) as Record<string, any>);
+      }
+      for (const id of [...removedClients]) if (foreign(id)) removedClients.delete(id);
+    },
+
+    async onDisconnect({ context, document }: onDisconnectPayload<CollabContext>) {
+      if (shuttingDown || context?.server || !context?.cutId) return;
+      // the last editor left: version what they did now
+      const editorsLeft = [...document.connections.keys()].some((c) => !c.readOnly && !(c.context as CollabContext).revoked);
+      if (editorsLeft) return;
+      try {
+        await flushSnapshot(context.cutId);
+      } catch (err) {
+        console.warn(`[collab] snapshot of ${context.cutId} failed:`, (err as Error).message);
+      }
+    },
+
     async afterUnloadDocument({ documentName }) {
       lastTimeline.delete(documentName);
+      docBytes.delete(documentName);
+      growth.delete(documentName);
+      storedAt.delete(documentName);
+      const t = validations.get(documentName);
+      if (t) clearTimeout(t);
+      validations.delete(documentName);
+      const cutId = parseCutDocName(documentName);
+      if (cutId) forgetIfUnloaded(cutId);
     },
   });
-  return instance;
+  instance = hp;
+  sweepTimer = setInterval(() => sweep(hp), Math.max(1000, collabTuning.sweepMs));
+  sweepTimer.unref?.();
+  return hp;
+}
+
+/** unload documents nobody has open (a failed store keeps a doc in memory; retry it) */
+function sweep(hp: Hocuspocus<CollabContext>): void {
+  for (const doc of [...hp.documents.values()]) {
+    if (doc.isLoading || doc.getConnectionsCount() > 0) continue;
+    const id = `onStoreDocument-${doc.name}`;
+    if (hp.debouncer.isDebounced(id) || hp.debouncer.isCurrentlyExecuting(id) || doc.saveMutex.isLocked()) continue;
+    if (doc.lastChangeTime > (storedAt.get(doc.name) ?? 0)) {
+      // changed since its last successful store (a store failed): store again; that unloads it
+      void hp.storeDocumentHooks(doc, { instance: hp, clientsCount: 0, document: doc, documentName: doc.name, lastContext: {}, lastTransactionOrigin: null }, true);
+    } else void hp.unloadDocument(doc);
+  }
+  const now = Date.now();
+  for (const [k, v] of roleCache) if (now - v.at > 60_000) roleCache.delete(k);
 }
 
 // ---------------------------------------------------------------- WebSocket upgrade (/collab)
@@ -178,11 +845,13 @@ export function isCollabUpgrade(req: IncomingMessage): boolean {
 
 /** handle an HTTP upgrade for /collab: authenticate, then hand the socket to Hocuspocus */
 export async function handleCollabUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+  if (shuttingDown) return reject(socket, 503, "Service Unavailable");
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const headers = nodeHeaders(req);
   const caller = await resolveCaller(headers, url);
   if (!caller) return reject(socket, 401, "Unauthorized");
-  wss ??= new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+  // a hard ceiling for ws itself; the 8 MB rule (with a clear reason) is checked per message below
+  wss ??= new WebSocketServer({ noServer: true, maxPayload: collabTuning.maxUpdateBytes + 1024 * 1024 });
   wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
     const request = new Request(url.toString(), { headers });
     const conn = collab().handleConnection(ws, request, { user: caller });
@@ -191,6 +860,11 @@ export async function handleCollabUpgrade(req: IncomingMessage, socket: Duplex, 
     }, PING_MS);
     ws.on("message", (data: RawData) => {
       const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+      if (buf.byteLength > collabTuning.maxUpdateBytes) {
+        console.warn(`[collab] ${caller.email}: closing a socket that sent ${buf.byteLength} bytes in one message`);
+        ws.close(COLLAB_CLOSE.updateTooBig.code, COLLAB_CLOSE.updateTooBig.reason);
+        return;
+      }
       conn.handleMessage(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
     });
     ws.on("pong", () => conn.touch());
@@ -208,10 +882,17 @@ export async function handleCollabUpgrade(req: IncomingMessage, socket: Duplex, 
  * Run `fn` on the live Y.Doc of a cut inside one transaction attributed to `origin`. Whatever it
  * writes reaches every connected client and is persisted (immediately by default; `persist:
  * "debounced"` for chatty writers such as job progress). `fn` is synchronous (a Y transaction);
- * do async work before or after. The caller checks access first.
+ * do async work before or after. The caller checks access first. Throws for a cut that does not
+ * exist.
  */
 export async function withCutDoc<T>(cutId: string, origin: ServerOrigin, fn: (ydoc: Y.Doc) => T, opts: { persist?: "now" | "debounced" } = {}): Promise<T> {
-  const conn = await collab().openDirectConnection(cutDocName(cutId), { server: origin, cutId });
+  let conn: Awaited<ReturnType<Hocuspocus<CollabContext>["openDirectConnection"]>>;
+  try {
+    conn = await collab().openDirectConnection(cutDocName(cutId), { server: origin, cutId });
+  } catch (err) {
+    if (err instanceof CollabDenied) throw apiError(404, err.reason, { code: "not_found" });
+    throw err;
+  }
   try {
     let out: T | undefined;
     await conn.transact((doc) => {
@@ -291,12 +972,50 @@ export function presenceOf(cutId: string): unknown[] {
   return [...doc.awareness.getStates().values()];
 }
 
-/** shutdown: persist what is pending and close sockets */
+// ---------------------------------------------------------------- shutdown
+
+async function persistNow(hp: Hocuspocus<CollabContext>, doc: Document): Promise<void> {
+  const id = `onStoreDocument-${doc.name}`;
+  try {
+    if (!doc.isLoading && hp.debouncer.isDebounced(id)) await hp.debouncer.executeNow(id);
+    await doc.saveMutex.waitForUnlock();
+  } catch (err) {
+    console.warn(`[collab] could not persist ${doc.name}:`, (err as Error).message);
+  }
+}
+
+/**
+ * Graceful shutdown: refuse new sockets, persist every pending store (and wait for it), take the
+ * pending versions, then close every connection. Safe to call twice; afterwards `collab()` starts
+ * a fresh instance.
+ */
 export async function closeCollab(): Promise<void> {
-  if (!instance) return;
-  instance.flushPendingStores();
-  instance.closeConnections();
-  wss?.close();
-  // give the flushed stores a moment to reach the database
-  await new Promise((r) => setTimeout(r, 300));
+  const hp = instance;
+  if (!hp) return;
+  shuttingDown = true;
+  if (sweepTimer) clearInterval(sweepTimer);
+  if (presenceTimer) clearInterval(presenceTimer);
+  sweepTimer = presenceTimer = null;
+  for (const t of validations.values()) clearTimeout(t);
+  validations.clear();
+  try {
+    await Promise.all([...hp.documents.values()].map((d) => persistNow(hp, d)));
+    const pending = [...pendingSnapshots.keys()];
+    for (const t of pendingSnapshots.values()) clearTimeout(t);
+    pendingSnapshots.clear();
+    await Promise.all(pending.map((cutId) => snapshotCut(cutId).catch((err) => console.warn(`[collab] snapshot of ${cutId} failed:`, (err as Error).message))));
+    hp.closeConnections();
+    for (const ws of wss?.clients ?? []) ws.close(COLLAB_CLOSE.restarting.code, COLLAB_CLOSE.restarting.reason);
+    // anything that arrived while we were flushing
+    await Promise.all([...hp.documents.values()].map((d) => persistNow(hp, d)));
+  } finally {
+    wss?.close();
+    wss = null;
+    instance = null;
+    liveConns.clear();
+    roleCache.clear();
+    serverPresence.clear();
+    heads.clear();
+    shuttingDown = false;
+  }
 }
