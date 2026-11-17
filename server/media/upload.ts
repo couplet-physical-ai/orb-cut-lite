@@ -1,0 +1,164 @@
+/**
+ * Uploads: `POST /api/cuts/:id/media` declares the file (type and size checked, free disk checked),
+ * `PUT /api/media/:mid/content` streams the request body straight into storage while hashing
+ * (sha256) and counting it; nothing is buffered beyond the stream's own chunks. Then the row goes
+ * `processing` and the queue takes it, unless the same bytes are already in the cut (same sha256):
+ * then this upload is dropped and the existing media is answered (dedupe).
+ */
+import { createHash } from "node:crypto";
+import { Readable, Transform } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { mediaKindOf, MAX_UPLOAD_BYTES, type Media } from "../../shared/protocol/media";
+import { config } from "../config";
+import { maybeOne, query } from "../db";
+import { apiError } from "../http";
+import { storage } from "../storage";
+import { publishJob } from "./jobs";
+import { kickMedia } from "./queue";
+import { mediaKeys, toMedia, type MediaRow } from "./rows";
+import { envInt, freeBytes } from "./util";
+
+/** limits (tests lower them) */
+export const mediaLimits = {
+  maxUploadBytes: MAX_UPLOAD_BYTES,
+  /** keep at least this much disk free after an upload and its processing (MEDIA_MIN_FREE_BYTES, default 1 GiB) */
+  minFreeBytes: envInt("MEDIA_MIN_FREE_BYTES", 1024 ** 3),
+};
+
+/** types a browser only ever plays or shows; anything else is stored as an opaque download */
+const PLAYABLE = /^(video|audio|image)\/[a-z0-9][a-z0-9.+-]{0,100}$/;
+const EXT_MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+/** the content-type the bytes are stored and served with */
+export function servedMime(mime: string, name: string): string {
+  const m = (mime || "").split(";")[0].trim().toLowerCase();
+  if (PLAYABLE.test(m) && !m.includes("xml") && !m.includes("html") && !m.includes("svg")) return m;
+  return EXT_MIME[name.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
+}
+
+export interface DeclaredUpload {
+  name: string;
+  size: number;
+  mime: string;
+}
+
+/** check a declared upload (415, 413, 507) and insert its row; returns the new row */
+export async function declareUpload(cutId: string, email: string, store: string, d: DeclaredUpload): Promise<MediaRow> {
+  const name = d.name.trim().replace(/[\u0000-\u001f\u007f/\\]+/g, " ").trim().slice(0, 255) || "untitled";
+  const kind = mediaKindOf(d.mime || "", name);
+  if (!kind) throw apiError(415, `${name} is not a video, audio or image file this editor can use.`, { code: "unsupported_type" });
+  if (d.size > mediaLimits.maxUploadBytes) {
+    throw apiError(413, `${name} is too large (the limit is ${Math.floor(mediaLimits.maxUploadBytes / 1024 ** 3)} GB).`, { code: "too_large", limit: mediaLimits.maxUploadBytes });
+  }
+  await requireDisk(d.size);
+  const mime = servedMime(d.mime, name);
+  const row = await maybeOne<MediaRow>(
+    `insert into media (cut_id, name, kind, mime, size, status, created_by, store) values ($1, $2, $3, $4, $5, 'uploading', $6, $7) returning *`,
+    [cutId, name, kind, mime, d.size, email, store],
+  );
+  return row!;
+}
+
+/** refuse (507) when the work disk (and the filesystem store) cannot take `size` more bytes plus the reserve */
+async function requireDisk(size: number): Promise<void> {
+  const need = size + mediaLimits.minFreeBytes;
+  const dirs = [config.workDir, ...(storage().kind === "fs" ? [config.storageDir] : [])];
+  for (const dir of dirs) {
+    const free = await freeBytes(dir);
+    if (free !== null && free < need) {
+      throw apiError(507, "The server is short of disk space for this file right now. Try a smaller file, or try again later.", { code: "insufficient_storage", free, need });
+    }
+  }
+}
+
+const PG_UNIQUE = "23505";
+
+/** stream the request body into storage; the row becomes `processing` (or the deduped media is returned) */
+export async function receiveUpload(row: MediaRow, req: Request): Promise<Media> {
+  if (row.status !== "uploading") throw apiError(409, "This media is already uploaded.", { code: "already_uploaded" });
+  const declared = Number(row.size);
+  const len = Number(req.headers.get("content-length") ?? NaN);
+  if (Number.isFinite(len) && len > declared) throw apiError(413, `The body is ${len} bytes; ${declared} were declared.`, { code: "too_large" });
+  if (!req.body) throw apiError(400, "Send the file's bytes as the request body.", { code: "no_body" });
+  await requireDisk(declared);
+
+  const key = mediaKeys.original(row.cut_id, row.id);
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let lastReport = 0;
+  const job = { id: row.id, kind: "media" as const, label: `Uploading · ${row.name}`, total: declared, unit: "bytes" as const, by: row.created_by };
+  void publishJob(row.cut_id, { ...job, done: 0, state: "running" }, true);
+  const meter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      bytes += chunk.length;
+      if (bytes > declared) return cb(apiError(413, `The upload is larger than the ${declared} bytes declared.`, { code: "too_large" }));
+      hash.update(chunk);
+      const now = Date.now();
+      if (now - lastReport > 1000) {
+        lastReport = now;
+        void publishJob(row.cut_id, { ...job, done: bytes, state: "running" });
+      }
+      cb(null, chunk);
+    },
+  });
+  const src = Readable.fromWeb(req.body as unknown as WebReadableStream<Uint8Array>);
+  src.on("error", (err) => meter.destroy(err));
+  const body = src.pipe(meter);
+  try {
+    await storage().putStream(key, body, { contentType: row.mime });
+  } catch (err) {
+    src.destroy();
+    await storage().delete(key).catch(() => {});
+    void publishJob(row.cut_id, { ...job, done: bytes, state: "failed", error: "upload interrupted" }, true);
+    if ((err as { status?: number }).status) throw err;
+    throw apiError(400, `The upload was interrupted (${(err as Error).message}).`, { code: "upload_interrupted" });
+  }
+  if (bytes === 0) {
+    await storage().delete(key).catch(() => {});
+    void publishJob(row.cut_id, { ...job, done: 0, state: "failed", error: "empty file" }, true);
+    throw apiError(400, "The file is empty.", { code: "empty" });
+  }
+  const sha256 = hash.digest("hex");
+  let updated: MediaRow | null;
+  try {
+    updated = await maybeOne<MediaRow>(
+      `update media set status = 'processing', size = $2, sha256 = $3, original_key = $4, error = null,
+              queued_at = now(), attempts = 0, updated_at = now()
+        where id = $1 and status = 'uploading' returning *`,
+      [row.id, bytes, sha256, key],
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code !== PG_UNIQUE) throw err;
+    // the same bytes are already in this cut: keep that one
+    const existing = await maybeOne<MediaRow>("select * from media where cut_id = $1 and sha256 = $2 and status in ('processing', 'ready') order by created_at limit 1", [row.cut_id, sha256]);
+    await storage().delete(key).catch(() => {});
+    await query("delete from media where id = $1", [row.id]);
+    await publishJob(row.cut_id, { ...job, label: `Already in the cut · ${row.name}`, done: bytes, state: "cancelled" }, true);
+    if (!existing) throw apiError(409, "This file was just uploaded by someone else; refresh the media list.", { code: "conflict" });
+    return toMedia(existing);
+  }
+  if (!updated) {
+    await storage().delete(key).catch(() => {});
+    throw apiError(409, "This media was removed or uploaded meanwhile.", { code: "conflict" });
+  }
+  await publishJob(row.cut_id, { ...job, label: `Queued · ${row.name}`, done: 0, total: 0, unit: null, state: "queued" }, true);
+  kickMedia();
+  return toMedia(updated);
+}

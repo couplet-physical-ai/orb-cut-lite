@@ -1,0 +1,181 @@
+/**
+ * The renderer CLI (renderer/README.md): `python -m cutrender <command> ...` with
+ * PYTHONPATH=rendererDir. stdout is JSON lines (progress / warning events, then one result line);
+ * stderr is for humans (kept for logs); exit 0 ok, 1 error event, 2 usage, 130 cancelled.
+ * Cancel = SIGTERM (the renderer kills its ffmpeg children and removes partial output), with a
+ * SIGKILL if it has not exited 10 s later.
+ */
+import { spawn } from "node:child_process";
+import { delimiter } from "node:path";
+import { createInterface } from "node:readline";
+import { config } from "../config";
+
+export interface CliProgress {
+  event: "progress";
+  label: string;
+  done: number;
+  total: number;
+  unit: "frames" | "bytes" | "files" | "permille";
+  step: number | null;
+  steps: number;
+}
+
+export interface CliOptions {
+  /** cancel: SIGTERM the process */
+  signal?: AbortSignal;
+  /** SIGTERM after this many ms (the result is a `timeout` CliError) */
+  timeoutMs?: number;
+  onProgress?: (p: CliProgress) => void;
+  onWarning?: (message: string) => void;
+  /** called with the child's pid once it started */
+  onSpawn?: (pid: number) => void;
+  cwd?: string;
+}
+
+export class CliError extends Error {
+  constructor(
+    message: string,
+    readonly opts: { cancelled?: boolean; timeout?: boolean; problems?: string[]; code?: number | null; stderr?: string } = {},
+  ) {
+    super(message);
+    this.name = "CliError";
+  }
+  get cancelled(): boolean {
+    return !!this.opts.cancelled;
+  }
+  get timeout(): boolean {
+    return !!this.opts.timeout;
+  }
+}
+
+const KILL_AFTER_MS = 10_000;
+
+/** the python the renderer runs on (OCL_PYTHON, else PYTHON, else python3) */
+export function pythonBin(): string {
+  return process.env.OCL_PYTHON?.trim() || process.env.PYTHON?.trim() || config.python;
+}
+
+/** run one CLI command; resolves with its last JSON line (the result), rejects with a CliError */
+export function runCli<T = Record<string, unknown>>(command: string, args: string[], opts: CliOptions = {}): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (opts.signal?.aborted) return reject(new CliError("cancelled", { cancelled: true }));
+    const env = { ...process.env, PYTHONPATH: [config.rendererDir, process.env.PYTHONPATH].filter(Boolean).join(delimiter), PYTHONUNBUFFERED: "1" };
+    const child = spawn(pythonBin(), ["-m", "cutrender", command, ...args], { env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let last: Record<string, unknown> | unknown[] | null = null;
+    let stderr = "";
+    let why: "cancelled" | "timeout" | null = null;
+    let killer: NodeJS.Timeout | null = null;
+    let settled = false;
+
+    const stop = (reason: "cancelled" | "timeout") => {
+      if (why || child.exitCode !== null) return;
+      why = reason;
+      child.kill("SIGTERM");
+      killer = setTimeout(() => child.kill("SIGKILL"), KILL_AFTER_MS);
+      killer.unref();
+    };
+    const onAbort = () => stop("cancelled");
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = opts.timeoutMs ? setTimeout(() => stop("timeout"), opts.timeoutMs) : null;
+    if (child.pid) opts.onSpawn?.(child.pid);
+
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      const text = line.trim();
+      if (!text) return;
+      let ev: unknown;
+      try {
+        ev = JSON.parse(text);
+      } catch {
+        stderr = `${stderr}${text}\n`.slice(-8192);
+        return;
+      }
+      const e = ev as { event?: string; message?: string };
+      if (e && typeof e === "object" && !Array.isArray(e) && e.event === "progress") {
+        try {
+          opts.onProgress?.(ev as CliProgress);
+        } catch (err) {
+          console.warn("[renderer] progress handler failed:", (err as Error).message);
+        }
+      } else if (e && typeof e === "object" && !Array.isArray(e) && e.event === "warning") {
+        opts.onWarning?.(String(e.message ?? ""));
+      } else last = ev as Record<string, unknown>;
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      stderr = (stderr + d.toString("utf8")).slice(-8192);
+    });
+
+    const finish = (err: CliError | null, value?: T) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killer) clearTimeout(killer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value as T);
+    };
+
+    child.on("error", (err) => finish(new CliError(`could not start the renderer (${pythonBin()}): ${err.message}`, { stderr })));
+    child.on("close", (code, sig) => {
+      const lastObj = last && !Array.isArray(last) ? (last as { event?: string; message?: string; cancelled?: boolean; problems?: string[] }) : null;
+      if (why === "timeout") return finish(new CliError(`the renderer took too long (${command})`, { timeout: true, code, stderr }));
+      if (code === 130 || why === "cancelled" || lastObj?.cancelled) return finish(new CliError("cancelled", { cancelled: true, code, stderr }));
+      if (code === 0 && last !== null) return finish(null, last as T);
+      if (lastObj?.event === "error") return finish(new CliError(String(lastObj.message ?? "the renderer failed"), { code, problems: lastObj.problems, stderr }));
+      const tail = stderr.trim().split("\n").filter(Boolean).slice(-1)[0] ?? "";
+      if (stderr.trim()) console.warn(`[renderer] ${command} exited ${code ?? sig}:\n${stderr.trim().slice(-2000)}`);
+      finish(new CliError(`the renderer failed (${command}, exit ${code ?? sig})${tail ? `: ${tail}` : ""}`, { code, stderr }));
+    });
+  });
+}
+
+export interface ProbeResult {
+  kind: "video" | "image" | "audio";
+  mime: string;
+  duration_frames: number;
+  fps: number | null;
+  width: number | null;
+  height: number | null;
+  has_audio: boolean;
+  has_video: boolean;
+  duration_seconds: number;
+  codec: string | null;
+  format: string | null;
+}
+
+export interface ProxyDone {
+  event: "done";
+  path: string;
+  frames: number;
+  width: number;
+  height: number;
+  fps: number;
+  fps_fraction: string;
+  has_audio: boolean;
+  seconds: number;
+}
+
+export interface RenderDone {
+  event: "done";
+  path: string;
+  manifest: string;
+  frames: number;
+  width: number;
+  height: number;
+  fps: number;
+  seconds: number;
+  preset: string;
+  range: [number, number];
+  chapters: number;
+  scenes: number;
+}
+
+export interface FrameDone {
+  event: "done";
+  path: string;
+  frame: number;
+  width: number;
+  height: number;
+  in_sequence: boolean;
+  layers: number;
+  seconds: number;
+}
