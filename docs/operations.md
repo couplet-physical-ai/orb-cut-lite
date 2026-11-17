@@ -18,7 +18,15 @@ For the app's owners. Developer setup is in the repo's `README.md`; module contr
   under `docs/` or `mkdocs.yml` also publishes <https://orb-cut-lite.docs.exowatt.com>. A manual
   pipeline with `APP_SETUP=1` re-runs the platform setup. There are no GitHub Actions workflows.
 - Migrations (`migrations/*.sql`) run in the pre-start hook (`node dist/server/migrate.js`) and
-  again on server start (idempotent, advisory-locked).
+  again on server start: one transaction per run under `pg_advisory_xact_lock`, so they are
+  idempotent, concurrent runs wait for each other, and a failing file changes nothing.
+- The platform's `DATABASE_URL` is a **transaction-mode PgBouncer** shared with other apps, not
+  Postgres itself. The app sends no server startup parameters (the pooler refuses
+  `statement_timeout` & co. with "unsupported startup parameter") and never leaves session state
+  (session `SET`, session advisory locks, LISTEN, prepared statements, temp tables) on a pooled
+  connection, where the next app would inherit it: settings are `SET LOCAL` inside a transaction.
+  Never "fix" a database error here with a session `SET`, `DISCARD ALL` or a restart of the
+  shared database.
 
 ## Environment
 
@@ -76,7 +84,7 @@ Optional knobs (defaults in brackets):
 | Live updates | 8 MB per update, 32 MB per cut document |
 | Awareness (presence) | 4 client ids per connection, 4096 bytes per state |
 | Request bodies (`/api`, `/mcp`; not the raw upload) | 9 MB (413 `too_large`); JSON bodies of `POST /api/cuts` and `PUT /doc` 8 MB |
-| Database | 10 s to connect, 30 s per statement (migrations: none) |
+| Database | 10 s to connect, 30 s per query (client-side; inside a transaction Postgres cancels a statement at 25 s); migrations: none |
 | Activity log / chat kept in a cut | 500 entries / 1000 messages |
 | Versions kept | 500 per cut |
 | Personal keys | 25 active per person |

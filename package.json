@@ -20,6 +20,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p cli/tsconfig.json && svelte-check --tsconfig ./tsconfig.web.json",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:pooled": "node scripts/with-pgbouncer.mjs vitest run",
     "test:watch": "vitest",
     "test:renderer": "sh scripts/test-renderer.sh \"${PYTHON:-python3}\""
   },

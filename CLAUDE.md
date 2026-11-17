@@ -7,6 +7,12 @@ Read `CONTRACTS.md` first (ownership, the API/Y.Doc contracts, server helpers), 
 
 - No Docker, ever. PostgreSQL is native only (local: `127.0.0.1:5433`, role `felipearce`,
   one database per worker/branch: `createdb -h 127.0.0.1 -p 5433 ocl_<name>`).
+- The platform's `DATABASE_URL` is a shared TRANSACTION-MODE PgBouncer. Never session-level SET
+  through it: session GUCs stay on the pooled server connection and the next app inherits them.
+  Use `BEGIN` + `SET LOCAL ...` inside an explicit transaction (`tx()`), or nothing. No startup
+  parameters on the pool, no session advisory locks (use `pg_advisory_xact_lock` in a
+  transaction), no LISTEN/NOTIFY, named prepared statements or temp tables. Never `DISCARD ALL`,
+  never restart shared DB infra. `tests/server/pooler-safety.test.ts` enforces this.
 - CI/CD is Roadrunner (`.woodpecker/`). Never add GitHub Actions workflows.
 - No end-to-end/Playwright suites. Browser checks go through the headless second Copper
   instance only (`SEARCH_PROBE=headless SEARCH_MCP_PORT=4193 copper open|shot|eval|tabs`).

@@ -362,7 +362,9 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     release();
     await finished(a.body.id, cutId);
     await until(async () => (await api<AgentRun[]>(`/api/cuts/${cutId}/agent/runs`, { as: alice })).body.find((x) => x.id === b.body.id)?.status === "running", "the second run to start");
-    expect(fake.calls.at(-1)!.model).toBe("claude-opus-5-5");
+    // the run is marked running before its first model call (a gap a loaded box widens): wait for the call
+    const second = await until(() => fake.calls.find((p) => String(p.messages[0].content).includes("the second request")), "the second run's first model call");
+    expect(second.model).toBe("claude-opus-5-5");
     // carol (an editor through general access) may stop it; a stranger to the run without edit rights may not
     const c = await api<AgentRun>(`/api/agent/runs/${b.body.id}/cancel`, { method: "POST", as: carol });
     expect(c.status).toBe(200);

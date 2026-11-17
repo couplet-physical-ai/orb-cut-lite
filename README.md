@@ -85,6 +85,7 @@ Production-like run: `npm run build && PORT=8000 npm start` (migrations run on s
 | `npm run typecheck` | `tsc --noEmit` + `svelte-check` |
 | `npm run lint` | ESLint |
 | `npm test` | vitest |
+| `npm run test:pooled` | vitest through a throwaway transaction-mode PgBouncer in front of `DATABASE_URL` (`scripts/with-pgbouncer.mjs`; `brew install pgbouncer`), like the platform's database; CI runs this |
 | `npm run test:renderer` | the renderer's unittests (`scripts/test-renderer.sh`: `$PYTHON`, else python3.14 … 3.11 on `PATH`; skips locally, fails in CI when none is >= 3.11) |
 
 ```bash

@@ -311,10 +311,18 @@ minute per reason, with the folded count). Dev identities (`?as=`, `x-dev-user`,
 invisible, 403 if too low), `roleFor`, `atLeast(role, min)`, `resolveRole`, `type CutRow`.
 
 **`server/db.ts`**: `query`, `maybeOne`, `one`, `tx(fn)`, `iso(date)`, `getPool()`, `dbHealthy()`,
-`dbConfigured()`, `closeDb()`. The pool gives up connecting after `DB_CONNECT_TIMEOUT_MS` (10 s)
-and Postgres cancels any statement after `DB_STATEMENT_TIMEOUT_MS` (30 s, a session setting);
-nothing the app does takes that long. `server/migrate.ts` sets `statement_timeout = 0` for its
-own session (lock waits, DDL) and resets it before releasing the connection.
+`dbConfigured()`, `closeDb()`, `poolOptions(url)` / `connectOptions(url)`. The platform's
+`DATABASE_URL` is a **transaction-mode PgBouncer** shared with other apps: no server startup
+parameters (`statement_timeout`, `options=-c ...`, `search_path`: the pooler refuses the
+connection) and never session state (session `SET`/`RESET`/`DISCARD`, session advisory locks,
+LISTEN/NOTIFY, named prepared statements, temp tables, WITH HOLD cursors): it stays on the pooled
+server connection and the next tenant inherits it. Statements that must share a backend go in
+`tx()` (a transaction keeps its server connection); a server setting goes there as `SET LOCAL`.
+The pool gives up connecting after `DB_CONNECT_TIMEOUT_MS` (10 s) and on any query after
+`DB_QUERY_TIMEOUT_MS` (30 s, node-pg `query_timeout`, client-side: the connection is dropped);
+inside `tx()` Postgres cancels a statement after `DB_TX_STATEMENT_TIMEOUT_MS` (25 s, `SET
+LOCAL`). Nothing the app does takes that long. `tests/server/pooler-safety.test.ts` guards these
+rules, and CI runs the suite through a transaction-mode PgBouncer.
 
 **`server/http.ts`**: `apiError(status, detail, extra)`, `readJson(c, zodSchema?)` (415 unless
 JSON, 400), `requireJsonBody(c)` / `isJsonContentType(v)`, `uuidParam(c, name, what)` (404 for
@@ -337,8 +345,12 @@ one JSON log line; `EXOWATT_APP_HOSTNAMES` guards the Host header.
 
 ## Migrations
 
-Plain SQL in `migrations/NNNN_name.sql`, applied once each, in name order, each in its own
-transaction, by `server/migrate.ts` (advisory-locked; `schema_migrations`). Run on server start
+Plain SQL in `migrations/NNNN_name.sql`, applied once each, in name order, by `server/migrate.ts`:
+one run is ONE transaction on its own connection (`SET LOCAL statement_timeout = 0`,
+`pg_advisory_xact_lock`, then every file `schema_migrations` does not list, recorded); concurrent
+runners wait on the lock, and a failing file rolls the whole run back. So a file must run inside
+a transaction: no BEGIN/COMMIT, `CREATE INDEX CONCURRENTLY`, `VACUUM`, `ALTER TYPE ... ADD VALUE`
+(use text + a check constraint) or session `SET`. Run on server start
 (`MIGRATE_ON_START`, default on), as the platform pre-start hook (`node dist/server/migrate.js`),
 and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agent`.
 
@@ -347,6 +359,9 @@ and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agen
 - `npm test` (vitest). DB tests use `describe.skipIf(!process.env.DATABASE_URL)`; use a native
   Postgres database of your own: `createdb -h 127.0.0.1 -p 5433 ocl_<name>` and
   `DATABASE_URL=postgresql://felipearce@127.0.0.1:5433/ocl_<name>`. Never Docker.
+- `npm run test:pooled`: the same suite through a transaction-mode PgBouncer it starts in front of
+  `DATABASE_URL` (`scripts/with-pgbouncer.mjs`, `brew install pgbouncer`), as CI runs it: the
+  platform's database is such a pooler (no startup parameters, no session state).
 - `npm run test:renderer` (Python >= 3.11: `PYTHON=$(uv python find 3.11)`).
 - A live server in a test: `createApp()` + `serve({fetch: app.fetch, port: 0})` + the `/collab`
   upgrade; `tests/server/collab-helpers.ts` has `startServer`, `openClient`, `waitFor`.

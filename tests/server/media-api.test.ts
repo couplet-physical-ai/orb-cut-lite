@@ -421,7 +421,10 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     // junk: if its job ran on the deleted row, the probe would fail and publish "Failed"
     const m = (await uploadBytes(cut, "claimed.mp4", Buffer.from(`claimed ${tag}`), "video/mp4")).media;
     // the worker's claim of this row stalls inside the database (a trigger waits for an advisory
-    // lock this test holds) while the DELETE comes in
+    // lock this test holds) while the DELETE comes in. The gate is a transaction-level lock in an
+    // open transaction: through a transaction-mode pooler a transaction keeps its server
+    // connection, and the lock ends with it (a session lock could land on one backend and its
+    // unlock on another)
     const fn = `ocl_test_claim_gate_${tag}`;
     const key = Math.floor(Math.random() * 2 ** 31);
     const gate = await db.getPool().connect();
@@ -429,10 +432,11 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     const release = async () => {
       if (open) return;
       open = true;
-      await gate.query("select pg_advisory_unlock($1)", [key]);
+      await gate.query("COMMIT");
     };
     try {
-      await gate.query("select pg_advisory_lock($1)", [key]);
+      await gate.query("BEGIN");
+      await gate.query("select pg_advisory_xact_lock($1)", [key]);
       await db.query(`create function ${fn}() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${key}); return new; end $$`);
       await db.query(`create trigger ${fn} before update on media for each row when (old.owner is null and new.owner is not null and new.id = '${m.id}') execute function ${fn}()`);
       const waiting = async (sql: string) =>
@@ -453,8 +457,8 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
       y.destroy();
       expect((await api(`/api/media/${m.id}`, { as: alice })).status).toBe(404);
     } finally {
-      await release().catch(() => {});
-      gate.release();
+      // a gate whose COMMIT failed is dropped, never pooled mid-transaction
+      gate.release(await release().then(() => undefined, (e: Error) => e));
       setMediaWorkerPaused(false);
       await db.query(`drop trigger if exists ${fn} on media`);
       await db.query(`drop function if exists ${fn}()`);
