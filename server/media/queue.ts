@@ -35,9 +35,15 @@ interface Running {
   mid: string;
   controller: AbortController;
   done: Promise<void>;
+  finish: () => void;
 }
 
+/** jobs of this worker, from the moment their row is claimed until the job has stopped */
 const running = new Map<string, Running>();
+/** the claim in flight; it settles only after a claimed row is in `running` */
+let claiming: Promise<unknown> | null = null;
+/** rows being removed (`cancelMediaJob`): this worker never claims them again */
+const fenced = new Set<string>();
 let started = false;
 let busy = false;
 let again = false;
@@ -68,8 +74,17 @@ export function kickMedia(): void {
   loop().catch((err) => console.error("[media] queue stopped:", err));
 }
 
-/** cancel the job running on `mid` (if any) and wait for it to stop */
+/**
+ * The media `mid` is being removed: keep the worker from claiming it again, cancel its job if one
+ * runs (or is being claimed right now) and wait for that job to stop, so whatever the job
+ * publishes lands before the caller's "Removed". (A claim in flight used to be missed: the job
+ * then ran on the deleted row and published "Failed" after "Removed".)
+ */
 export async function cancelMediaJob(mid: string, waitMs = 15_000): Promise<void> {
+  fenced.add(mid);
+  setTimeout(() => fenced.delete(mid), 10 * 60_000).unref();
+  // a claim in flight may be taking this very row: once it settles, its row is in `running`
+  if (claiming) await claiming.catch(() => {});
   const r = running.get(mid);
   if (!r) return;
   r.controller.abort();
@@ -114,6 +129,28 @@ async function recover(): Promise<void> {
 }
 
 async function claim(): Promise<MediaRow | null> {
+  const p = claimRow().then((row) => {
+    if (row) track(row);
+    return row;
+  });
+  claiming = p;
+  try {
+    return await p;
+  } finally {
+    if (claiming === p) claiming = null;
+  }
+}
+
+/** a claimed row's job: cancellable (and awaited by `cancelMediaJob`) from now on */
+function track(row: MediaRow): Running {
+  let finish!: () => void;
+  const done = new Promise<void>((r) => (finish = r));
+  const r: Running = { mid: row.id, controller: new AbortController(), done, finish };
+  running.set(row.id, r);
+  return r;
+}
+
+function claimRow(): Promise<MediaRow | null> {
   return maybeOne<MediaRow>(
     `update media m set owner = $1, heartbeat_at = now(), attempts = m.attempts + 1,
             proxy_status = case when m.status = 'ready' then 'processing' else m.proxy_status end,
@@ -121,11 +158,12 @@ async function claim(): Promise<MediaRow | null> {
       where m.id = (
         select id from media
          where store = $2 and owner is null and (status = 'processing' or (status = 'ready' and proxy_status = 'queued'))
+           and not (id = any($3::uuid[]))
          order by (status = 'processing') desc, queued_at nulls last, created_at
          for update skip locked
          limit 1)
       returning m.*`,
-    [WORKER_ID, storeId()],
+    [WORKER_ID, storeId(), [...fenced]],
   );
 }
 
@@ -165,10 +203,7 @@ async function loop(): Promise<void> {
 }
 
 async function runJob(row: MediaRow): Promise<void> {
-  const controller = new AbortController();
-  let finish!: () => void;
-  const done = new Promise<void>((r) => (finish = r));
-  running.set(row.id, { mid: row.id, controller, done });
+  const { controller, finish } = running.get(row.id) ?? track(row);
   const beat = setInterval(() => {
     void maybeOne<{ id: string }>("update media set heartbeat_at = now() where id = $1 and owner = $2 returning id", [row.id, WORKER_ID])
       .then((r) => {
@@ -179,6 +214,8 @@ async function runJob(row: MediaRow): Promise<void> {
   beat.unref();
   let tmp: string | null = null;
   try {
+    // being removed (cancelled between the claim and here): nothing to do, nothing to publish
+    if (controller.signal.aborted) return;
     // inside the try: a full or unwritable WORK_DIR (ENOSPC, EACCES) fails this job, not the process
     try {
       tmp = await scratchDir(`media-${row.id.slice(0, 8)}`);
@@ -203,6 +240,11 @@ async function runJob(row: MediaRow): Promise<void> {
   }
 }
 
+/** the claimed row is still there and still this worker's */
+async function stillMine(row: MediaRow): Promise<boolean> {
+  return !!(await maybeOne<{ id: string }>("select id from media where id = $1 and owner = $2", [row.id, WORKER_ID]));
+}
+
 const cancelled = (signal: AbortSignal) => {
   if (signal.aborted) throw new Error("cancelled");
 };
@@ -212,6 +254,8 @@ const cancelled = (signal: AbortSignal) => {
 async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Promise<void> {
   const label = (what: string) => `${what} · ${row.name}`;
   const job = { id: row.id, kind: "media" as const, unit: null, by: row.created_by };
+  // removed under us (by anything but cancelMediaJob, which waits for the job): no "Processing" after its "Removed"
+  if (!(await stillMine(row))) return;
   await publishJob(row.cut_id, { ...job, label: label("Processing"), done: 0, total: 3, state: "running" }, true);
   let src;
   try {
@@ -301,7 +345,9 @@ async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Pr
 
 async function fail(row: MediaRow, error: string): Promise<void> {
   if (error === "cancelled") return;
-  await query("update media set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'processing'", [row.id, error]);
+  const failed = await maybeOne<{ id: string }>("update media set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'processing' returning id", [row.id, error]);
+  // removed (or settled) meanwhile: its state is someone else's to publish
+  if (!failed) return;
   await publishJob(row.cut_id, { id: row.id, kind: "media", label: `Failed · ${row.name}`, done: 0, total: 0, state: "failed", error, by: row.created_by });
 }
 
@@ -309,6 +355,7 @@ async function fail(row: MediaRow, error: string): Promise<void> {
 
 async function makeProxy(row: MediaRow, tmp: string, signal: AbortSignal): Promise<void> {
   const job = { id: row.id, kind: "media" as const, label: `Making proxy · ${row.name}`, by: row.created_by };
+  if (!(await stillMine(row))) return;
   await publishJob(row.cut_id, { ...job, done: 0, total: row.duration_frames ?? 0, unit: "frames", state: "running" }, true);
   let src;
   try {
@@ -351,6 +398,7 @@ async function makeProxy(row: MediaRow, tmp: string, signal: AbortSignal): Promi
 }
 
 async function proxyFailed(row: MediaRow, error: string): Promise<void> {
-  await query("update media set proxy_status = 'failed', proxy_error = $2, updated_at = now() where id = $1", [row.id, error]);
+  const failed = await maybeOne<{ id: string }>("update media set proxy_status = 'failed', proxy_error = $2, updated_at = now() where id = $1 returning id", [row.id, error]);
+  if (!failed) return; // removed meanwhile
   await publishJob(row.cut_id, { id: row.id, kind: "media", label: `Proxy failed · ${row.name}`, done: 0, total: 0, state: "failed", error, by: row.created_by });
 }

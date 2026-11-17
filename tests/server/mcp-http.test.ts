@@ -75,8 +75,11 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
     const { closeCollab } = await import("../../server/collab");
     const { closeDb } = await import("../../server/db");
     await closeCollab();
-    server.closeAllConnections?.();
-    await new Promise<void>((r) => server.close(() => r()));
+    if (server) {
+      // unset when beforeAll failed
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
     await closeDb();
   });
 

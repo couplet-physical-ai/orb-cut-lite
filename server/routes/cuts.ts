@@ -45,7 +45,7 @@ import type { Endpoint } from "../../shared/protocol";
 import { canonicalCutDoc } from "../../shared/ydoc";
 import { atLeast, cutAccess, requireCutRole, type CutRow } from "../access";
 import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
-import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDoc, type ServerOrigin } from "../collab";
+import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDocVersion, type ServerOrigin } from "../collab";
 import { iso, maybeOne, one, query, tx } from "../db";
 import { apiError, readJson, requireJsonBody, uuidParam } from "../http";
 import { registerStubs } from "./stubs";
@@ -522,21 +522,21 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     const doc = normalizeDoc(body.doc);
     const v = validateDoc(doc);
     if (!v.ok) throw invalidDoc(v.errors);
-    // version what others did before this write (and know exactly what the live doc is)
-    const before = await snapshotCut(cut.id);
-    if (body.base_version !== undefined && body.base_version !== before.n) {
+    const summary = body.summary?.trim() || "edited the cut";
+    // one step under the cut's version lock: version what others did before this write (and
+    // check base_version against it), write, then the manual version (an automatic snapshot
+    // coming due meanwhile can't take this change)
+    const out = await writeCutDocVersion(cut.id, doc, originOf(caller), { kind: "manual", summary, by: { email: caller.email, name: caller.name }, ifVersion: body.base_version });
+    if (!out.ok) {
       const conflict: CutDocConflict = {
-        detail: `The cut changed since version ${body.base_version}: it is version ${before.n} now. Rebase your change onto it and retry.`,
+        detail: `The cut changed since version ${body.base_version}: it is version ${out.current.n} now. Rebase your change onto it and retry.`,
         code: "conflict",
-        version: before.n,
-        doc: before.doc ?? (await readCutDoc(cut.id)),
+        version: out.current.n,
+        doc: out.current.doc ?? (await readCutDoc(cut.id)),
       };
       return c.json(conflict, 409);
     }
-    const summary = body.summary?.trim() || "edited the cut";
-    const written = await writeCutDoc(cut.id, doc, originOf(caller), summary);
-    const snap = await snapshotCut(cut.id, { kind: "manual", summary, by: { email: caller.email, name: caller.name } });
-    const res: PutCutDocResponse = { doc: snap.doc ?? written.doc, version: snap.n, repaired: written.repaired };
+    const res: PutCutDocResponse = { doc: out.version.doc ?? out.written.doc, version: out.version.n, repaired: out.written.repaired };
     return c.json(res);
   });
 
@@ -579,10 +579,10 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     const r = await maybeOne<{ doc: CutDoc }>(`select doc from cut_versions where cut_id = $1 and n = $2`, [cut.id, n]);
     if (!r) throw apiError(404, `No version ${n}.`, { code: "not_found" });
     const summary = `restored version ${n}`;
-    await snapshotCut(cut.id).catch(warn("version before restore"));
-    const written = await writeCutDoc(cut.id, canonicalCutDoc(r.doc), originOf(caller), summary);
-    const snap = await snapshotCut(cut.id, { kind: "restore", summary, by: { email: caller.email, name: caller.name } });
-    const res: PutCutDocResponse = { doc: snap.doc ?? written.doc, version: snap.n, repaired: written.repaired };
+    // like PUT /doc: what others did first (auto), then the restore and its version, as one step
+    const out = await writeCutDocVersion(cut.id, canonicalCutDoc(r.doc), originOf(caller), { kind: "restore", summary, by: { email: caller.email, name: caller.name } });
+    if (!out.ok) throw new Error("restore: unexpected version conflict");
+    const res: PutCutDocResponse = { doc: out.version.doc ?? out.written.doc, version: out.version.n, repaired: out.written.repaired };
     return c.json(res);
   });
 

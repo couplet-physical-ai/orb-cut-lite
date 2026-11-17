@@ -42,7 +42,7 @@ describe.skipIf(!DB)("api + collab (Postgres)", () => {
     const { closeCollab } = await import("../../server/collab");
     const { closeDb } = await import("../../server/db");
     await closeCollab();
-    await new Promise<void>((r) => server.close(() => r()));
+    if (server) await new Promise<void>((r) => server.close(() => r())); // unset when beforeAll failed
     await closeDb();
   });
 

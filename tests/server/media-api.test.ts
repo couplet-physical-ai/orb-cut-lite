@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vites
 import { emptyDoc, makeClip } from "../../shared/model/doc";
 import type { CreateMediaResponse, Cut, Media, PeaksMeta } from "../../shared/protocol";
 import { countFrames, findTools, jpegSize, keyframes, makeAudio, makeImage, makeVideo, readBytes } from "../fixtures/media/make";
+import { budget } from "../time";
 
 const DB = !!process.env.DATABASE_URL;
 const tools = findTools();
@@ -67,9 +68,10 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
   afterAll(async () => {
     const { mediaIdle } = await import("../../server/media/queue");
     await Promise.race([mediaIdle(), new Promise((r) => setTimeout(r, 20_000))]);
-    await collab.closeCollab();
-    await new Promise<void>((r) => server.close(() => r()));
-    await db.closeDb();
+    // guarded: a failed beforeAll is the error to report, not a TypeError here
+    await collab?.closeCollab();
+    if (server) await new Promise<void>((r) => server.close(() => r()));
+    await db?.closeDb();
     rmSync(work, { recursive: true, force: true });
     if (Object.keys(timings).length) console.info("[media timings ms]", JSON.stringify(timings));
   }, 60_000);
@@ -110,7 +112,7 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     for (;;) {
       const r = await api<Media>(`/api/media/${mid}`, { as: alice });
       if (r.status === 200 && done(r.body)) return r.body;
-      if (Date.now() - t0 > ms) throw new Error(`media ${mid} never got there: ${JSON.stringify(r.body)}`);
+      if (Date.now() - t0 > budget(ms)) throw new Error(`media ${mid} never got there: ${JSON.stringify(r.body)}`);
       await new Promise((res) => setTimeout(res, 100));
     }
   };
@@ -408,6 +410,55 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     const { readJobs } = await import("../../shared/ydoc");
     expect(readJobs(y).find((j) => j.id === used.id)).toMatchObject({ state: "cancelled", label: "Removed · used.mp4" });
     y.destroy();
+  });
+
+  it("a delete while the worker is claiming that media waits for the job: 'Removed' is the last word", async () => {
+    const { mediaIdle, setMediaWorkerPaused } = await import("../../server/media/queue");
+    const { readJobs } = await import("../../shared/ydoc");
+    await mediaIdle();
+    setMediaWorkerPaused(true);
+    const cut = await createCut();
+    // junk: if its job ran on the deleted row, the probe would fail and publish "Failed"
+    const m = (await uploadBytes(cut, "claimed.mp4", Buffer.from(`claimed ${tag}`), "video/mp4")).media;
+    // the worker's claim of this row stalls inside the database (a trigger waits for an advisory
+    // lock this test holds) while the DELETE comes in
+    const fn = `ocl_test_claim_gate_${tag}`;
+    const key = Math.floor(Math.random() * 2 ** 31);
+    const gate = await db.getPool().connect();
+    let open = false;
+    const release = async () => {
+      if (open) return;
+      open = true;
+      await gate.query("select pg_advisory_unlock($1)", [key]);
+    };
+    try {
+      await gate.query("select pg_advisory_lock($1)", [key]);
+      await db.query(`create function ${fn}() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${key}); return new; end $$`);
+      await db.query(`create trigger ${fn} before update on media for each row when (old.owner is null and new.owner is not null and new.id = '${m.id}') execute function ${fn}()`);
+      const waiting = async (sql: string) =>
+        (await db.query<{ n: number }>("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like $1", [sql]))[0].n > 0;
+      setMediaWorkerPaused(false);
+      for (const t0 = Date.now(); !(await waiting("update media m set owner%")); await new Promise((r) => setTimeout(r, 20)))
+        if (Date.now() - t0 > budget(10_000)) throw new Error("the worker never claimed the media");
+      const del = api(`/api/media/${m.id}?force=1`, { method: "DELETE", as: alice });
+      // let the claim finish once the DELETE is in: blocked on the claimed row (no wait for the
+      // job), or after a grace while the server waits for the claim itself
+      const t0 = Date.now();
+      while (!(await waiting("delete from media where id%")) && Date.now() - t0 < 1000) await new Promise((r) => setTimeout(r, 20));
+      await release();
+      expect((await del).status).toBe(204);
+      await mediaIdle();
+      const y = await collab.readCutYDoc(cut);
+      expect(readJobs(y).find((j) => j.id === m.id)).toMatchObject({ state: "cancelled", label: "Removed · claimed.mp4" });
+      y.destroy();
+      expect((await api(`/api/media/${m.id}`, { as: alice })).status).toBe(404);
+    } finally {
+      await release().catch(() => {});
+      gate.release();
+      setMediaWorkerPaused(false);
+      await db.query(`drop trigger if exists ${fn} on media`);
+      await db.query(`drop function if exists ${fn}()`);
+    }
   });
 
   it("auth matrix: viewers read, editors write, strangers see nothing", async () => {

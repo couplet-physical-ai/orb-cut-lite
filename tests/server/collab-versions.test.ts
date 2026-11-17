@@ -5,14 +5,17 @@
  * (DATABASE_URL); skipped without it.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type * as Y from "yjs";
 import { applyEdit, moveClips, normalizeDoc, setClips, type CutDoc } from "../../shared/model";
 import { nameFromEmail, type CutDocConflict, type CutDocResponse, type PutCutDocResponse, type Version, type VersionWithDoc } from "../../shared/protocol";
-import { lastLog } from "../../shared/ydoc";
+import { lastLog, touchesTimeline } from "../../shared/ydoc";
 import { clip, doc as makeDoc, threeClips } from "../model/helpers";
+import { TIME_FACTOR } from "../time";
 import { apiClient, createCut, openClient, people, sleep, startServer, waitFor, type TestServer } from "./collab-helpers";
 
 const DB = !!process.env.DATABASE_URL;
-const SNAP_MS = 400;
+// scaled on slow machines: the "not yet" check at SNAP_MS / 2 must land before the snapshot does
+const SNAP_MS = 400 * TIME_FACTOR;
 
 describe.skipIf(!DB)("docs and versions (Postgres)", () => {
   let srv: TestServer;
@@ -124,7 +127,8 @@ describe.skipIf(!DB)("docs and versions (Postgres)", () => {
     const c = openClient(srv.base, owner, cut.id);
     await c.synced;
     c.edit((d) => moveClips(d, ["c_c"], 5), "moved C");
-    await sleep(150);
+    const { readCutDoc } = await import("../../server/collab");
+    await waitFor(async () => (await readCutDoc(cut.id)).clips.find((x) => x.id === "c_c")?.start === 65, 2000, "the live edit to reach the server");
     const live = await api<CutDocConflict>(`/api/cuts/${cut.id}/doc`, { method: "PUT", as: editor, body: { doc: renamed("Late"), summary: "late", base_version: 3 } });
     expect(live.status).toBe(409);
     expect(live.body.version).toBe(4);
@@ -252,6 +256,68 @@ describe.skipIf(!DB)("docs and versions (Postgres)", () => {
     expect(r.body.version).toBe(4);
     a.destroy();
     b.destroy();
+  });
+
+  it("an automatic snapshot due between a write and its manual / restore version never takes that change", async () => {
+    const collabMod = await import("../../server/collab");
+    const cut = await privateCut("Race");
+    // a connected client keeps the doc loaded, so the hook below sees the server's own write
+    const live = openClient(srv.base, viewer, cut.id);
+    await live.synced;
+    const ydoc = collabMod.collab().documents.get(`cut:${cut.id}`)!;
+    expect(ydoc).toBeTruthy();
+    // the worst moment for the automatic snapshot to come due: right after the server's live
+    // write of a PUT /doc or a restore, before that route records its own version
+    const due: Promise<unknown>[] = [];
+    const onWrite = (tr: Y.Transaction) => {
+      if ((tr.origin as { source?: string } | null)?.source === "local" && touchesTimeline(tr, ydoc)) due.push(collabMod.flushSnapshot(cut.id));
+    };
+    ydoc.on("afterTransaction", onWrite);
+    try {
+      const put = await api<PutCutDocResponse>(`/api/cuts/${cut.id}/doc`, { method: "PUT", as: editor, body: { doc: renamed("Raced"), summary: "renamed B" } });
+      expect(put.status).toBe(200);
+      expect(due).toHaveLength(1);
+      await Promise.all(due);
+      expect(put.body.version).toBe(2);
+      const restored = await api<PutCutDocResponse>(`/api/cuts/${cut.id}/versions/1/restore`, { method: "POST", as: editor });
+      expect(restored.status).toBe(200);
+      expect(due).toHaveLength(2);
+      await Promise.all(due);
+      expect(restored.body.version).toBe(3);
+    } finally {
+      ydoc.off("afterTransaction", onWrite);
+      live.destroy();
+    }
+    expect((await versions(cut.id)).map((v) => [v.n, v.kind, v.summary])).toEqual([
+      [3, "restore", "restored version 1"],
+      [2, "manual", "renamed B"],
+      [1, "import", "imported the cut"],
+    ]);
+
+    // the real timer, due almost at once: every write is still its own manual / restore version,
+    // and none leaves an automatic snapshot pending behind it
+    const { setCollabTuning } = collabMod;
+    setCollabTuning({ snapshotMs: 1 });
+    try {
+      const quick = await privateCut("Race timer");
+      for (const name of ["One", "Two", "Three"]) {
+        const r = await api<PutCutDocResponse>(`/api/cuts/${quick.id}/doc`, { method: "PUT", as: editor, body: { doc: renamed(name), summary: `renamed B to ${name}` } });
+        expect(r.status).toBe(200);
+        expect(collabMod.hasPendingSnapshot(quick.id)).toBe(false);
+      }
+      expect((await api(`/api/cuts/${quick.id}/versions/2/restore`, { method: "POST", as: editor })).status).toBe(200);
+      expect(collabMod.hasPendingSnapshot(quick.id)).toBe(false);
+      await sleep(50);
+      expect((await versions(quick.id)).map((v) => [v.n, v.kind])).toEqual([
+        [5, "restore"],
+        [4, "manual"],
+        [3, "manual"],
+        [2, "manual"],
+        [1, "import"],
+      ]);
+    } finally {
+      setCollabTuning({ snapshotMs: SNAP_MS });
+    }
   });
 
   it("keeps only the newest keepVersions per cut", async () => {

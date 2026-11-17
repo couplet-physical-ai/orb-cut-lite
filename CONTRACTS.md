@@ -181,6 +181,7 @@ presenceOf(cutId)                              // awareness states of a loaded d
 setServerPresence(cutId, key, state | null)    // a server participant (agent run): avatar, playhead, selection; renewed every 15 s
 serverClientId(key)                            // its stable awareness clientID (>= SERVER_CLIENT_ID_MIN)
 snapshotCut(cutId, { kind, summary, by })      // a version when the timeline differs from the latest; serialized per cut
+writeCutDocVersion(cutId, nextDoc, origin, { kind, summary, by, ifVersion? }) // writeCutDoc + its manual/restore version, one step under the cut's version lock
 flushSnapshot(cutId) / hasPendingSnapshot(cutId) // take the pending automatic version now
 refreshCutAccess(cutId, emails?)               // re-check roles of open connections and apply them live
 closeCutConnections(cutId, why = COLLAB_CLOSE.archived)
@@ -231,7 +232,9 @@ AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, 
   timeline change refreshes `cuts.updated_at`, `duration_frames`, `fps`.
 - Versions: `auto` `snapshotMs` (60 s) after the first unversioned change and when the last editor
   disconnects; `manual`, `restore` (a snapshot is taken just before), `import`; newest
-  `keepVersions` (500) kept.
+  `keepVersions` (500) kept. A `manual` / `restore` write and its version are one step under the
+  cut's version lock (`writeCutDocVersion`): an automatic snapshot that comes due meanwhile waits
+  and finds nothing new, so the change is never recorded as `auto`.
 - Shutdown (`server/index.ts`): `abortAllRuns()` + `idleAgent()` (running agent runs stop and
   close their chat message; queued runs stay for the next boot), then `closeCollab({final:
   true})`: persist every document, take pending versions, close sockets with 1012, and stay

@@ -21,6 +21,7 @@ import { nameFromEmail, type AgentRun, type ApiKey, type CreateApiKeyResponse, t
 import { appendLog, applyCutDocToY, cutTypes, readChat, readInfo, readJobs, readLog, ydocToCutDoc } from "../../shared/ydoc";
 import type { AgentLlm, TurnParams } from "../../server/agent/llm";
 import { clip, doc as makeDoc } from "../model/helpers";
+import { budget } from "../time";
 import { apiClient, createCut, openClient, people, sleep, startServer, waitFor, type TestClient, type TestServer } from "./collab-helpers";
 
 const DB = !!process.env.DATABASE_URL;
@@ -406,13 +407,14 @@ describe.skipIf(!DB)("security review: live server (Postgres)", () => {
       const r = await api<AgentRun>(`/api/cuts/${cut.id}/agent/runs`, { as: bob, body: { prompt: "export a preview" } });
       expect(r.status).toBe(201);
       expect(r.body.can_edit).toBe(true);
-      await runner.waitForRun(r.body.id, 15_000);
+      const done = await runner.waitForRun(r.body.id, budget(15_000));
+      expect(done?.status).toBe("done");
       expect(renders).toHaveLength(0);
       expect(seen.join("\n")).toMatch(/can no longer edit this cut, so no render was started/);
     } finally {
       setAgentLlmForTests(null);
       setMediaServicesForTests(null);
-      await runner.idleAgent(5000);
+      await runner.idleAgent(budget(5000));
     }
   });
 });

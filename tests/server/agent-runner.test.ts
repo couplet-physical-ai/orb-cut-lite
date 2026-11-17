@@ -18,6 +18,7 @@ import { AGENT_PERSON, type AgentRun, type ChatMessage, type Cut, type Media } f
 import { applyCutDocToY, appendLog, lastLog, readChat, readLog, ydocToCutDoc } from "../../shared/ydoc";
 import type { AgentLlm, TurnParams } from "../../server/agent/llm";
 import { clip, doc, media } from "../model/helpers";
+import { budget } from "../time";
 
 const DB = !!process.env.DATABASE_URL;
 const JPEG = Buffer.from("ffd8ffe000104a46494600010100000100010000ffd9", "hex");
@@ -68,7 +69,7 @@ class FakeLlm implements AgentLlm {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(fn: () => T | Promise<T>, what: string, ms = 10_000): Promise<NonNullable<T>> {
-  const end = Date.now() + ms;
+  const end = Date.now() + budget(ms);
   for (;;) {
     const v = await fn();
     if (v) return v as NonNullable<T>;
@@ -122,23 +123,30 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     });
     server.on("upgrade", (req, socket, head) => (isCollabUpgrade(req) ? void handleCollabUpgrade(req, socket, head) : socket.destroy()));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  });
+    // the first import of the whole server (app, agent, media) is transformed cold: ~10 s on a loaded CI box
+  }, 60_000);
 
   afterEach(async () => {
-    await runner.idleAgent();
-    llmMod.setAgentLlmForTests(null);
-    runner.agentTuning.maxSteps = 40;
+    if (runner) {
+      // undefined when beforeAll failed
+      await runner.idleAgent();
+      llmMod.setAgentLlmForTests(null);
+      runner.agentTuning.maxSteps = 40;
+    }
     for (const p of providers.splice(0)) p.destroy();
   });
 
+  // guarded: when beforeAll failed (a timeout on a loaded CI box), report that, not a TypeError here
   afterAll(async () => {
     const { setMediaServicesForTests } = await import("../../server/services");
     setMediaServicesForTests(null);
     const { closeCollab } = await import("../../server/collab");
     const { closeDb } = await import("../../server/db");
     await closeCollab();
-    server.closeAllConnections?.();
-    await new Promise<void>((r) => server.close(() => r()));
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
     await closeDb();
   });
 
@@ -176,7 +184,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     await new Promise<void>((resolve, reject) => {
       provider.on("synced", () => resolve());
       provider.on("authenticationFailed", (e: { reason: string }) => reject(new Error(e.reason)));
-      setTimeout(() => reject(new Error("sync timeout")), 8000);
+      setTimeout(() => reject(new Error("sync timeout")), budget(8000));
     });
     provider.awareness?.setLocalStateField("user", { email, name: email.split(".")[0], picture: null, color: "#5B8DEF", kind: "human" });
     provider.awareness?.setLocalStateField("frame", 30);

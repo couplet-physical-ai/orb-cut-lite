@@ -13,13 +13,14 @@ import type { Cut, Me } from "../../shared/protocol";
 import { ydocToCutDoc } from "../../shared/ydoc";
 import { YjsCutSession } from "../../web/lib/session.svelte";
 import { clip, doc as makeDoc } from "../model/helpers";
+import { budget } from "../time";
 
 const DB = !!process.env.DATABASE_URL;
 
 const until = async (what: string, ok: () => boolean, ms = 4000) => {
   const t0 = Date.now();
   while (!ok()) {
-    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() - t0 > budget(ms)) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 15));
   }
 };
@@ -50,7 +51,7 @@ describe.skipIf(!DB)("YjsCutSession (live)", () => {
     const { closeCollab } = await import("../../server/collab");
     const { closeDb } = await import("../../server/db");
     await closeCollab();
-    await new Promise<void>((r) => server.close(() => r()));
+    if (server) await new Promise<void>((r) => server.close(() => r())); // unset when beforeAll failed
     await closeDb();
   });
 

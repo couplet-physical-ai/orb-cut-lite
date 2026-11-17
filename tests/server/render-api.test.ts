@@ -20,6 +20,7 @@ import { emptyDoc, makeClip } from "../../shared/model/doc";
 import type { CutDoc } from "../../shared/model/types";
 import type { CreateMediaResponse, Cut, JobState, Media, Render } from "../../shared/protocol";
 import { averageColor, countFrames, findTools, jpegSize, makeVideo, readBytes } from "../fixtures/media/make";
+import { budget } from "../time";
 
 const DB = !!process.env.DATABASE_URL;
 const tools = findTools();
@@ -83,9 +84,10 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     const { renderIdle } = await import("../../server/render/queue");
     const { mediaIdle } = await import("../../server/media/queue");
     await Promise.race([Promise.all([renderIdle(), mediaIdle()]), new Promise((r) => setTimeout(r, 30_000))]);
-    await collab.closeCollab();
-    await new Promise<void>((r) => server.close(() => r()));
-    await db.closeDb();
+    // guarded: a failed beforeAll is the error to report, not a TypeError here
+    await collab?.closeCollab();
+    if (server) await new Promise<void>((r) => server.close(() => r()));
+    await db?.closeDb();
     (await import("../../server/storage")).setStorageForTests(null);
     rmSync(work, { recursive: true, force: true });
     if (Object.keys(timings).length) console.info("[render timings ms]", JSON.stringify(timings));
@@ -126,7 +128,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
       const r = await api<Media>(`/api/media/${mid}`, { as: alice });
       if (ok(r.body)) return r.body;
       if (r.body.status === "failed" || r.body.proxy_status === "failed") throw new Error(`media failed: ${JSON.stringify(r.body)}`);
-      if (Date.now() - t0 > 90_000) throw new Error(`media never got ready: ${JSON.stringify(r.body)}`);
+      if (Date.now() - t0 > budget(90_000)) throw new Error(`media never got ready: ${JSON.stringify(r.body)}`);
       await new Promise((res) => setTimeout(res, 100));
     }
   }
@@ -136,7 +138,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     for (;;) {
       const r = await api<Render>(`/api/renders/${rid}`, { as: alice });
       if (ok(r.body)) return r.body;
-      if (Date.now() - t0 > ms) throw new Error(`render never got there: ${JSON.stringify(r.body)}`);
+      if (Date.now() - t0 > budget(ms)) throw new Error(`render never got there: ${JSON.stringify(r.body)}`);
       await new Promise((res) => setTimeout(res, 50));
     }
   }

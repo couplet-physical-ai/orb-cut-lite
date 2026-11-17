@@ -47,7 +47,9 @@
  *   snapshot is taken `snapshotMs` (60 s) after the first change and whenever the last editor
  *   disconnects; summary = the distinct activity-log summaries since the last version, by = their
  *   most frequent author. The newest `keepVersions` (500) per cut are kept. Routes also write
- *   `manual` / `restore` / `import` versions.
+ *   `manual` / `restore` / `import` versions; a `manual` / `restore` write and its version are one
+ *   step under the cut's version lock (`writeCutDocVersion`), so an automatic snapshot coming due
+ *   meanwhile never takes that change, and the timer the write armed is dropped.
  *
  * Helpers for other server modules (always use these; never write ydocs yourself):
  *   withCutDoc(cutId, origin, ydoc => …)   transact on the live doc: broadcast + persisted
@@ -58,6 +60,7 @@
  *   setServerPresence(cutId, key, state)    an agent's awareness (avatar, playhead), or null
  *   seedCutState(cutId, doc, info)          create-time state (routes/cuts.ts)
  *   snapshotCut / flushSnapshot             versions (routes/cuts.ts)
+ *   writeCutDocVersion(cutId, next, origin, {kind, summary, by, ifVersion})  write + its manual/restore version
  *   refreshCutAccess / closeCutConnections  live role changes (routes/cuts.ts)
  */
 import type { IncomingMessage } from "node:http";
@@ -254,10 +257,21 @@ interface VersionHead {
 
 /** latest version per cut (cache; loaded from cut_versions on first use) */
 const heads = new Map<string, VersionHead>();
-/** per-cut promise chain: one snapshot at a time per cut */
+/**
+ * per-cut promise chain (the version lock): one snapshot, or one versioned write
+ * (`writeCutDocVersion`: write + its version), at a time per cut. Never take it twice in one
+ * chain: code under the lock calls `snapshotLocked`, not `snapshotCut` / `flushSnapshot`.
+ */
 const cutLocks = new Map<string, Promise<unknown>>();
 /** cuts with an unversioned timeline change -> the timer that snapshots them */
 const pendingSnapshots = new Map<string, ReturnType<typeof setTimeout>>();
+/**
+ * per cut, the sequence number of its latest timeline transaction (from one process-wide counter,
+ * so a value is never reused after the entry is dropped): a snapshot that read the doc at
+ * generation g covers every change up to g
+ */
+const dirtyGen = new Map<string, number>();
+let dirtySeq = 0;
 /** the last person/agent that wrote a cut's timeline (fallback author of a version) */
 const lastWriter = new Map<string, { email: string; name: string }>();
 
@@ -324,41 +338,94 @@ const clip = (s: string, max = SUMMARY_MAX) => (s.length > max ? `${s.slice(0, m
  * that returns the latest number). Serialized per cut; keeps the newest `keepVersions`.
  */
 export async function snapshotCut(cutId: string, opts: SnapshotOptions = {}): Promise<SnapshotResult> {
-  return withCutLock(cutId, async () => {
-    const head = await loadHead(cutId);
-    const live = await liveState(cutId);
-    if (!live) return { n: head.n, created: false };
-    const key = yd.stableJson(live.doc);
-    if (key === head.key) return { n: head.n, created: false, doc: live.doc };
-    const since = yd.summarizeLog(yd.logSince(live.log, head.logId), SUMMARY_MAX);
-    const summary = clip(opts.summary?.trim() || since.summary || (head.n === 0 ? "created the cut" : "edited the cut"));
-    const by = opts.by !== undefined ? opts.by : (since.by ?? lastWriter.get(cutId) ?? null);
-    const logId = live.log.length ? live.log[live.log.length - 1].id : head.logId;
-    let n = head.n + 1;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await query(`insert into cut_versions (cut_id, n, doc, by_email, by_name, summary, kind, log_id) values ($1, $2, $3, $4, $5, $6, $7, $8)`, [
-          cutId,
-          n,
-          JSON.stringify(live.doc),
-          by?.email ?? null,
-          by?.name ?? null,
-          summary,
-          opts.kind ?? "auto",
-          logId,
-        ]);
-        break;
-      } catch (err) {
-        // another process took this number: take the next free one
-        if ((err as { code?: string }).code !== "23505" || attempt >= 3) throw err;
-        const row = await maybeOne<{ n: number }>("select coalesce(max(n), 0) as n from cut_versions where cut_id = $1", [cutId]);
-        n = (row?.n ?? n) + 1;
-      }
+  return withCutLock(cutId, () => snapshotLocked(cutId, opts));
+}
+
+/**
+ * The pending automatic snapshot is not needed when no timeline change came after generation
+ * `gen` (the version just taken or found covers them all): drop its timer.
+ */
+function settlePending(cutId: string, gen: number): void {
+  const t = pendingSnapshots.get(cutId);
+  if (!t || (dirtyGen.get(cutId) ?? 0) !== gen) return;
+  clearTimeout(t);
+  pendingSnapshots.delete(cutId);
+  forgetIfUnloaded(cutId);
+}
+
+/** `snapshotCut` for code that already holds the cut's version lock */
+async function snapshotLocked(cutId: string, opts: SnapshotOptions = {}): Promise<SnapshotResult> {
+  const head = await loadHead(cutId);
+  // read in the same tick as a loaded doc (liveState reads memory before its first await)
+  const gen = dirtyGen.get(cutId) ?? 0;
+  const live = await liveState(cutId);
+  if (!live) return { n: head.n, created: false };
+  const key = yd.stableJson(live.doc);
+  if (key === head.key) {
+    settlePending(cutId, gen);
+    return { n: head.n, created: false, doc: live.doc };
+  }
+  const since = yd.summarizeLog(yd.logSince(live.log, head.logId), SUMMARY_MAX);
+  const summary = clip(opts.summary?.trim() || since.summary || (head.n === 0 ? "created the cut" : "edited the cut"));
+  const by = opts.by !== undefined ? opts.by : (since.by ?? lastWriter.get(cutId) ?? null);
+  const logId = live.log.length ? live.log[live.log.length - 1].id : head.logId;
+  let n = head.n + 1;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await query(`insert into cut_versions (cut_id, n, doc, by_email, by_name, summary, kind, log_id) values ($1, $2, $3, $4, $5, $6, $7, $8)`, [
+        cutId,
+        n,
+        JSON.stringify(live.doc),
+        by?.email ?? null,
+        by?.name ?? null,
+        summary,
+        opts.kind ?? "auto",
+        logId,
+      ]);
+      break;
+    } catch (err) {
+      // another process took this number: take the next free one
+      if ((err as { code?: string }).code !== "23505" || attempt >= 3) throw err;
+      const row = await maybeOne<{ n: number }>("select coalesce(max(n), 0) as n from cut_versions where cut_id = $1", [cutId]);
+      n = (row?.n ?? n) + 1;
     }
-    heads.set(cutId, { n, key, logId });
-    const keep = Math.max(1, collabTuning.keepVersions);
-    await query(`delete from cut_versions where cut_id = $1 and n <= (select n from cut_versions where cut_id = $1 order by n desc offset $2 limit 1)`, [cutId, keep]);
-    return { n, created: true, doc: live.doc };
+  }
+  heads.set(cutId, { n, key, logId });
+  const keep = Math.max(1, collabTuning.keepVersions);
+  await query(`delete from cut_versions where cut_id = $1 and n <= (select n from cut_versions where cut_id = $1 order by n desc offset $2 limit 1)`, [cutId, keep]);
+  settlePending(cutId, gen);
+  return { n, created: true, doc: live.doc };
+}
+
+export interface VersionedWriteOptions {
+  kind: Exclude<VersionKind, "auto">;
+  summary: string;
+  by: { email: string; name: string } | null;
+  /** write only when the latest version (after versioning what others changed) is this one */
+  ifVersion?: number;
+}
+
+export type VersionedWrite =
+  | { ok: true; written: ReturnType<typeof yd.commitCutDoc>; version: SnapshotResult }
+  /** `ifVersion` was stale: nothing written; `current` is the latest version (and its doc) */
+  | { ok: false; current: SnapshotResult };
+
+/**
+ * `writeCutDoc` recorded as an explicit version (`manual` for PUT /doc, `restore`), as one step
+ * per cut under the version lock: version what others changed before (an `auto` version, so it is
+ * not folded into this one), check `ifVersion`, write, then snapshot with `kind`. An automatic
+ * snapshot that comes due meanwhile (the timer, the last editor leaving, GET /doc) waits for the
+ * lock and then finds nothing new, and the timer this write armed is dropped unless a later change
+ * needs it. (Snapshotting after the write in a separate step let a due timer take the change
+ * first on a slow box, so the version came out `auto` with this write's summary.)
+ */
+export async function writeCutDocVersion(cutId: string, next: CutDoc, origin: ServerOrigin, opts: VersionedWriteOptions): Promise<VersionedWrite> {
+  return withCutLock(cutId, async () => {
+    const before = await snapshotLocked(cutId);
+    if (opts.ifVersion !== undefined && opts.ifVersion !== before.n) return { ok: false, current: before };
+    const written = await writeCutDoc(cutId, next, origin, opts.summary);
+    const version = await snapshotLocked(cutId, { kind: opts.kind, summary: opts.summary, by: opts.by });
+    return { ok: true, written, version };
   });
 }
 
@@ -367,10 +434,12 @@ function forgetIfUnloaded(cutId: string): void {
   if (pendingSnapshots.has(cutId) || instance?.documents.has(cutDocName(cutId))) return;
   heads.delete(cutId);
   lastWriter.delete(cutId);
+  dirtyGen.delete(cutId);
 }
 
 /** an unversioned timeline change: snapshot `snapshotMs` after the first one */
 function markDirty(cutId: string): void {
+  dirtyGen.set(cutId, ++dirtySeq);
   if (shuttingDown || pendingSnapshots.has(cutId)) return;
   const t = setTimeout(() => {
     pendingSnapshots.delete(cutId);
@@ -1279,6 +1348,7 @@ export async function closeCollab(opts: { final?: boolean } = {}): Promise<void>
     roleCache.clear();
     serverPresence.clear();
     heads.clear();
+    dirtyGen.clear();
     strikes.clear();
     shuttingDown = closedForGood;
   }

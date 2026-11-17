@@ -13,6 +13,7 @@ import * as Y from "yjs";
 import { applyEdit, normalizeDoc, type CutDoc, type Edit } from "../../shared/model";
 import type { Cut } from "../../shared/protocol";
 import { appendLog, applyCutDocToY, ydocToCutDoc } from "../../shared/ydoc";
+import { budget } from "../time";
 
 export interface TestServer {
   base: string;
@@ -120,7 +121,7 @@ export function openClient(base: string, email: string, cutId: string, opts: { n
   const synced = new Promise<string>((resolve, reject) => {
     provider.on("synced", () => resolve(scopes[scopes.length - 1] ?? ""));
     provider.on("authenticationFailed", (e: { reason: string }) => reject(new Error(e.reason)));
-    setTimeout(() => reject(new Error("sync timeout")), 8000);
+    setTimeout(() => reject(new Error("sync timeout")), budget(8000));
   });
   synced.catch(() => {});
   return {
@@ -159,13 +160,13 @@ export function openClient(base: string, email: string, cutId: string, opts: { n
   };
 }
 
-/** poll until `pred` is truthy (returns its value) or fail after `timeoutMs` */
+/** poll until `pred` is truthy (returns its value) or fail after `timeoutMs` (scaled on slow machines, tests/time.ts) */
 export async function waitFor<T>(pred: () => T | Promise<T>, timeoutMs = 4000, what = "condition", stepMs = 25): Promise<Exclude<T, null | undefined | false | 0 | "">> {
   const t0 = Date.now();
   for (;;) {
     const v = await pred();
     if (v) return v as Exclude<T, null | undefined | false | 0 | "">;
-    if (Date.now() - t0 > timeoutMs) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() - t0 > budget(timeoutMs)) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, stepMs));
   }
 }

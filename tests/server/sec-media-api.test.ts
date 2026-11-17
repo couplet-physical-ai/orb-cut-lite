@@ -16,11 +16,12 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { emptyDoc, makeClip } from "../../shared/model/doc";
 import type { CutDoc } from "../../shared/model/types";
 import type { CreateMediaResponse, Cut, Media, Render } from "../../shared/protocol";
 import { findTools, makeVideo, readBytes } from "../fixtures/media/make";
+import { budget } from "../time";
 
 const DB = !!process.env.DATABASE_URL;
 const tools = findTools();
@@ -62,9 +63,10 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     const { mediaIdle } = await import("../../server/media/queue");
     await Promise.race([Promise.all([renderIdle(), mediaIdle()]), new Promise((r) => setTimeout(r, 30_000))]);
     process.off("unhandledRejection", onUnhandled);
-    await collab.closeCollab();
-    await new Promise<void>((r) => server.close(() => r()));
-    await db.closeDb();
+    // guarded: a failed beforeAll is the error to report, not a TypeError here
+    await collab?.closeCollab();
+    if (server) await new Promise<void>((r) => server.close(() => r()));
+    await db?.closeDb();
     rmSync(work, { recursive: true, force: true });
   }, 60_000);
 
@@ -101,7 +103,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     for (;;) {
       const r = await api<Media>(`/api/media/${mid}`);
       if (ok(r.body)) return r.body;
-      if (Date.now() - t0 > ms) throw new Error(`media never got there: ${JSON.stringify(r.body)}`);
+      if (Date.now() - t0 > budget(ms)) throw new Error(`media never got there: ${JSON.stringify(r.body)}`);
       await new Promise((res) => setTimeout(res, 50));
     }
   };
@@ -110,13 +112,15 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     for (;;) {
       const r = await api<Render>(`/api/renders/${rid}`);
       if (ok(r.body)) return r.body;
-      if (Date.now() - t0 > ms) throw new Error(`render never got there: ${JSON.stringify(r.body)}`);
+      if (Date.now() - t0 > budget(ms)) throw new Error(`render never got there: ${JSON.stringify(r.body)}`);
       await new Promise((res) => setTimeout(res, 50));
     }
   };
   const settled = (r: Render) => r.status === "ready" || r.status === "failed" || r.status === "cancelled";
   const small = (clips: CutDoc["clips"], over: Partial<CutDoc> = {}): CutDoc => emptyDoc({ width: 320, height: 180, clips, ...over });
   const setDoc = (cut: string, doc: CutDoc) => collab.writeCutDoc(cut, doc, { by: alice, name: "Alice", kind: "human" }, "set the doc");
+  // the smallest real video (no sound, so no peaks step): what these tests need is a job, not pixels
+  const tinyVideo = (name: string, color: string) => readBytes(makeVideo(tools!, join(work, name), { seconds: 0.5, width: 64, height: 36, audio: false, source: `color=c=${color}` }));
   const solid = (id: string, frames: number, color = "#ff0000") => makeClip({ id, track: "t_v1", start: 0, in: 0, out: frames, generator: { kind: "solid", color } });
   const idle = async () => {
     const { renderIdle } = await import("../../server/render/queue");
@@ -126,7 +130,16 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
 
   it("M7: a 5th concurrent upload gets 429 busy; bytes in flight count against the free disk", async () => {
     const { freeBytes } = await import("../../server/media/util");
+    const { setMediaWorkerPaused } = await import("../../server/media/queue");
     const cut = await createCut("Uploads");
+    // the uploads are junk bytes: processing them (a probe each, ~15 s for five on a loaded CI box)
+    // is not what this test is about. Hold the media queue and drop this cut's rows afterwards.
+    await idle();
+    setMediaWorkerPaused(true);
+    onTestFinished(async () => {
+      await db.query("delete from media where cut_id = $1", [cut]);
+      setMediaWorkerPaused(false);
+    });
     const GiB = 1024 ** 3;
     const free = (await freeBytes(process.env.WORK_DIR!)) ?? 0;
     const diskCheck = free > 6 * GiB;
@@ -154,7 +167,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
       for (;;) {
         const now = upload.uploadsInFlight();
         if (now.uploads === 4 && now.bytes === sum) break;
-        if (Date.now() - t0 > 10_000) throw new Error(`in flight ${JSON.stringify(now)}, expected 4 uploads and ${sum} bytes`);
+        if (Date.now() - t0 > budget(10_000)) throw new Error(`in flight ${JSON.stringify(now)}, expected 4 uploads and ${sum} bytes`);
         await new Promise((r) => setTimeout(r, 10));
       }
 
@@ -188,7 +201,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
       expect(statuses.slice(1)).toEqual([200, 200, 200]);
       const t1 = Date.now();
       while (upload.uploadsInFlight().uploads > 0) {
-        if (Date.now() - t1 > 10_000) throw new Error("uploads never finished");
+        if (Date.now() - t1 > budget(10_000)) throw new Error("uploads never finished");
         await new Promise((r) => setTimeout(r, 10));
       }
       expect(upload.uploadsInFlight()).toEqual({ uploads: 0, bytes: 0 });
@@ -214,7 +227,6 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
         await Promise.all(puts);
       }
     }
-    await idle();
   });
 
   it("M5: a render whose settle hits a DB failure does not crash; the render queue goes on", async () => {
@@ -276,7 +288,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     writeFileSync(tmp, "not a directory\n");
     let failed: Media;
     try {
-      const m = await uploadFile(cut, "a.mp4", readBytes(makeVideo(tools!, join(work, "a.mp4"), { seconds: 1, source: "color=c=red" })));
+      const m = await uploadFile(cut, "a.mp4", tinyVideo("a.mp4", "red"));
       failed = await waitMedia(m.id, (x) => x.status !== "processing");
       await idle();
     } finally {
@@ -287,7 +299,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     expect(failed.status).toBe("failed");
     expect(failed.error).toMatch(/work disk is full or not writable right now \(EEXIST\)/);
     expect(failed.error).not.toContain(tmp);
-    const ok = await uploadFile(cut, "b.mp4", readBytes(makeVideo(tools!, join(work, "b.mp4"), { seconds: 1, source: "color=c=green" })));
+    const ok = await uploadFile(cut, "b.mp4", tinyVideo("b.mp4", "green"));
     expect((await waitMedia(ok.id, (x) => x.status !== "processing")).status).toBe("ready");
     expect(unhandled).toEqual([]);
   });
@@ -299,11 +311,11 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     process.env.MEDIA_TIMEOUT_MIN_MS = "1";
     process.env.MEDIA_TIMEOUT_FACTOR = "0.000001";
     try {
-      const m = await uploadFile(cut, "slow.mp4", readBytes(makeVideo(tools!, join(work, "slow.mp4"), { seconds: 1, source: "color=c=blue" })));
+      const m = await uploadFile(cut, "slow.mp4", tinyVideo("slow.mp4", "blue"));
       const failed = await waitMedia(m.id, (x) => x.status !== "processing");
       expect(failed.status).toBe("failed");
       expect(failed.error).toMatch(/^Reading this file took too long \(over 1 ms\)/);
-      await setDoc(cut, small([solid("c_t", 30)]));
+      await setDoc(cut, small([solid("c_t", 10)]));
       const r = await api<Render>(`/api/cuts/${cut}/renders`, { method: "POST", json: { preset: "preview" } });
       const timedOut = await waitRender(r.body.id, settled);
       expect(timedOut.status).toBe("failed");
@@ -316,7 +328,7 @@ describe.skipIf(!DB)("media/render robustness (Postgres)", () => {
     }
     const r2 = await api<Render>(`/api/cuts/${cut}/renders`, { method: "POST", json: { preset: "preview" } });
     expect((await waitRender(r2.body.id, settled)).status).toBe("ready");
-    const m2 = await uploadFile(cut, "fine.mp4", readBytes(makeVideo(tools!, join(work, "fine.mp4"), { seconds: 1, source: "color=c=yellow" })));
+    const m2 = await uploadFile(cut, "fine.mp4", tinyVideo("fine.mp4", "yellow"));
     expect((await waitMedia(m2.id, (x) => x.status !== "processing")).status).toBe("ready");
   });
 
