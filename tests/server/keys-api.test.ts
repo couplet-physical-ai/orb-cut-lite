@@ -3,7 +3,7 @@
  * their owner on /api; revoked and unknown keys are refused; a key never mints or revokes a key.
  * Postgres (skipped without DATABASE_URL). The key format helpers run without a database.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { hashSecret, newSecret } from "../../server/routes/keys";
 import { looksLikeApiKey, type ApiKey, type CreateApiKeyResponse, type Me } from "../../shared/protocol";
 
@@ -67,8 +67,15 @@ describe.skipIf(!DB)("personal API keys (Postgres)", () => {
     const viaKey = await call<ApiKey[]>("GET", "/api/keys", { key: made.body.secret });
     expect(viaKey.status).toBe(200);
     const { query } = await import("../../server/db");
-    const rows = await query<{ last_used_at: Date | null; key_hash: string }>("select last_used_at, key_hash from api_keys where id = $1", [made.body.key.id]);
-    expect(rows[0].last_used_at).not.toBeNull();
+    // last_used_at is written fire-and-forget after auth: poll for it rather than racing the write
+    const rows = await vi.waitFor(
+      async () => {
+        const r = await query<{ last_used_at: Date | null; key_hash: string }>("select last_used_at, key_hash from api_keys where id = $1", [made.body.key.id]);
+        expect(r[0].last_used_at).not.toBeNull();
+        return r;
+      },
+      { timeout: 3000, interval: 50 },
+    );
     expect(rows[0].key_hash).toBe(hashSecret(made.body.secret));
   });
 

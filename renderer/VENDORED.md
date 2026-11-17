@@ -84,6 +84,15 @@ present plumbing).
 
 - Only the import line.
 
+### `proxy.py` (new) — keyframes verified on ffmpeg 5.1
+
+- Unchanged 2026-11-17: its keyframes are exactly every 5 frames from 0 on ffmpeg 5.1.2 (Debian
+  bookworm's line, what CI and production run) and on Homebrew 9.0.2 (packet `K` flags and decoded
+  `key_frame`). A Roadrunner failure that looked like `[0, 6, 11, …]` was ffprobe 5.1 printing frame
+  0's x264 SEI side data as an extra blank `-of csv` line; the server test helper
+  (`tests/fixtures/media/make.ts` `keyframes`) now reads `-of json`. `test_cli.test_proxy` asserts
+  the keyframes from packets, which never had the problem.
+
 ## Not changed (on purpose)
 
 - Frame-exact semantics, segment planning, ramps/transitions, audio batching, x264 presets, VBV

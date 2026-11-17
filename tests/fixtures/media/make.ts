@@ -87,14 +87,12 @@ export function countFrames(t: Tools, path: string): number {
   return Number(r.stdout.trim());
 }
 
-/** frame numbers of the keyframes of a video */
+/** frame numbers of the keyframes of a video. JSON, not CSV: ffprobe 5.1 prints a frame's side data
+ * (x264's SEI on frame 0) as an extra blank CSV line, which shifted every later index by one. */
 export function keyframes(t: Tools, path: string): number[] {
-  const r = spawnSync(t.ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=key_frame", "-of", "csv=p=0", path], { encoding: "utf8" });
-  return r.stdout
-    .trim()
-    .split("\n")
-    .map((l, i) => (l.trim().startsWith("1") ? i : -1))
-    .filter((i) => i >= 0);
+  const r = spawnSync(t.ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=key_frame", "-of", "json", path], { encoding: "utf8" });
+  const frames = (JSON.parse(r.stdout || "{}") as { frames?: { key_frame?: number }[] }).frames ?? [];
+  return frames.map((f, i) => (f.key_frame === 1 ? i : -1)).filter((i) => i >= 0);
 }
 
 /** width/height of a JPEG (its first SOF marker) */
