@@ -1,0 +1,52 @@
+# Orb Cut Lite — collaborative, agent-driven video editor.
+name: orb-cut-lite
+description: "Orb Cut Lite: a collaborative, agent-driven video editor in the browser — many people and AI agents edit the same cut frame by frame, live"
+owner: astherath
+exowatt_email: farce@exowatt.com
+team: software
+repo: Exowatt-Labs/orb-cut-lite
+
+runtime: node
+entrypoint: "node dist/server/index.js"
+port: 8000
+healthcheck: /api/health
+verify_timeout_seconds: 300
+pre_start_hooks:
+  - node dist/server/migrate.js
+build_command: "npm ci --include=dev && npm run build"
+system_deps:
+  - ffmpeg
+  - python3
+  - python3-pil
+  - fonts-dejavu-core
+services:
+  - postgres
+  - minio
+
+# Hocuspocus serves collaborative sessions at /collab.
+websockets: true
+surfaces: [http, mcp]
+mcp:
+  path: /mcp
+  port: 8000
+  visibility: internal
+  description: "Orb Cut Lite: list cuts, read a cut's timeline, and edit it (add, trim, move, split clips, titles, transitions, scenes) as yourself, live with everyone else in the cut"
+
+auth:
+  enabled: true
+  api_auth: both
+api:
+  openapi_path: /api/openapi.json
+  gateway: contributors
+llm:
+  models: [claude-sonnet-5-5, claude-opus-5-5]
+  rate_limit:
+    rpm: 60
+
+env:
+  NODE_ENV: "production"
+  PORT: "8000"
+  APP_BASE_URL: "https://orb-cut-lite.apps.exowatt.com"
+  OCL_PYTHON: "python3"
+
+deploy_mode: lxc

@@ -1,0 +1,202 @@
+/**
+ * Who is calling. Mirrors blog-studio's src/auth/exowatt-sso.ts (the platform reference):
+ *
+ * - Platform SSO: oauth2-proxy at the edge forwards `Authorization: Bearer <Google ID token>` and
+ *   `X-Auth-Request-Email`. The token is verified with jose against Google's JWKS; the audience is
+ *   EXOWATT_AUTH_AUDIENCE split on ',' (never the raw string); the email must be verified, match
+ *   the edge header when present, and be in an allowed domain (EXOWATT_AUTH_ALLOWED_EMAIL_DOMAINS,
+ *   default exowatt.com). A Bearer request is strict: a bad token never falls back to headers.
+ * - Personal API keys: `Authorization: Bearer ocl_…` resolve through `setApiKeyResolver` (the
+ *   agent-mcp module installs the real resolver; until then keys authenticate nobody).
+ * - `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT=true`: trust `X-Auth-Request-Email` alone (only behind
+ *   an edge that strips client copies of it).
+ * - Local dev (NODE_ENV != production): `?as=<email>` or `x-dev-user: <email>` act as anyone (one
+ *   machine simulates several people), else DEV_USER_EMAIL.
+ *
+ * The same resolution runs for HTTP requests and for WebSocket upgrades (/collab).
+ */
+import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from "jose";
+import type { Context, MiddlewareHandler } from "hono";
+import { looksLikeApiKey } from "../shared/protocol/keys";
+import { nameFromEmail } from "../shared/protocol/common";
+import { config } from "./config";
+import { dbConfigured, query } from "./db";
+import { apiError } from "./http";
+
+export interface Caller {
+  email: string;
+  name: string;
+  picture: string | null;
+  /** how the request was authenticated */
+  auth: "sso" | "key" | "dev";
+  /** personal key id when `auth === "key"` */
+  keyId?: string | null;
+}
+
+export type HeaderSource = Pick<Headers, "get">;
+
+type GoogleClaims = JWTPayload & { email?: unknown; email_verified?: unknown; name?: unknown; picture?: unknown };
+
+const GOOGLE_JWKS_URL = new URL("https://www.googleapis.com/oauth2/v3/certs");
+let googleJwks: JWTVerifyGetKey = createRemoteJWKSet(GOOGLE_JWKS_URL);
+let audienceWarned = false;
+
+/** tests: replace the JWKS resolver (null restores Google's) */
+export function setJwksForTests(resolver?: JWTVerifyGetKey | null): void {
+  googleJwks = resolver ?? createRemoteJWKSet(GOOGLE_JWKS_URL);
+}
+
+/** "a, b,,a" -> ["a", "b"] */
+export function parseAudiences(value?: string): string[] {
+  if (!value) return [];
+  return [
+    ...new Set(
+      value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/** exactly one '@' and the domain is one of `domains` (case-insensitive) */
+export function emailAllowed(email: string, domains: readonly string[] = config.auth.allowedDomains): boolean {
+  const e = email.trim().toLowerCase();
+  const at = e.lastIndexOf("@");
+  if (at <= 0 || e.indexOf("@") !== at) return false;
+  const domain = e.slice(at + 1);
+  return domains.some((d) => d.trim().toLowerCase() === domain);
+}
+
+const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+
+/** identity from verified claims, cross-checked with the edge's email header when present */
+export function pickIdentity(claims: unknown, headerEmail?: string | null): Omit<Caller, "auth"> | null {
+  if (!claims || typeof claims !== "object") return null;
+  const c = claims as GoogleClaims;
+  const email = optStr(c.email)?.toLowerCase();
+  if (!email || c.email_verified === false) return null;
+  if (headerEmail !== undefined && headerEmail !== null && optStr(headerEmail)?.toLowerCase() !== email) return null;
+  return { email, name: optStr(c.name) ?? nameFromEmail(email), picture: optStr(c.picture) ?? null };
+}
+
+function bearer(headers: HeaderSource): { present: boolean; token: string | null } {
+  const h = headers.get("authorization")?.trim() ?? "";
+  if (!/^Bearer(?:\s|$)/i.test(h)) return { present: false, token: null };
+  const token = h.replace(/^Bearer\s*/i, "").trim();
+  return { present: true, token: token || null };
+}
+
+async function verifyGoogleToken(token: string, headers: HeaderSource): Promise<Omit<Caller, "auth"> | null> {
+  const audiences = config.auth.audiences;
+  if (!audiences.length) {
+    if (!audienceWarned) {
+      audienceWarned = true;
+      console.warn("[auth] EXOWATT_AUTH_AUDIENCE is unset; refusing Bearer authentication");
+    }
+    return null;
+  }
+  const { payload } = await jwtVerify<GoogleClaims>(token, googleJwks, {
+    algorithms: ["RS256"],
+    audience: audiences,
+    issuer: ["https://accounts.google.com", "accounts.google.com"],
+  });
+  return pickIdentity(payload, headers.get("x-auth-request-email"));
+}
+
+// ---------------------------------------------------------------- personal keys (agent-mcp fills this)
+
+export type ApiKeyResolver = (token: string) => Promise<Caller | null>;
+let apiKeyResolver: ApiKeyResolver = async () => null;
+
+/** install the `ocl_…` key resolver (server/routes/keys.ts or server/agent/** calls this at registration) */
+export function setApiKeyResolver(fn: ApiKeyResolver): void {
+  apiKeyResolver = fn;
+}
+
+// ---------------------------------------------------------------- resolution
+
+function devIdentity(email: string): Caller | null {
+  const e = email.trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+$/.test(e)) return null;
+  return { email: e, name: nameFromEmail(e), picture: null, auth: "dev" };
+}
+
+/**
+ * The caller of a request (HTTP or WebSocket upgrade), or null when unauthenticated.
+ * `url` carries the dev `?as=` override.
+ */
+export async function resolveCaller(headers: HeaderSource, url: URL | null): Promise<Caller | null> {
+  try {
+    if (config.devAuth) {
+      const as = url?.searchParams.get("as") || headers.get("x-dev-user");
+      if (as) return devIdentity(as);
+    }
+    const b = bearer(headers);
+    if (b.present && b.token && looksLikeApiKey(b.token)) return await apiKeyResolver(b.token);
+    if (b.present) {
+      const id = b.token ? await verifyGoogleToken(b.token, headers) : null;
+      return id && emailAllowed(id.email) ? { ...id, auth: "sso" } : null;
+    }
+    if (config.auth.trustHeadersWithoutJwt) {
+      const email = optStr(headers.get("x-auth-request-email"))?.toLowerCase();
+      if (email && emailAllowed(email)) return { email, name: nameFromEmail(email), picture: null, auth: "sso" };
+      return null;
+    }
+    if (config.devAuth && config.auth.devUserEmail) return devIdentity(config.auth.devUserEmail);
+    return null;
+  } catch (err) {
+    console.warn("[auth] rejected:", (err as Error).message);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- users table
+
+const TOUCH_EVERY_MS = 5 * 60 * 1000;
+const touched = new Map<string, number>();
+
+/** upsert the caller into `users` (profile + last_seen_at), at most every 5 min per person */
+export async function touchUser(caller: Caller): Promise<void> {
+  if (!dbConfigured()) return;
+  const now = Date.now();
+  if (now - (touched.get(caller.email) ?? 0) < TOUCH_EVERY_MS) return;
+  touched.set(caller.email, now);
+  try {
+    await query(
+      `insert into users (email, name, picture, last_seen_at) values ($1, $2, $3, now())
+       on conflict (email) do update set
+         name = case when excluded.name <> '' and $4 then excluded.name else users.name end,
+         picture = coalesce(excluded.picture, users.picture),
+         last_seen_at = now()`,
+      [caller.email, caller.name, caller.picture, caller.auth === "sso"],
+    );
+  } catch (err) {
+    touched.delete(caller.email);
+    console.warn("[auth] could not record user:", (err as Error).message);
+  }
+}
+
+/** ensure a users row exists (no throttling): creators and members must resolve to a person */
+export async function ensureUser(caller: Caller): Promise<void> {
+  await query(`insert into users (email, name, picture) values ($1, $2, $3) on conflict (email) do nothing`, [caller.email, caller.name, caller.picture]);
+}
+
+// ---------------------------------------------------------------- Hono glue
+
+export type AppEnv = { Variables: { caller: Caller | null } };
+
+/** sets `c.var.caller` (null when unauthenticated); never rejects by itself */
+export const authMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const caller = await resolveCaller(c.req.raw.headers, new URL(c.req.url));
+  c.set("caller", caller);
+  if (caller) void touchUser(caller);
+  await next();
+};
+
+/** the caller, or a 401 */
+export function requireCaller(c: Context<AppEnv>): Caller {
+  const caller = c.get("caller");
+  if (!caller) throw apiError(401, "Sign in to use Orb Cut Lite.", { code: "unauthenticated" });
+  return caller;
+}

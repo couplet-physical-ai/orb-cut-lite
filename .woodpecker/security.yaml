@@ -1,0 +1,19 @@
+# Roadrunner security scan (Woodpecker + Dagger, https://cicd.apps.exowatt.com): gitleaks
+# secrets scan (the org-default allowlist, or this repo's .gitleaks.toml) and an osv-scanner
+# dependency audit (report-only) on every pull request and push to main; the result is the
+# `ci/woodpecker/<event>/security` check.
+# `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: pull_request
+  - event: [push, manual]
+    branch: main
+steps:
+  - name: security-scan
+    image: bash
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - ci-dagger v0.11.0 security-scan --src=. --repo="$$CI_REPO"

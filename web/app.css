@@ -1,0 +1,43 @@
+/* Orb Cut Lite shell styles. The bay brings its own (cut/styles/app.css: tokens, buttons, inputs). */
+.page {
+  height: 100%;
+  overflow: auto;
+}
+.page-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 28px 64px;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.topbar .brand {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  text-decoration: none;
+}
+.topbar .spacer {
+  flex: 1;
+}
+.muted {
+  color: var(--text-2);
+}
+.error-box {
+  margin: 48px auto;
+  max-width: 560px;
+  padding: 20px 22px;
+  border-radius: var(--r-md);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+}
+.error-box h2 {
+  font-size: var(--t-lg);
+  margin-bottom: 6px;
+}

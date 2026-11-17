@@ -1,0 +1,35 @@
+# Roadrunner re-setup (manual): re-runs this app's first deploy on its existing container
+# (create is idempotent on name + repo, then /setup) for manifest capabilities a push deploy
+# does not reconcile (slack:, auth:).
+# Run it: https://ci.dev.exowatt.com → this repo → Run pipeline, branch main, variable
+# APP_SETUP=1 (API: POST /api/repos/<id>/pipelines {"branch":"main","variables":{"APP_SETUP":"1"}}).
+# A new app's very first deploy needs nothing: the push deploy creates the container.
+# `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: manual
+    branch: main
+    evaluate: 'APP_SETUP != nil && APP_SETUP == "1"'
+steps:
+  - name: setup
+    image: bash
+    environment:
+      PROVISIONING_API_KEY:
+        from_secret: provisioning_api_key
+      MARKETPLACE_SERVICE_TOKEN:
+        from_secret: marketplace_service_token
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - |
+        case "$${CI_REPO_NAME}" in app-template-*) echo "template repository: nothing to set up"; exit 0;; esac
+        [ "$$CI_COMMIT_BRANCH" = "main" ] || { echo "refusing: not main"; exit 1; }
+        if grep -Eq '^name:[[:space:]]*"?(my-app|my-fastapi-app|my-streamlit-app|my-static-site)"?([[:space:]#]|$$)' app-manifest.yml; then
+          echo "app-manifest.yml still has the template's placeholder name: set the real app name first"; exit 1
+        fi
+      - >-
+        flock -w 1800 /srv/ci-dagger/.deploy-$${CI_REPO_NAME,,}.lock
+        ci-dagger v0.11.0 deploy-provisioning --src=. --repo="$$CI_REPO" --sha="$$CI_COMMIT_SHA"
+        --provisioning-api-key=env://PROVISIONING_API_KEY --marketplace-token=env://MARKETPLACE_SERVICE_TOKEN
+        --first-deploy=always --no-interlock-reason="manual re-setup (APP_SETUP=1)"

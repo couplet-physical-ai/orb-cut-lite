@@ -1,0 +1,10 @@
+{
+  // server/ + shared/ + their tests. shared/ must stay free of DOM and Node APIs (it is also
+  // checked by tsconfig.web.json with the DOM lib); the web is checked by svelte-check.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  "include": ["server/**/*.ts", "shared/**/*.ts", "tests/model/**/*.ts", "tests/shared/**/*.ts", "tests/server/**/*.ts", "vite.config.ts", "vitest.config.ts"]
+}

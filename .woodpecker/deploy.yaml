@@ -1,0 +1,64 @@
+# Roadrunner deploy (Woodpecker + Dagger). Every push to main that passes `ci` deploys here.
+# This repo has no GitHub Actions workflows; failsafe uses --deploy-workflows=none.
+# Credentials are Woodpecker org secrets (push/manual events only).
+# The `docs` step publishes docs/ to https://<repo-name>.docs.exowatt.com.
+# Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: [push, manual]
+    branch: main
+depends_on:
+  - ci
+steps:
+  - name: deploy
+    image: bash
+    depends_on: []
+    environment:
+      GH_FAILSAFE_APP_KEY:
+        from_secret: gh_failsafe_app_key
+      PROVISIONING_API_KEY:
+        from_secret: provisioning_api_key
+      MARKETPLACE_SERVICE_TOKEN:
+        from_secret: marketplace_service_token
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - |
+        case "$${CI_REPO_NAME}" in app-template-*) echo "template repository: Roadrunner runs CI only here"; exit 0;; esac
+        [ "$$CI_COMMIT_BRANCH" = "main" ] || { echo "refusing: not main"; exit 1; }
+        if grep -Eq '^name:[[:space:]]*"?(my-app|my-fastapi-app|my-streamlit-app|my-static-site)"?([[:space:]#]|$$)' app-manifest.yml; then
+          echo "app-manifest.yml still has the template's placeholder name: set the real app name first"; exit 1
+        fi
+        echo "Roadrunner deploy of $${CI_COMMIT_SHA:0:7} ($$CI_REPO, event $$CI_PIPELINE_EVENT)"
+      # First push: no container yet -> --first-deploy=auto creates and sets up the app.
+      - >-
+        flock -w 1800 /srv/ci-dagger/.deploy-$${CI_REPO_NAME,,}.lock
+        ci-dagger v0.14.0 failsafe --repo="$$CI_REPO" --sha="$$CI_COMMIT_SHA"
+        --deploy-workflows=none
+        --github-app-key=env://GH_FAILSAFE_APP_KEY
+        --lock-held=true --pipeline-url="$$CI_PIPELINE_URL"
+        provisioning --src=. --provisioning-api-key=env://PROVISIONING_API_KEY
+        --marketplace-token=env://MARKETPLACE_SERVICE_TOKEN --first-deploy=auto
+  # Docs: builds docs/ with exowatt-mkdocs and publishes https://<repo-name>.docs.exowatt.com
+  # (lowercased repo name) when the docs change. Runs beside `deploy`, not after it, so a
+  # failed app deploy never holds the docs back (and the reverse). No mkdocs.yml -> no-op.
+  - name: docs
+    image: bash
+    depends_on: []
+    when:
+      - event: manual
+      - path:
+          include: ["docs/**", "mkdocs.yml", "mkdocs.yaml", "docs-requirements.txt", ".woodpecker/deploy.yaml"]
+    environment:
+      DOCS_DEPLOY_KEY:
+        from_secret: docs_deploy_key
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - |
+        [ "$$CI_COMMIT_BRANCH" = "main" ] || { echo "refusing: not main"; exit 1; }
+        if [ ! -f mkdocs.yml ] && [ ! -f mkdocs.yaml ]; then echo "no mkdocs.yml: no docs to publish"; exit 0; fi
+      - >-
+        ci-dagger v0.6.2 deploy-docs --src=. --repo="$$CI_REPO" --sha="$$CI_COMMIT_SHA"
+        --ssh-key=env://DOCS_DEPLOY_KEY

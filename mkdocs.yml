@@ -1,0 +1,10 @@
+# Docs config for Orb Cut Lite. Theme, plugins, markdown extensions, branding, and the
+# self-hosted Hypothesis client are inherited from the centralized `exowatt-mkdocs` package.
+# `EXOWATT_MKDOCS_BASE` is supplied by the docs build environment.
+INHERIT: !ENV EXOWATT_MKDOCS_BASE
+
+site_name: "Orb Cut Lite"
+repo_url: https://github.com/Exowatt-Labs/orb-cut-lite
+
+nav:
+  - Home: index.md

@@ -1,0 +1,38 @@
+{
+  "_comment": "Shared by tests/cut-resolve.test.ts (resolveFrame) and tests/test_cut_parity.py (orb/cut/render.py plan + parse_color): what each frame draws, bottom to top, and the background as rendered (opaque #rrggbb).",
+  "frames": [
+    {
+      "name": "only the contract's generator kinds are drawn",
+      "doc": {
+        "schema": "orb-cut/1", "fps": 30, "width": 1920, "height": 1080, "sample_rate": 48000, "background": "#000000",
+        "tracks": [
+          {"id": "t_v1", "kind": "video", "name": "V1"},
+          {"id": "t_v2", "kind": "video", "name": "V2"},
+          {"id": "t_o1", "kind": "overlay", "name": "Titles"},
+          {"id": "t_a1", "kind": "audio", "name": "A1"}
+        ],
+        "clips": [
+          {"id": "c_solid", "track": "t_v1", "media": null, "generator": {"kind": "solid", "color": "#FF7212"}, "start": 0, "in": 0, "out": 30},
+          {"id": "c_count", "track": "t_v2", "media": null, "generator": {"kind": "countdown", "from": 5}, "start": 0, "in": 0, "out": 30},
+          {"id": "c_title", "track": "t_o1", "media": null, "generator": {"kind": "title", "text": "Hello"}, "start": 10, "in": 0, "out": 10},
+          {"id": "c_wipe", "track": "t_o1", "media": null, "generator": {"kind": "wipe"}, "start": 20, "in": 0, "out": 10}
+        ],
+        "scenes": [], "chapters": [], "markers": [], "ext": {}
+      },
+      "expect": {"0": ["c_solid"], "10": ["c_solid", "c_title"], "19": ["c_solid", "c_title"], "20": ["c_solid"], "29": ["c_solid"], "30": []}
+    }
+  ],
+  "backgrounds": [
+    {"background": "#000000", "expect": "#000000"},
+    {"background": "#ff000080", "expect": "#ff0000"},
+    {"background": "#abc", "expect": "#aabbcc"},
+    {"background": "#abc8", "expect": "#aabbcc"},
+    {"background": "rgba(0, 128, 255, 0.25)", "expect": "#0080ff"},
+    {"background": "rgb(50% 100% 0%)", "expect": "#7fff00"},
+    {"background": "transparent", "expect": "#000000"},
+    {"background": "White", "expect": "#ffffff"},
+    {"background": "orange", "expect": "#000000"},
+    {"background": "", "expect": "#000000"},
+    {"background": "not a colour", "expect": "#000000"}
+  ]
+}
