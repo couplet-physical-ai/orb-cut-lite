@@ -32,7 +32,7 @@ import { installMediaServices } from "../media/services";
 import { clampHeight, mediaJpeg } from "../media/thumbs";
 import { declareUpload, receiveUpload } from "../media/upload";
 import { storeId } from "../media/util";
-import { serveObject, storage } from "../storage";
+import { contentDisposition, serveObject, storage } from "../storage";
 import { registerStubs } from "./stubs";
 
 /** endpoints of this module that are still 501 (media-render wave: implement and remove) */
@@ -49,8 +49,7 @@ const createSchema = z.object({
 
 /** content-disposition for stored bytes: inline for playable types, a download for anything else */
 function disposition(mime: string, name: string): string {
-  const kind = /^(video|audio|image)\//.test(mime) ? "inline" : "attachment";
-  return `${kind}; filename*=UTF-8''${encodeURIComponent(name)}`;
+  return contentDisposition(/^(video|audio|image)\//.test(mime) ? "inline" : "attachment", name);
 }
 
 /** serveObject + the headers every stored-bytes answer gets */

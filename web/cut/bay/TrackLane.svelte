@@ -306,7 +306,7 @@
     box-shadow: inset 0 0 0 1px rgba(255, 90, 72, 0.55);
   }
   .clip[data-media-state="retrying"] {
-    box-shadow: inset 0 0 0 1px rgba(240, 179, 122, 0.5);
+    box-shadow: inset 0 0 0 1px rgba(229, 193, 107, 0.5); /* Orb Cut Lite: --warn gold (was peach) */
   }
   .clip.sel[data-media-state="failed"],
   .clip.sel[data-media-state="retrying"] {

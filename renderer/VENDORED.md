@@ -62,12 +62,23 @@ present plumbing).
   the gradient code and the `ACCENT` constant are deleted; the box, text, padding and placement
   are unchanged (with `accent = 0` the text sits `px` from the box's left edge, as in the other
   alignments). The drawtext path never had the stripe. Module docstring updated to say so.
+- **Centre/top titles match the editor's preview** (integration wave, 2026-11-17): upstream boxed
+  every title with the default `rgba(0,0,0,.5)`, while the web preview
+  (`web/cut/lib/preview/generators.ts`) boxes only lower thirds and gives centre/top titles a soft
+  text shadow unless `style.bg` is set, so an export did not look like the editor. `style_of` now
+  applies the default box to lower thirds only; with no box, Pillow draws a blurred shadow
+  (`SHADOW_ALPHA` 0.55, offset 0.04 x size, blur 0.125 x size, the preview's CSS) and drawtext uses
+  `shadowcolor/shadowy` instead of `box=1`. An explicit `style.bg` still boxes any alignment.
+  `test_render.Titles.test_centre_title_box_only_when_asked_like_the_preview` covers it.
 
 ### `probe.py`
 
 - `probe()`'s result gains `"format"` (ffprobe's `format_name`), so the CLI can name a MIME type
   for files stored without an extension.
 - `poster()` gains `max_bytes=POSTER_MAX` (was the constant); the default is unchanged (96 KiB).
+- Audio posters draw the waveform in teal `WAVE_COLOR = "7EE0C3"` (the web bin's waveform colour)
+  instead of upstream's brand orange `0xFF7212` (integration wave, 2026-11-17: orange is the
+  logo's only). `test_cli.CliTools.test_poster` checks the colour.
 
 ### `doc.py`
 

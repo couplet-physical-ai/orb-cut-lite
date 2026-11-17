@@ -108,5 +108,5 @@ export interface AgentRun {
 /** The agent's identity in awareness / the activity log. */
 export const AGENT_PERSON: Person = { email: "agent@orb-cut-lite", name: "Orb Agent", picture: null };
 
-/** The agent's presence colour (a calm violet from the participant palette, never the brand orange). */
+/** The agent's presence colour: a calm violet that no person gets (PRESENCE_COLORS has no violet), never the brand orange. */
 export const AGENT_COLOR = "#B48EF0";

@@ -7,7 +7,7 @@
    */
   import { chapterRange, setChapter, ungroupChapter } from "../../../../shared/model";
   import { durationLabel, timecode } from "../../../../shared/model/time";
-  // Orb Cut Lite: the swatches leave out the brand orange (CHAPTER_COLORS[0]); a chapter already orange still shows it first
+  // Orb Cut Lite: CHAPTER_COLORS has no brand orange; a chapter that already carries a colour outside the palette shows it first
   import { WEB_CHAPTER_COLORS, type BayController } from "../controller.svelte";
   import { shortcutFor } from "../registry.svelte";
   import Row from "./Row.svelte";

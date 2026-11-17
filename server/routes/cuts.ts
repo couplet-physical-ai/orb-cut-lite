@@ -1,7 +1,7 @@
 /**
  * Cuts, members, docs, versions, people (contract: shared/protocol/cuts.ts).
  *
- *   GET    /api/cuts?scope=mine|shared|all     the home list (role, member count, duration)
+ *   GET    /api/cuts?scope=mine|shared|all     the home list (role, member count + first 4 people, live count, duration)
  *   POST   /api/cuts                           create (+ version 1)
  *   GET    /api/cuts/:id                       viewer+
  *   PATCH  /api/cuts/:id                       name/description: editor+ (live rename); general_access: owner
@@ -13,7 +13,7 @@
  *   PUT    /api/cuts/:id/doc                   editor+: replace the timeline (422 invalid, 409 stale base_version)
  *   GET    /api/cuts/:id/versions[/:n]         viewer+
  *   POST   /api/cuts/:id/versions/:n/restore   editor+: one live change everyone sees + a `restore` version
- *   GET    /api/people?q=                      signed-in users + the Bingo directory (BINGO_API_KEY)
+ *   GET    /api/people?q=                      signed-in users + the Bingo directory (BINGO_API_KEY); empty q: collaborators
  *
  * Every access change is applied live to open /collab connections (`refreshCutAccess`).
  */
@@ -43,7 +43,7 @@ import type { Endpoint } from "../../shared/protocol";
 import { canonicalCutDoc } from "../../shared/ydoc";
 import { atLeast, cutAccess, requireCutRole, type CutRow } from "../access";
 import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
-import { closeCutConnections, flushSnapshot, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDoc, type ServerOrigin } from "../collab";
+import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDoc, type ServerOrigin } from "../collab";
 import { iso, maybeOne, one, query, tx } from "../db";
 import { apiError, readJson, uuidParam } from "../http";
 import { registerStubs } from "./stubs";
@@ -53,7 +53,17 @@ export const CUTS_STUBS: readonly Endpoint[] = [];
 
 // ---------------------------------------------------------------- serialization
 
-type CutListRow = CutRow & { member_role: Role | null; owner_name: string | null; owner_picture: string | null; role: Role; member_count: number };
+type CutListRow = CutRow & {
+  member_role: Role | null;
+  owner_name: string | null;
+  owner_picture: string | null;
+  role: Role;
+  member_count: number;
+  members_json: { email: string; name: string | null; picture: string | null }[] | null;
+};
+
+/** how many people a home-list card shows (`CutSummary.members`) */
+export const CARD_MEMBERS = 4;
 
 export function person(email: string, name?: string | null, picture?: string | null): Person {
   return { email, name: name?.trim() || nameFromEmail(email), picture: picture ?? null };
@@ -250,10 +260,38 @@ async function searchBingo(q: string): Promise<PersonHit[]> {
 async function searchUsers(q: string): Promise<PersonHit[]> {
   const like = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
   const rows = await query<{ email: string; name: string; picture: string | null }>(
-    q
-      ? `select email, name, picture from users where email ilike $1 or name ilike $1 order by last_seen_at desc limit $2`
-      : `select email, name, picture from users order by last_seen_at desc limit $2`,
+    `select email, name, picture from users where email ilike $1 or name ilike $1 order by last_seen_at desc nulls last, email limit $2`,
     [like, peopleTuning.limit],
+  );
+  return rows.map((r) => ({ ...person(r.email, r.name, r.picture), source: "users" as const }));
+}
+
+/**
+ * Suggestions for an empty query: the caller's collaborators first (people who own or are members
+ * of the cuts the caller owns or is a member of, by how many cuts they share, then how recently
+ * seen), then other recent users. Never the caller. Bingo is not asked (it has no ranking for "").
+ */
+async function suggestUsers(caller: string): Promise<PersonHit[]> {
+  const rows = await query<{ email: string; name: string | null; picture: string | null }>(
+    `with mine as (
+       select id from cuts where owner_email = $1 and archived_at is null
+       union
+       select m.cut_id from cut_members m join cuts c on c.id = m.cut_id where m.email = $1 and c.archived_at is null
+     ),
+     peers as (
+       select p.email, count(distinct p.cut_id) as shared
+         from (select c.owner_email as email, c.id as cut_id from cuts c join mine on mine.id = c.id
+               union all
+               select m.email, m.cut_id from cut_members m join mine on mine.id = m.cut_id) p
+        where p.email <> $1
+        group by p.email
+     )
+     select u.email, u.name, u.picture
+       from users u left join peers on peers.email = u.email
+      where u.email <> $1
+      order by coalesce(peers.shared, 0) desc, u.last_seen_at desc nulls last, u.email
+      limit $2`,
+    [caller, peopleTuning.limit],
   );
   return rows.map((r) => ({ ...person(r.email, r.name, r.picture), source: "users" as const }));
 }
@@ -274,10 +312,22 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
                    when m.role is not null then m.role
                    when c.general_access = 'edit' then 'editor'
                    else 'viewer' end as role,
-              1 + (select count(*) from cut_members x where x.cut_id = c.id and x.email <> c.owner_email)::int as member_count
+              1 + (select count(*) from cut_members x where x.cut_id = c.id and x.email <> c.owner_email)::int as member_count,
+              mem.members_json
          from cuts c
          left join cut_members m on m.cut_id = c.id and m.email = $1
          left join users u on u.email = c.owner_email
+         -- the card's avatars: owner first, then members by name, at most CARD_MEMBERS
+         left join lateral (
+           select json_agg(json_build_object('email', p.email, 'name', p.name, 'picture', p.picture) order by p.ord, p.sk) as members_json
+             from (select x.email, coalesce(xu.name, '') as name, xu.picture, x.ord, lower(coalesce(nullif(xu.name, ''), x.email)) as sk
+                     from (select c.owner_email as email, 0 as ord
+                           union all
+                           select y.email, 1 from cut_members y where y.cut_id = c.id and y.email <> c.owner_email) x
+                     left join users xu on xu.email = x.email
+                    order by x.ord, lower(coalesce(nullif(xu.name, ''), x.email))
+                    limit $3) p
+         ) mem on true
         where c.archived_at is null
           and case $2
                 when 'mine' then c.owner_email = $1 or m.role = 'owner'
@@ -286,9 +336,15 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
               end
         order by c.updated_at desc, c.id
         limit 500`,
-      [caller.email, scope],
+      [caller.email, scope, CARD_MEMBERS],
     );
-    return c.json(rows.map((r) => toSummary(r, r.role)));
+    return c.json(
+      rows.map((r): CutSummary => ({
+        ...toSummary(r, r.role),
+        members: (r.members_json ?? []).map((p) => person(p.email, p.name, p.picture)),
+        live: livePeopleCount(r.id),
+      })),
+    );
   });
 
   // POST /api/cuts {name, description?, doc?}
@@ -522,8 +578,10 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
 
   // GET /api/people?q=
   app.get("/api/people", async (c) => {
-    requireCaller(c);
+    const caller = requireCaller(c);
     const q = (c.req.query("q") ?? "").replace(/\s+/g, " ").trim().slice(0, 100);
+    // empty / whitespace q: suggestions (collaborators, then recent users); Bingo only for a real query
+    if (!q) return c.json((await suggestUsers(caller.email)).slice(0, peopleTuning.limit));
     const [users, bingo] = await Promise.all([searchUsers(q), searchBingo(q).catch(warn("Bingo people search"))]);
     const seen = new Set<string>();
     const out: PersonHit[] = [];

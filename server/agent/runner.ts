@@ -161,8 +161,16 @@ export async function idleAgent(ms = 30_000): Promise<void> {
   while ((activeByCut.size || pumping.size) && Date.now() < until) await Promise.race([...pumping.values(), new Promise((r) => setTimeout(r, 50))]);
 }
 
-/** abort every working run (shutdown) */
-export function abortAllRuns(): void {
+/** set by `abortAllRuns`: no queued run starts in this process any more (they stay queued for the next boot) */
+let draining = false;
+
+/**
+ * Shutdown: abort every working run (each still closes its chat message, "Stopped by the server",
+ * and records its end) and start no queued one in this process. `{resume: true}` (tests) lets
+ * queued runs start again afterwards.
+ */
+export function abortAllRuns(opts: { resume?: boolean } = {}): void {
+  draining = !opts.resume;
   for (const a of activeByRun.values()) {
     a.reason = "cancelled";
     a.cancelledBy = "the server";
@@ -218,10 +226,11 @@ export async function startRun(p: StartRunInput): Promise<AgentRun> {
 
 /** start the cut's next queued run when nothing is working on it in this process */
 export function kick(cutId: string): void {
-  if (activeByCut.has(cutId) || pumping.has(cutId)) return;
+  if (draining || activeByCut.has(cutId) || pumping.has(cutId)) return;
   const p = (async () => {
     try {
       for (;;) {
+        if (draining) break;
         const row = await claimNext(cutId);
         if (!row) break;
         await publishQueue(cutId);
@@ -376,6 +385,8 @@ class AgentRunner {
   private preDoc: CutDoc | null = null;
   private postDoc: CutDoc | null = null;
   private summary: string | null = null;
+  /** whether the newest model turn wrote any reply text (a turn of only tool calls, e.g. just `finish`, does not) */
+  private lastTurnSpoke = false;
   private finished = false;
   private limit: string | null = null;
   private messages: MessageParam[] = [];
@@ -492,6 +503,11 @@ class AgentRunner {
       if (chatNote) {
         this.chat.paragraph();
         this.chat.text += chatNote;
+      } else if (status === "done" && this.summary && !this.lastTurnSpoke && !this.chat.text.includes(this.summary)) {
+        // the model's last turn was only tool calls (often just `finish`): what the reply says so far
+        // is narration from earlier turns ("Now the lower third…"), so close it with the outcome
+        this.chat.paragraph();
+        this.chat.text += this.summary;
       }
       const summary = this.summary ?? (status === "done" ? firstSentence(this.chat.text) || (this.writes.length ? "Edited the timeline." : "Answered.") : null);
       await this.chat.close(status === "failed" ? "error" : "done", summary ?? "Done.");
@@ -552,7 +568,9 @@ class AgentRunner {
       }
       dropOldImages(this.messages);
       this.chat.paragraph();
+      const mark = this.chat.text.length;
       const msg: Message = await llm.turn({ model, max_tokens: agentTuning.maxOutputTokens, system, tools, messages: this.messages }, { signal, onText: (d) => this.chat.push(d) });
+      this.lastTurnSpoke = this.chat.text.slice(mark).trim().length > 0;
       this.usage.turns++;
       this.usage.input_tokens += msg.usage?.input_tokens ?? 0;
       this.usage.output_tokens += msg.usage?.output_tokens ?? 0;

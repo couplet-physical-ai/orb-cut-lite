@@ -487,6 +487,15 @@ export function closeCutConnections(cutId: string, why: CloseSpec = COLLAB_CLOSE
   return conns.length;
 }
 
+/** how many different people have a cut open right now (this process's live connections) */
+export function livePeopleCount(cutId: string): number {
+  const set = liveConns.get(cutId);
+  if (!set?.size) return 0;
+  const emails = new Set<string>();
+  for (const c of set) if (!c.context.revoked && c.context.user?.email) emails.add(c.context.user.email.toLowerCase());
+  return emails.size;
+}
+
 /** who is connected to a cut right now (tests, diagnostics) */
 export function connectionsOf(cutId: string): { email: string; role: Role | null; readOnly: boolean }[] {
   return [...(liveConns.get(cutId) ?? [])].filter((c) => !c.context.revoked).map((c) => ({ email: c.context.user?.email ?? "", role: c.context.role ?? null, readOnly: c.readOnly }));

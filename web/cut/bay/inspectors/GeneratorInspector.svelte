@@ -27,7 +27,7 @@
     { id: "lower_third", label: "Lower third" },
     { id: "top", label: "Top" },
   ];
-  const SWATCHES = ["#ffffff", "#0f1115", "#ff7212", "#f2c14e", "#5bbe8a", "#5b8def", "#e06c8c"];
+  const SWATCHES = ["#ffffff", "#0f1115", "#6ec1ff", "#f2c14e", "#5bbe8a", "#5b8def", "#e06c8c"]; // Orb Cut Lite: no brand orange swatch
 
   let text = $state("");
   let sub = $state("");

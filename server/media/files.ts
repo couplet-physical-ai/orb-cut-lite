@@ -1,13 +1,12 @@
 /**
  * Local files for ffmpeg and the renderer. The filesystem store hands out its own paths (nothing is
  * copied); with S3 the object is pulled into a capped local cache under WORK_DIR (LRU by size,
- * MEDIA_CACHE_BYTES, default 6 GB; files in use are never evicted).
+ * MEDIA_CACHE_BYTES, default 4 GB; files in use are never evicted). See server/workdir.ts.
  */
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
-import { config } from "../config";
 import { apiError } from "../http";
 import { storage } from "../storage";
+import { MEDIA_CACHE_DEFAULT_BYTES, THUMB_CACHE_DEFAULT_BYTES, workPaths } from "../workdir";
 import { FileCache, type CachedFile } from "./filecache";
 import { envInt } from "./util";
 
@@ -16,13 +15,13 @@ let thumbs: FileCache | null = null;
 
 /** pulled media objects (S3 only) */
 export function mediaCache(): FileCache {
-  media ??= new FileCache(join(config.workDir, "cache", "media"), envInt("MEDIA_CACHE_BYTES", 6 * 1024 ** 3));
+  media ??= new FileCache(workPaths().mediaCache, envInt("MEDIA_CACHE_BYTES", MEDIA_CACHE_DEFAULT_BYTES));
   return media;
 }
 
 /** generated filmstrip thumbs / media frames */
 export function thumbCache(): FileCache {
-  thumbs ??= new FileCache(join(config.workDir, "cache", "thumbs"), envInt("THUMB_CACHE_BYTES", 256 * 1024 ** 2));
+  thumbs ??= new FileCache(workPaths().thumbCache, envInt("THUMB_CACHE_BYTES", THUMB_CACHE_DEFAULT_BYTES));
   return thumbs;
 }
 

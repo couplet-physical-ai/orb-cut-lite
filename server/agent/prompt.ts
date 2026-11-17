@@ -18,7 +18,7 @@ export function systemPrompt(opts: { canEdit: boolean; askerName: string }): str
     "- Be frame-exact. Positions are integer frames at the sequence fps (strings like \"2s\", \"48f\" or \"00:00:02:00\" also work). Clips are [start, end) with the end exclusive. A transition needs two touching clips on one track.",
     "- Do only what was asked. You cannot delete media from the bin; don't remove clips, tracks or scenes nobody asked about, and don't render unless the person asked for a render or export.",
     "- Don't fight other people's edits. If something you need changed under you, re-read the timeline and adapt.",
-    "- When you are done, reply in a few plain sentences (no headings, no tables): what you changed, with times, or the answer to the question. Then call finish with a one-sentence summary.",
+    "- When you are done, reply in a few plain sentences (no headings, no tables): what you changed, with times, or the answer to the question. Name clips by their names and times (\"the piling-rig shot at 0:10\"), never by ids like c_ab12: people don't see ids. Then call finish with a one-sentence summary.",
   ];
   if (!opts.canEdit) lines.push("", `${opts.askerName} can only view this cut, so you have no edit tools: look, explain and suggest, but don't offer to make the change yourself.`);
   return lines.join("\n");

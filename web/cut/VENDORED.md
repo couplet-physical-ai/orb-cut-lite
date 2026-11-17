@@ -13,7 +13,7 @@ map it, recompute the relative path). Anything else that differs from upstream i
 
 | Upstream (`app/src/…`) | Here | Notes |
 | --- | --- | --- |
-| `lib/cut/model/*.ts` (types, ids, time, doc, validate, ops, edits, merge, snap, resolve, describe, index) | `shared/model/*.ts` | verbatim (pure TS: no DOM, Svelte or Node); imported by server and web |
+| `lib/cut/model/*.ts` (types, ids, time, doc, validate, ops, edits, merge, snap, resolve, describe, index) | `shared/model/*.ts` | verbatim (pure TS: no DOM, Svelte or Node) except the palettes (see 21); imported by server and web |
 | `components/cut/bay/**` except `DevHarness.svelte`, `dev/` | `web/cut/bay/**` | EditBay, BayBar, BayIcon, CommandPalette, Inspector, MediaBin, MediaThumb, ShortcutHelp, StoryLanes, StoryPanel, Timeline, Toasts, TrackHeader, TrackLane, Viewer, builtins, controller.svelte, paint, registry.svelte, tools, `inspectors/*` |
 | `components/cut/{Avatar,ProgressBar,StatusLine}.svelte` | `web/cut/components/` | verbatim |
 | `lib/cut/preview/**` (engine, generators, pending, thumbs, index) | `web/cut/lib/preview/` | verbatim |
@@ -117,13 +117,32 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
     empty state says why (media not available yet) or how (import or drop); while a media has no
     length yet (uploading, processing, failed) the grid's second line shows that state.
 19. **No brand orange in chapter/marker colours.** `controller.svelte.ts` `WEB_CHAPTER_COLORS`
-    (the model's `CHAPTER_COLORS` without `#FF7212`): `groupSelectedScenes` passes the next one
-    to `groupChapter`, and `ChapterInspector.svelte` offers these swatches. `MarkerInspector.svelte`
-    swaps its `#FF7212` swatch for `#6EC1FF`. (Title text colours in `GeneratorInspector` keep an
-    orange swatch: that is the video's content, not the app's UI.) Chapters made elsewhere with
-    the model default (agents, MCP) can still be orange until `CHAPTER_COLORS` drops it.
+    (now an alias of the model's `CHAPTER_COLORS`, which dropped `#FF7212`, see 21):
+    `groupSelectedScenes` passes the next one to `groupChapter`, and `ChapterInspector.svelte`
+    offers these swatches. `MarkerInspector.svelte` swaps its `#FF7212` swatch for `#6EC1FF` and
+    its first swatch `#F0B37A` (peach) for gold `#E3C65B`, which is also the default marker colour
+    in `Timeline.svelte`. `GeneratorInspector.svelte` offers sky `#6ec1ff` instead of the orange
+    title-text swatch. `lib/mock.svelte.ts` uses non-orange scene/chapter/marker colours.
 20. **`EditBay.svelte`.** `.left` gets `grid-template-columns: minmax(0, 1fr)` and `.pane`
     `min-width: 0`: the bin's tools row pushed the left panel 17 px past its column.
+
+### Integration wave (2026-11-17, exd-7au)
+
+21. **`shared/model/types.ts` palettes (the model's only change).** `SCENE_COLORS` swaps the
+    muted orange `#E8915B` (second) for lime `#A3C95E`; `CHAPTER_COLORS` drops the brand
+    `#FF7212` (was first) and appends slate `#8F9BB3`, so it is `["#6E8BFF", "#3FBF9A",
+    "#D46BE0", "#F2C14E", "#4DB6E8", "#8F9BB3"]`. `shared/model/doc.ts` `normalizeDoc` fills a
+    colourless chapter with `CHAPTER_COLORS[0]` (was `#FF7212`). No migration: a colour is plain
+    data, nothing looks it up in these lists, so docs whose scenes/chapters already carry the old
+    colours stay valid and render them (the inspectors show an off-palette colour as an extra
+    first swatch). `tests/shared/protocol.test.ts` checks every palette for orange hues.
+22. **`styles/app.css` tokens.** The accent tokens are the neutral ink `web/app.css` already used
+    (`--accent: #e7eaef`, …; upstream: Exowatt orange), `--brand-gradient` (unused) is removed,
+    `--warn` is a gold `#e5c16b` (was peach `#f0b37a`), `::selection` is the calm blue.
+    `lib/preview/engine.ts`'s slate progress bar falls back to the neutral accent (was `#ff7212`).
+    `MediaThumb.svelte` / `TrackLane.svelte` "retrying" outlines use the same gold (were peach
+    `rgba(240, 179, 122, …)`). The server-made audio poster (renderer `probe.poster`) draws its
+    waveform in the bin's teal, not orange (see renderer/VENDORED.md).
 
 ## Tests
 

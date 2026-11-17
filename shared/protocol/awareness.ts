@@ -32,8 +32,11 @@ export interface AwarenessState {
   run_id?: string | null;
 }
 
-/** Participant palette (no brand orange: orange is the logo's, and the playhead's). */
-export const PRESENCE_COLORS = ["#5B8DEF", "#5BBE8A", "#C77DDB", "#E3C65B", "#5BC4C9", "#E06C8C", "#8F9BB3", "#7FD1AE", "#B48EF0", "#6EC1FF"] as const;
+/**
+ * People's palette: calm, distinct hues that read on the dark UI. No orange (orange is the logo's
+ * only) and no violet: violet is the agent's (`AGENT_COLOR`), so nobody is mistaken for it.
+ */
+export const PRESENCE_COLORS = ["#5B8DEF", "#5BBE8A", "#E3C65B", "#5BC4C9", "#E06C8C", "#8F9BB3", "#7FD1AE", "#6EC1FF", "#A3C95E"] as const;
 
 /** A stable colour for an email (same person, same colour, on every client). */
 export function colorFor(email: string): string {

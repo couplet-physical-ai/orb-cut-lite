@@ -71,7 +71,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     });
     server.on("upgrade", (req, socket, head) => (collab.isCollabUpgrade(req) ? void collab.handleCollabUpgrade(req, socket, head) : socket.destroy()));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    cutId = await createCut("Launch film: v2");
+    cutId = await createCut("Launch film: v2 — final");
     if (tools) {
       const file = makeVideo(tools, join(work, "red.mp4"), { source: "color=c=red", seconds: 2 });
       red = await uploadFile(cutId, "red.mp4", readBytes(file));
@@ -192,7 +192,8 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     expect(countFrames(tools!, file)).toBe(60);
     const dl = await api(done.download_url!, { as: alice, headers: { range: "bytes=0-9" } });
     expect(dl.status).toBe(206);
-    expect(dl.headers.get("content-disposition")).toContain('attachment; filename="Launch film v2.mp4"');
+    // a non-Latin-1 cut name (em dash) still downloads: ASCII fallback + the UTF-8 name
+    expect(dl.headers.get("content-disposition")).toBe(`attachment; filename="Launch film v2 _ final.mp4"; filename*=UTF-8''Launch%20film%20v2%20%E2%80%94%20final.mp4`);
     expect(dl.buf.length).toBe(10);
     const list = await api<Render[]>(`/api/cuts/${cutId}/renders`, { as: alice });
     expect(list.body[0].id).toBe(rid);

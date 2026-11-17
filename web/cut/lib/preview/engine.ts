@@ -750,7 +750,7 @@ export class PreviewEngine {
         height: "100%",
         width: `${(f * 100).toFixed(1)}%`,
         // (warn while its next try is scheduled: it heals by itself, R2 MINOR-4)
-        background: p.kind === "failed" ? (p.retrying ? "var(--warn, #f0b37a)" : "var(--danger, #ff5a48)") : "var(--accent, #ff7212)",
+        background: p.kind === "failed" ? (p.retrying ? "var(--warn, #e5c16b)" : "var(--danger, #ff5a48)") : "var(--accent, #e7eaef)",
         opacity: p.kind === "downloading" && p.fraction === null ? "0.4" : "1",
         transition: "width 200ms linear",
       } as CSSStyleDeclaration);

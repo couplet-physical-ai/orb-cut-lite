@@ -62,6 +62,13 @@ export interface CutSummary {
   poster_url?: string | null;
   /** people with explicit access: the owner + member rows (general_access not counted) */
   member_count?: number;
+  /**
+   * `GET /api/cuts`: the first people with explicit access (owner first, then members by name),
+   * at most 4, for the card's avatar stack (`member_count` says how many there are in all)
+   */
+  members?: Person[];
+  /** `GET /api/cuts`: how many people have the cut open right now (live /collab connections) */
+  live?: number;
 }
 
 /** A member row (`cut_members`), with the person's profile. */
@@ -205,7 +212,8 @@ export interface VersionWithDoc extends Version {
 /**
  * `GET /api/people?q=<text>` -> `PersonHit[]` (max 20): people who have signed in to Orb Cut Lite
  * (name/email contains `q`, most recently seen first), then active Exowatt people from the Bingo
- * directory when the server has a Bingo key. Empty `q`: recent users.
+ * directory when the server has a Bingo key. Empty (or whitespace) `q`: suggestions, never the
+ * caller: people who share cuts with the caller (most shared first), then recent users; no Bingo.
  */
 export interface PeopleQuery {
   q?: string;

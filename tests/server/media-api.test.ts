@@ -5,7 +5,7 @@
  * DATABASE_URL; the processing parts skip without python >= 3.11 or ffmpeg
  * (tests/fixtures/media/make.ts). Native Postgres only.
  */
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -145,20 +145,30 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     const size = Number(process.env.OCL_TEST_UPLOAD_MB || 50) * 1024 * 1024;
     const d = await declare(cut, "big.mp4", size, "video/mp4");
     expect(d.status).toBe(201);
-    // generate the body on the fly (1 MiB chunks) and hash it as it goes
-    const hash = createHash("sha256");
-    let sent = 0;
-    const chunk = Buffer.alloc(1024 * 1024);
-    const body = new ReadableStream<Uint8Array>({
-      pull(ctl) {
-        if (sent >= size) return ctl.close();
-        for (let i = 0; i < chunk.length; i += 4) chunk.writeUInt32LE((sent + i) * 2654435761 >>> 0, i);
-        const out = new Uint8Array(chunk);
-        hash.update(out);
-        sent += out.length;
-        ctl.enqueue(out);
-      },
-    });
+    // the client runs in its own process, like a browser: generate the body on the fly (1 MiB
+    // chunks), hash it as it goes, PUT it, print {status, body, sha256}. Only the server is measured
+    // here (an in-process undici client buffers ahead of the socket on Node 22/24 and would be
+    // counted as server memory).
+    const client = `
+      const { createHash } = require("node:crypto");
+      const size = ${size};
+      const hash = createHash("sha256");
+      let sent = 0;
+      const chunk = Buffer.alloc(1024 * 1024);
+      const body = new ReadableStream({
+        pull(ctl) {
+          if (sent >= size) return ctl.close();
+          for (let i = 0; i < chunk.length; i += 4) chunk.writeUInt32LE((sent + i) * 2654435761 >>> 0, i);
+          const out = new Uint8Array(chunk);
+          hash.update(out);
+          sent += out.length;
+          ctl.enqueue(out);
+        },
+      });
+      fetch(${JSON.stringify(base + d.body.upload_url)}, { method: "PUT", headers: { "x-dev-user": ${JSON.stringify(alice)}, "content-type": "video/mp4", "content-length": String(size) }, body, duplex: "half" })
+        .then(async (r) => process.stdout.write(JSON.stringify({ status: r.status, body: await r.json(), sha256: hash.digest("hex") })))
+        .catch((e) => { process.stderr.write(String(e)); process.exit(1); });
+    `;
     // measure live memory, not garbage: a full GC before every sample
     v8.setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
@@ -170,17 +180,26 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
       peak = Math.max(peak, process.memoryUsage().rss);
     }, 10);
     const t0 = Date.now();
-    const r = await fetch(base + d.body.upload_url, { method: "PUT", headers: { "x-dev-user": alice, "content-type": "video/mp4", "content-length": String(size) }, body, duplex: "half" } as RequestInit);
+    const out = await new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, ["-e", client], { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (b) => (stdout += b));
+      child.stderr.on("data", (b) => (stderr += b));
+      child.on("error", reject);
+      child.on("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(`upload client exited ${code}: ${stderr}`))));
+    });
     timings.upload_50mb = Date.now() - t0;
     clearInterval(sampler);
-    const m = (await r.json()) as Media;
-    expect(r.status, JSON.stringify(m)).toBe(200);
+    const res = JSON.parse(out) as { status: number; body: Media; sha256: string };
+    const m = res.body;
+    expect(res.status, JSON.stringify(m)).toBe(200);
     expect(m.size).toBe(size);
-    expect(m.sha256).toBe(hash.digest("hex"));
+    expect(m.sha256).toBe(res.sha256);
     expect(m.status).toBe("processing");
     const growth = peak - rss0;
     timings.upload_rss_growth_mb = Math.round(growth / 1024 / 1024);
-    // client generator + server stream in one process: chunks in flight, not the file
+    // the server streams: chunks in flight, not the file
     expect(growth).toBeLessThan(40 * 1024 * 1024);
     const stored = join(process.env.STORAGE_DIR!, "media", cut, m.id, "original");
     expect(existsSync(stored)).toBe(true);

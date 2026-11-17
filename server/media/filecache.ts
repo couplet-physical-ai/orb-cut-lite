@@ -69,6 +69,8 @@ export class FileCache {
           /* raced away */
         }
       }
+      // a lowered cap (MEDIA_CACHE_BYTES / THUMB_CACHE_BYTES) applies to what is already on disk
+      await this.evict(0);
     })();
     return this.ready;
   }

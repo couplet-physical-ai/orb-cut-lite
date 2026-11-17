@@ -2,7 +2,10 @@
 
 Pillow (when installed: Orb Studio's environment has it) draws a rounded box behind both lines
 (cut-lite: without upstream's red-to-orange accent bar on lower thirds); without Pillow, ffmpeg's
-drawtext draws each line on its own box. Fonts: Helvetica Neue on a Mac, else Inter / Noto Sans /
+drawtext draws each line on its own box. cut-lite: like the editor's preview
+(web/cut/lib/preview/generators.ts), only lower thirds get the default box; a centre/top title has a
+box only when `style.bg` says so, else a soft shadow (upstream boxed every title, so an export did
+not look like the editor). Fonts: Helvetica Neue on a Mac, else Inter / Noto Sans /
 Liberation Sans / DejaVu Sans.
 """
 from __future__ import annotations
@@ -16,6 +19,8 @@ from .doc import parse_color
 from .probe import ffmpeg_exe, has_filter
 
 DEFAULT_STYLE = {"color": "#ffffff", "bg": "rgba(0,0,0,.5)", "size": 64}
+# cut-lite: the preview's text shadow for box-less titles (0 0.04em 0.25em rgba(0,0,0,.55))
+SHADOW_ALPHA = 0.55
 # (path, ttc index or None); the first that exists wins
 BOLD = [("/System/Library/Fonts/HelveticaNeue.ttc", 1), ("/System/Library/Fonts/Helvetica.ttc", 1),
         ("/Library/Fonts/Inter-SemiBold.ttf", None), ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", None),
@@ -51,7 +56,11 @@ def have_pillow():
 
 
 def style_of(gen, scale):
-    st = {**DEFAULT_STYLE, **((gen or {}).get("style") or {})}
+    own = (gen or {}).get("style") or {}
+    st = {**DEFAULT_STYLE, **own}
+    # cut-lite: the default box is the lower third's only (centre/top titles: shadow, see the docstring)
+    if ((gen or {}).get("align") or "center") != "lower_third" and not own.get("bg"):
+        st["bg"] = "rgba(0,0,0,0)"
     try:
         size = float(st.get("size") or 64)
     except (TypeError, ValueError):
@@ -149,15 +158,27 @@ def _pillow(gen, W, H, scale, out):
         d = ImageDraw.Draw(img)
     fill = (color[0], color[1], color[2], round(color[3] * 255))
     sub_fill = (color[0], color[1], color[2], round(color[3] * 255 * 0.85))
-    y = by + py
-    for lines, f, lh, fl in ((t_lines, tf, t_lh, fill), (s_lines, sf, s_lh, sub_fill)):
-        for ln in lines:
-            lw = d.textlength(ln, font=f)
-            x = bx + accent + px if align == "lower_third" else bx + (bw - lw) / 2
-            d.text((x, y + lh / 2), ln, font=f, fill=fl, anchor="lm")
-            y += lh
-        if lines is t_lines:
-            y += gap
+
+    def draw_lines(draw, dy=0.0, solid=None):
+        y = by + py + dy
+        for lines, f, lh, fl in ((t_lines, tf, t_lh, fill), (s_lines, sf, s_lh, sub_fill)):
+            for ln in lines:
+                lw = draw.textlength(ln, font=f)
+                x = bx + accent + px if align == "lower_third" else bx + (bw - lw) / 2
+                draw.text((x, y + lh / 2), ln, font=f, fill=solid or fl, anchor="lm")
+                y += lh
+            if lines is t_lines:
+                y += gap
+
+    if bg[3] <= 0 and align != "lower_third":
+        # cut-lite: no box, so a soft shadow keeps the text readable (the preview's text-shadow)
+        from PIL import ImageFilter
+
+        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw_lines(ImageDraw.Draw(shadow), dy=size * 0.04, solid=(0, 0, 0, round(255 * SHADOW_ALPHA * color[3])))
+        img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(max(1.0, size * 0.125))))
+        d = ImageDraw.Draw(img)
+    draw_lines(d)
     img.save(out)
 
 
@@ -195,8 +216,11 @@ def _drawtext(gen, W, H, scale, out):
         tf = tmp / f"line{i}.txt"
         tf.write_text(ln, encoding="utf-8")
         font, _idx = font_file(bold)
-        opts = [f"textfile='{_esc(tf)}'", f"fontsize={round(sz)}", f"fontcolor={_hexa(color)}", f"x={xexpr}",
-                f"y={y}", f"box=1:boxcolor={_hexa(bg)}:boxborderw={pad}"]
+        opts = [f"textfile='{_esc(tf)}'", f"fontsize={round(sz)}", f"fontcolor={_hexa(color)}", f"x={xexpr}", f"y={y}"]
+        if bg[3] > 0:
+            opts.append(f"box=1:boxcolor={_hexa(bg)}:boxborderw={pad}")
+        else:  # cut-lite: no box, a shadow (drawtext's is hard-edged, offset like the preview's)
+            opts.append(f"shadowcolor=black@{SHADOW_ALPHA:.2f}:shadowx=0:shadowy={max(1, round(sz * 0.05))}")
         if font:  # a .ttc gives its first face
             opts.insert(0, f"fontfile='{_esc(font)}'")
         parts.append("drawtext=" + ":".join(opts))

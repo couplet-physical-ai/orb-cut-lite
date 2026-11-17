@@ -35,6 +35,10 @@ mcp:
 auth:
   enabled: true
   api_auth: both
+  # /api/health and /preview are public by default; the OpenAPI document is public too
+  # (FluxBots and the catalog read it without a session). The app answers all three anonymously.
+  allow_paths_unauthenticated:
+    - /api/openapi.json
 api:
   openapi_path: /api/openapi.json
   gateway: contributors
@@ -48,5 +52,12 @@ env:
   PORT: "8000"
   APP_BASE_URL: "https://orb-cut-lite.apps.exowatt.com"
   OCL_PYTHON: "python3"
+  # scratch + capped caches (4 GB pulled media, 256 MB thumbs); never /tmp
+  WORK_DIR: "/var/tmp/orb-cut-lite"
+
+# Optional. Without it, Share's people search falls back to people who have signed in to
+# Orb Cut Lite (the users table); with it, active Exowatt people from Bingo are suggested too.
+secrets:
+  - BINGO_API_KEY
 
 deploy_mode: lxc

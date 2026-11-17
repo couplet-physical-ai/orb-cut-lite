@@ -4,8 +4,8 @@
  * revert merge (server/agent/revert.ts) and the timeline text. Pure: no database.
  */
 import { describe, expect, it } from "vitest";
-import { applyEdit, clipById, clipEnd, diffDocs, moveClips, normalizeDoc, validateDoc, type CutDoc, type CutMedia } from "../../shared/model";
-import { toFrames } from "../../server/agent/format";
+import { applyEdit, clipById, clipEnd, diffDocs, moveClips, normalizeDoc, trimClip, validateDoc, type CutDoc, type CutMedia } from "../../shared/model";
+import { durLabel, toFrames } from "../../server/agent/format";
 import { applyBatch, editOpsJsonSchema, OP_NAMES, type BatchResult, type OpsContext } from "../../server/agent/ops";
 import { revertWrites } from "../../server/agent/revert";
 import { mediaText, timelineText } from "../../server/agent/timeline";
@@ -38,6 +38,15 @@ describe("time input", () => {
     expect(() => toFrames("2.5", 30, "t")).toThrow(/ambiguous/);
     expect(() => toFrames("soon", 30, "t")).toThrow(/can't read/);
     expect(() => toFrames(-3, 30, "t")).toThrow(/negative/);
+  });
+
+  it("labels durations so a tiny clip never reads as 0 s", () => {
+    expect(durLabel(1, 30)).toBe("1 frame");
+    expect(durLabel(1, 24)).toBe("1 frame");
+    expect(durLabel(2, 60)).toBe("2 frames");
+    expect(durLabel(0, 30)).toBe("0 s");
+    expect(durLabel(15, 30)).toBe("0.5 s");
+    expect(durLabel(90, 30)).toBe("3 s");
   });
 });
 
@@ -243,6 +252,44 @@ describe("revert (three-way)", () => {
     expect(clipById(r.doc, "c_t")).toBeUndefined(); // the title is gone
     expect(clipById(r.doc, "c_a")!.volume).toBe(0.7); // the human's later volume stays
     expect(clipById(r.doc, "c_b")).toMatchObject({ start: 120, out: 90 }); // the human's move (and the timing it carried) stays
+  });
+
+  it("undoes a ripple shift as a shift when someone trimmed the shifted clip since (clip and scene keep their place)", () => {
+    // V1: Intro 0-90, Broll 90-210 (crossfade 15 in), Tail 195-315 (crossfade in); scenes per shot
+    const base = doc(
+      [
+        clip({ id: "c_a", start: 0, media: "m_a", in: 0, out: 105, name: "Intro" }),
+        clip({ id: "c_b", start: 90, media: "m_b", in: 0, out: 120, name: "Broll", transition_in: { kind: "crossfade", frames: 15 } }),
+        clip({ id: "c_c", start: 195, media: "m_b", in: 120, out: 240, name: "Tail", transition_in: { kind: "crossfade", frames: 15 } }),
+      ],
+      {
+        scenes: [
+          { id: "s_1", name: "One", start: 0, end: 90, color: "#5B8DEF" },
+          { id: "s_2", name: "Two", start: 90, end: 210, color: "#5BBE8A" },
+          { id: "s_3", name: "Three", start: 210, end: 315, color: "#E3C65B" },
+        ],
+      },
+    );
+    const pre = normalizeDoc(base);
+    expect(validateDoc(pre).ok).toBe(true);
+    // the run halves Broll with a ripple (Tail and its scene shift left 60 frames)
+    const post = applyEdit(pre, trimClip(pre, "c_b", "end", 150, { ripple: true, sync: true })!);
+    expect(clipById(post, "c_c")!.start).toBe(135);
+    expect(post.scenes.find((x) => x.id === "s_3")).toMatchObject({ start: 150, end: 255 });
+    // then a person trims Tail's end by 10 frames (ripple + sync: its scene's end follows)
+    const human = applyEdit(post, trimClip(post, "c_c", "end", 245, { ripple: true, sync: true })!);
+    expect(clipById(human, "c_c")).toMatchObject({ start: 135, out: 230 });
+    const r = revertWrites(human, [diffDocs(pre, post)]);
+    expect(r.ok).toBe(true);
+    // Broll is whole again; Tail went back to its place, keeping the person's trim and its crossfade
+    expect(clipById(r.doc, "c_b")).toMatchObject({ start: 90, out: 120 });
+    expect(clipById(r.doc, "c_c")).toMatchObject({ start: 195, in: 120, out: 230, transition_in: { kind: "crossfade", frames: 15 } });
+    // and no scene disappeared: Three moved back with it, keeping the person's shorter end
+    expect(r.doc.scenes.map((x) => [x.id, x.start, x.end])).toEqual([
+      ["s_1", 0, 90],
+      ["s_2", 90, 210],
+      ["s_3", 210, 305],
+    ]);
   });
 
   it("keeps an entity the run added when someone changed it since; restores deleted ones", () => {

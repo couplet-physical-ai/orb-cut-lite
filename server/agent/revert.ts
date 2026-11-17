@@ -10,6 +10,13 @@
  * a scene's range), entities the run added are removed only if nobody changed them since, and
  * entities the run deleted come back only if nothing took their id.
  *
+ * One exception to "changed since = left alone": when the run only SHIFTED a clip or a scene (a
+ * ripple moved it: start, or a scene's start and end, by the same delta, nothing else) and
+ * somebody then changed it (trimmed it, moved it), the shift is undone as a shift: the delta is
+ * applied to the live values and the person's change rides along. Without this, reverting a
+ * ripple-trim after someone trimmed a later clip would leave that clip (and its scene) where the
+ * run had pulled them, overlapping what the revert restores, and the repair would drop them.
+ *
  * A run that wrote several times is reverted write by write, newest first, so a human edit made
  * between two of the run's writes is never mistaken for part of the run.
  */
@@ -41,6 +48,30 @@ function entityOf(doc: CutDoc, coll: Collection, id: string): Fields | undefined
   return (doc[coll] as unknown as Fields[]).find((e) => e.id === id);
 }
 
+/** fields a ripple can shift (numbers moved by one delta) */
+const SHIFTABLE = new Set(["start", "end"]);
+
+/**
+ * When the run's change to a coupled group was a pure shift (only start, or a scene's start and
+ * end, all moved by one delta), the undo of that shift applied to the live values; else null.
+ */
+function groupShift(cur: Fields, op: { set: Fields; prevSet: Fields }, group: string[]): Fields | null {
+  const keys = group.filter((k) => k in op.set);
+  // in an undo op, set = before the run, prevSet = as the run left it
+  const changed = keys.filter((k) => !same(op.set[k], op.prevSet[k]));
+  if (!changed.length || !changed.every((k) => SHIFTABLE.has(k))) return null;
+  if (group.includes("end") && changed.length !== 2) return null; // a scene: one end alone is a resize
+  const deltas = changed.map((k) => (typeof op.set[k] === "number" && typeof op.prevSet[k] === "number" ? (op.set[k] as number) - (op.prevSet[k] as number) : NaN));
+  if (!deltas.every(Number.isFinite) || new Set(deltas).size !== 1) return null;
+  const out: Fields = {};
+  for (const k of changed) {
+    const v = cur[k];
+    if (typeof v !== "number") return null;
+    out[k] = v + deltas[0];
+  }
+  return out;
+}
+
 /** the field patch of a set/doc undo op restricted to fields still holding the run's value */
 function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet: Fields; prevUnset?: string[] }, group?: string[]): { set: Fields; unset: string[]; prevSet: Fields; prevUnset: string[]; dropped: number } {
   // in an undo op, prevSet/prevUnset describe the doc as the run left it
@@ -53,7 +84,16 @@ function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet
   const keys = [...Object.keys(op.set), ...(op.unset ?? [])];
   const groupOk = !group || group.filter((k) => keys.includes(k)).every(untouched);
   const out = { set: {} as Fields, unset: [] as string[], prevSet: {} as Fields, prevUnset: [] as string[], dropped: 0 };
+  // the group changed since, but the run only shifted it: undo the shift on the live values
+  const shift = group && !groupOk ? groupShift(cur, op, group) : null;
   for (const k of keys) {
+    if (shift && group!.includes(k)) {
+      if (k in shift) {
+        out.set[k] = shift[k];
+        out.prevSet[k] = cur[k];
+      }
+      continue; // the group's other fields: the run left them as they were, keep the live ones
+    }
     const ok = group?.includes(k) ? groupOk : untouched(k);
     if (!ok) {
       out.dropped++;

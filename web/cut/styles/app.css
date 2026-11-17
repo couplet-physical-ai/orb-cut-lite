@@ -16,21 +16,21 @@
   --text-2: #a4aab6;
   --text-3: #929aa8;
   --hover: rgba(255, 255, 255, 0.05);
-  --text-on-accent: #1a0d03;
+  --text-on-accent: #0f1115;
 
-  /* Exowatt orange, used sparingly: current step, primary action, focus, selection */
-  --accent: #ff7212;
-  --accent-hover: #ff8330;
-  --accent-press: #ff4111;
-  --accent-soft: rgba(255, 114, 18, 0.12);
-  --accent-line: rgba(255, 114, 18, 0.45);
-  --brand-gradient: linear-gradient(45deg, #ff1010, #ff4111 50%, #ff7212);
+  /* Orb Cut Lite: a neutral ink accent (upstream: Exowatt orange, which here is the logo's only):
+     current step, primary action, focus, selection. web/app.css repeats these. */
+  --accent: #e7eaef;
+  --accent-hover: #ffffff;
+  --accent-press: #cdd2da;
+  --accent-soft: rgba(231, 234, 239, 0.1);
+  --accent-line: rgba(231, 234, 239, 0.42);
 
   /* semantic (never the accent) */
   --danger: #ff5a48;
   --danger-soft: rgba(255, 90, 72, 0.1);
-  --warn: #f0b37a;
-  --warn-soft: rgba(240, 179, 122, 0.1);
+  --warn: #e5c16b;
+  --warn-soft: rgba(229, 193, 107, 0.1);
   --done: #c9ced8;
 
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
@@ -144,7 +144,7 @@ kbd,
 }
 
 ::selection {
-  background: rgba(255, 114, 18, 0.3);
+  background: rgba(122, 162, 247, 0.32);
 }
 
 :focus-visible {

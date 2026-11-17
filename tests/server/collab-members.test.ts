@@ -277,6 +277,28 @@ describe.skipIf(!DB)("members and sharing (Postgres)", () => {
       expect(seen).toHaveLength(0); // no key: Bingo is never called
     });
 
+    it("empty or whitespace q: the caller's collaborators first, then recent users; never the caller, never Bingo", async () => {
+      process.env.BINGO_API_KEY = "test-bingo-key";
+      process.env.BINGO_URL = bingoUrl;
+      seen.length = 0;
+      await sharedCut("People suggestions");
+      for (const q of ["", "%20", "%20%20%09", null]) {
+        const r = await api<PersonHit[]>(q === null ? "/api/people" : `/api/people?q=${q}`, { as: viewer });
+        expect(r.status, `q=${q}`).toBe(200);
+        const emails = r.body.map((p) => p.email);
+        expect(emails).not.toContain(viewer);
+        // collaborators on the cuts the viewer is on come first (they share the most cuts)
+        expect(emails.slice(0, 2).sort()).toEqual([editor, owner].sort());
+        expect(r.body.every((p) => p.source === "users")).toBe(true);
+        expect(r.body.length).toBeLessThanOrEqual(20);
+      }
+      expect(seen).toHaveLength(0);
+      // someone who shares no cut still gets recent users (and the endpoint never 500s)
+      const lonely = await api<PersonHit[]>("/api/people?q=%20", { as: newbie });
+      expect(lonely.status).toBe(200);
+      expect(lonely.body.map((p) => p.email)).not.toContain(newbie);
+    });
+
     it("adds Bingo's active Exowatt people when BINGO_API_KEY is set (deduped, cached)", async () => {
       process.env.BINGO_API_KEY = "test-bingo-key";
       process.env.BINGO_URL = bingoUrl;

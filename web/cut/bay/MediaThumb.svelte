@@ -182,8 +182,8 @@
   }
   /* its next try is scheduled: it heals by itself (R2 MINOR-4) */
   .st[data-state="retrying"] {
-    background: rgba(44, 32, 20, 0.92);
-    box-shadow: 0 0 0 1px rgba(240, 179, 122, 0.45);
+    background: rgba(36, 33, 22, 0.92);
+    box-shadow: 0 0 0 1px rgba(229, 193, 107, 0.45); /* Orb Cut Lite: --warn gold (was peach) */
     color: var(--warn);
   }
   .bang {

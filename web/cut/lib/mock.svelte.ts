@@ -112,18 +112,18 @@ export function fixtureDoc(): CutDoc {
   d.scenes = [
     { id: "s_arrival01", name: "Arrival", start: 0, end: 255, color: "#5B8DEF", notes: "" },
     { id: "s_intervw01", name: "Maya on the site", start: 255, end: 495, color: "#4FD1A5", notes: "Keep the line about the first winter." },
-    { id: "s_turbine01", name: "Turbine walk", start: 495, end: 795, color: "#E0A43C", notes: "" },
+    { id: "s_turbine01", name: "Turbine walk", start: 495, end: 795, color: "#3FBF9A", notes: "" },
     { id: "s_thermal01", name: "Thermal block", start: 795, end: 1095, color: "#E06C5B", notes: "" },
     { id: "s_control01", name: "Control room", start: 1095, end: 1410, color: "#9A7BE0", notes: "" },
     { id: "s_night0001", name: "Night discharge", start: 1410, end: 1740, color: "#5BC0E0", notes: "" },
   ];
   d.chapters = [
     { id: "ch_welcome1", name: "Welcome", scenes: ["s_arrival01", "s_intervw01"], color: "#5B8DEF", notes: "" },
-    { id: "ch_howitw01", name: "How it works", scenes: ["s_turbine01", "s_thermal01", "s_control01"], color: "#E0A43C", notes: "" },
+    { id: "ch_howitw01", name: "How it works", scenes: ["s_turbine01", "s_thermal01", "s_control01"], color: "#3FBF9A", notes: "" },
   ];
   d.markers = [
     { id: "k_peak00001", frame: 960, name: "Peak temperature", color: null },
-    { id: "k_beat00001", frame: 1410, name: "Lights out", color: "#ff7212" },
+    { id: "k_beat00001", frame: 1410, name: "Lights out", color: "#6EC1FF" },
   ];
   return d;
 }

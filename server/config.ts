@@ -88,8 +88,11 @@ export const config = {
   /** where the built SPA is (vite build output) */
   webDir: path("WEB_DIR", "dist/web"),
   migrationsDir: path("MIGRATIONS_DIR", "migrations"),
-  /** scratch space for media/render jobs */
-  workDir: path("WORK_DIR", join(str("TMPDIR", "/tmp"), "orb-cut-lite")),
+  /**
+   * scratch space and capped caches for media/render jobs (server/workdir.ts). Production: /var/tmp
+   * (never /tmp); dev and tests: $TMPDIR.
+   */
+  workDir: path("WORK_DIR", nodeEnv === "production" ? "/var/tmp/orb-cut-lite" : join(str("TMPDIR", "/tmp"), "orb-cut-lite")),
 
   collab: {
     /** ms between a change and its persistence (Hocuspocus debounce) */

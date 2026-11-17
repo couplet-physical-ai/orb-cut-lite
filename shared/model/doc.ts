@@ -1,6 +1,6 @@
 /** Doc factories and read-only queries (pure, no mutation). */
 import { newId } from "./ids";
-import { CLIP_DEFAULTS, clipEnd, SCHEMA, type Chapter, type Clip, type CutDoc, type Scene, type Track, type TrackKind } from "./types";
+import { CHAPTER_COLORS, CLIP_DEFAULTS, clipEnd, SCHEMA, type Chapter, type Clip, type CutDoc, type Scene, type Track, type TrackKind } from "./types";
 
 /** the cloud's default doc: 30 fps 1920x1080, tracks V1, V2, Titles (overlay), A1 */
 export function emptyDoc(over: Partial<CutDoc> = {}): CutDoc {
@@ -125,7 +125,7 @@ export function normalizeDoc(raw: unknown): CutDoc {
     tracks: arr(d.tracks).map((t: Record<string, unknown>) => ({ muted: false, locked: false, hidden: false, ...t })),
     clips: arr(d.clips).map((c: Record<string, unknown>) => ({ media: null, ...CLIP_DEFAULTS, ...c })),
     scenes: arr(d.scenes).map((s: Record<string, unknown>) => ({ color: "#8F9BB3", name: "", ...s })),
-    chapters: arr(d.chapters).map((c: Record<string, unknown>) => ({ color: "#FF7212", name: "", scenes: [], ...c })),
+    chapters: arr(d.chapters).map((c: Record<string, unknown>) => ({ color: CHAPTER_COLORS[0], name: "", scenes: [], ...c })),
     markers: arr(d.markers),
   } as unknown as CutDoc;
   return doc;

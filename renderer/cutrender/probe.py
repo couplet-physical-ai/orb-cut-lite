@@ -183,6 +183,11 @@ def probe(path):
     return out
 
 
+# cut-lite: audio posters draw the waveform in the bin's teal (web MediaThumb: rgba(126,224,195));
+# upstream used the brand orange 0xFF7212, which is the logo's only colour here
+WAVE_COLOR = "7EE0C3"
+
+
 def poster(path, kind=None, *, width=320, max_bytes=POSTER_MAX):
     """A JPEG of the file (a frame a tenth of the way in, the image, or the waveform), at most `max_bytes`
     (96 KB; cut-lite made it a parameter)."""
@@ -194,8 +199,9 @@ def poster(path, kind=None, *, width=320, max_bytes=POSTER_MAX):
         if kind == "audio":
             if not has_filter("showwavespic"):
                 return None
+            # cut-lite: the waveform is the bin's calm teal (WAVE_COLOR), not upstream's brand orange
             base = [ff, "-v", "error", "-y", "-i", str(path), "-filter_complex",
-                    (f"[0:a]aformat=channel_layouts=mono,showwavespic=s={width}x{width * 9 // 16}:colors=0xFF7212"
+                    (f"[0:a]aformat=channel_layouts=mono,showwavespic=s={width}x{width * 9 // 16}:colors=0x{WAVE_COLOR}"
                      f"[w];color=c=0x111111:s={width}x{width * 9 // 16}[b];[b][w]overlay=format=auto,format=yuvj420p"),
                     "-frames:v", "1"]
         else:

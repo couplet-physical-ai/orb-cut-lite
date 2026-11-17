@@ -69,6 +69,37 @@ describe.skipIf(!DB)("cuts endpoints (Postgres)", () => {
     expect((await api("/api/cuts")).status).toBe(401);
   });
 
+  it("list cards carry the first 4 people (owner first) and how many have the cut open now", async () => {
+    const cut = await sharedCut("Card people");
+    const extra = [at("zed"), at("amy"), at("bea")];
+    expect((await api(`/api/cuts/${cut.id}/members`, { method: "PUT", as: owner, body: { members: extra.map((email) => ({ email, role: "viewer" })) } })).status).toBe(200);
+    const card = async (as: string) => (await api<CutSummary[]>("/api/cuts?scope=all", { as })).body.find((c) => c.id === cut.id)!;
+    let c = await card(editor);
+    expect(c.member_count).toBe(6);
+    expect(c.members).toHaveLength(4);
+    expect(c.members![0]).toMatchObject({ email: owner });
+    for (const p of c.members!) expect(Object.keys(p).sort()).toEqual(["email", "name", "picture"]);
+    // members by name after the owner (names default to the email's local part)
+    const rest = c.members!.slice(1).map((p) => p.name.toLowerCase());
+    expect(rest).toEqual([...rest].sort());
+    expect(c.live).toBe(0);
+    // two people open it (one of them twice): live counts people, not sockets
+    const a = openClient(srv.base, editor, cut.id);
+    const b = openClient(srv.base, viewer, cut.id);
+    const a2 = openClient(srv.base, editor, cut.id);
+    await Promise.all([a.synced, b.synced, a2.synced]);
+    c = await card(owner);
+    expect(c.live).toBe(2);
+    a.destroy();
+    a2.destroy();
+    await waitFor(async () => (await card(owner)).live === 1, 3000, "live drops to 1");
+    b.destroy();
+    await waitFor(async () => (await card(owner)).live === 0, 3000, "live drops to 0");
+    // a cut with only its owner: one card person
+    const solo = await createCut(api, owner, "Card solo");
+    expect((await api<CutSummary[]>("/api/cuts?scope=mine", { as: owner })).body.find((x) => x.id === solo.id)).toMatchObject({ member_count: 1, members: [{ email: owner }], live: 0 });
+  });
+
   it("GET /api/cuts/:id: role and can_edit per person; 404 for strangers of a private cut", async () => {
     const cut = await sharedCut("Get", "none");
     const roleOf = async (who: string) => {

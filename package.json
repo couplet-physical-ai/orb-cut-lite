@@ -19,7 +19,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:renderer": "${PYTHON:-python3} -m unittest discover -s renderer/tests -t renderer"
+    "test:renderer": "sh scripts/test-renderer.sh \"${PYTHON:-python3}\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.9.0",

@@ -192,8 +192,12 @@ export interface RenderManifest {
 
 // ---------------------------------------------------------------- defaults
 
-export const SCENE_COLORS = ["#5B8DEF", "#E8915B", "#5BBE8A", "#C77DDB", "#E3C65B", "#5BC4C9", "#E06C8C", "#8F9BB3"] as const;
-export const CHAPTER_COLORS = ["#FF7212", "#6E8BFF", "#3FBF9A", "#D46BE0", "#F2C14E", "#4DB6E8"] as const;
+// Orb Cut Lite: no orange in the palettes (brand orange is the logo's only). Upstream had a muted
+// orange `#E8915B` second in SCENE_COLORS (now lime `#A3C95E`) and the brand `#FF7212` first in
+// CHAPTER_COLORS (dropped; slate `#8F9BB3` added last). Docs that already carry the old colours
+// keep them: a colour is plain data, nothing looks it up in these lists.
+export const SCENE_COLORS = ["#5B8DEF", "#A3C95E", "#5BBE8A", "#C77DDB", "#E3C65B", "#5BC4C9", "#E06C8C", "#8F9BB3"] as const;
+export const CHAPTER_COLORS = ["#6E8BFF", "#3FBF9A", "#D46BE0", "#F2C14E", "#4DB6E8", "#8F9BB3"] as const;
 export const SPEED_MIN = 0.25;
 export const SPEED_MAX = 4;
 

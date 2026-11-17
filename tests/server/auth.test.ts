@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { emailAllowed, parseAudiences, pickIdentity, resolveCaller, setApiKeyResolver, setJwksForTests } from "../../server/auth";
 import { config } from "../../server/config";
 import { resolveRole, atLeast } from "../../server/access";
-import { parseRange } from "../../server/storage";
+import { contentDisposition, parseRange } from "../../server/storage";
 
 const headers = (h: Record<string, string>) => new Headers(h);
 const url = (q = "") => new URL(`http://localhost/api/me${q}`);
@@ -110,5 +110,14 @@ describe("storage ranges", () => {
     expect(parseRange("bytes=1000-", 1000)).toBe("unsatisfiable");
     expect(parseRange("items=0-1", 1000)).toBeNull();
     expect(parseRange(null, 1000)).toBeNull();
+  });
+
+  it("content-disposition is a valid header for any name (non-Latin-1 cut names used to 500 the download)", () => {
+    const v = contentDisposition("attachment", "Austin HQ — site film v2 «final» 日本.mp4");
+    expect(v).toBe(`attachment; filename="Austin HQ _ site film v2 _final_ __.mp4"; filename*=UTF-8''Austin%20HQ%20%E2%80%94%20site%20film%20v2%20%C2%ABfinal%C2%BB%20%E6%97%A5%E6%9C%AC.mp4`);
+    expect(() => new Headers({ "content-disposition": v })).not.toThrow();
+    expect(contentDisposition("inline", `a "quoted" back\\slash (1)'s*.mp4`)).toBe(`inline; filename="a _quoted_ back_slash (1)'s*.mp4"; filename*=UTF-8''a%20%22quoted%22%20back%5Cslash%20%281%29%27s%2A.mp4`);
+    // a fetch Response accepts it (the server builds one per download)
+    expect(new Response("x", { headers: { "content-disposition": contentDisposition("attachment", "Launch — v2.mp4") } }).headers.get("content-disposition")).toContain("filename*=UTF-8''Launch%20%E2%80%94%20v2.mp4");
   });
 });

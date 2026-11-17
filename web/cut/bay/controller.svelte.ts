@@ -18,7 +18,7 @@ import {
   splitClips, splitScene, threeWayMerge, ungroupChapter, validateDoc, deleteScenes, moveClips, addClips, addTrack, snapEdges, subFrameClips,
   type ClipInit, type ClipboardData, type Edit, type SnapTarget, type MediaLookup, type EditOptions,
 } from "../../../shared/model";
-import { clipDuration, clipEnd, isVisualTrack, type Clip, type CutDoc, type CutMedia, type Generator, type Track } from "../../../shared/model/types";
+import { CHAPTER_COLORS, clipDuration, clipEnd, isVisualTrack, type Clip, type CutDoc, type CutMedia, type Generator, type Track } from "../../../shared/model/types";
 import { firstShownFrame } from "../../../shared/model/resolve";
 import { MediaCache, type PreviewEngine, generatorDef, type BackendPeaks } from "../lib/preview";
 import type { MediaStatus } from "../lib/readiness";
@@ -26,8 +26,8 @@ import { command } from "./registry.svelte";
 import type { TimelineHit } from "./registry.svelte";
 
 export const SAVE_DEBOUNCE_MS = 800;
-/** Orb Cut Lite: chapter colours without the brand orange (orange is the logo's only) */
-export const WEB_CHAPTER_COLORS = ["#6E8BFF", "#3FBF9A", "#D46BE0", "#F2C14E", "#4DB6E8", "#8F9BB3"] as const;
+/** Orb Cut Lite: chapter colours (the model's CHAPTER_COLORS: no brand orange, which is the logo's only) */
+export const WEB_CHAPTER_COLORS = CHAPTER_COLORS;
 export const ZOOM_MIN = 0.01;
 export const ZOOM_MAX = 32;
 /** px within which a drag snaps */
@@ -1089,7 +1089,7 @@ export class BayController {
       return s ? [s.id] : [];
     })();
     if (!ids.length) return this.toast("Select the scenes to group (⇧-click in the scenes lane).", "info");
-    // Orb Cut Lite: new chapters never take the brand orange (the model's first default colour)
+    // Orb Cut Lite: new chapters take the next palette colour (CHAPTER_COLORS has no brand orange)
     const n = this.doc.chapters.length;
     if (this.commit(groupChapter(this.doc, ids, { color: WEB_CHAPTER_COLORS[n % WEB_CHAPTER_COLORS.length] }))) {
       const ch = this.sel.chapters[0];

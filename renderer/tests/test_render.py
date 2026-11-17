@@ -376,6 +376,26 @@ class Titles(unittest.TestCase):
         dark = sum(1 for y in range(h // 2, h) for x in range(w) if max(f[(y * w + x) * 3:(y * w + x) * 3 + 3]) < 40)
         self.assertGreater(dark, 200)  # the box is there
 
+    @unittest.skipUnless(S.have_pillow(), "Pillow is not installed")
+    def test_centre_title_box_only_when_asked_like_the_preview(self):
+        """cut-lite: a centre title without style.bg has no box (a soft shadow); with style.bg it has one."""
+        def frame(name, style):
+            doc = S.mkdoc([{"id": "t", "track": "t_o1", "media": None, "start": 0, "out": 6,
+                            "generator": {"kind": "title", "text": "HELLO", "align": "center", "style": style}}],
+                          bg="#808080", w=640, h=360)
+            r = R.render(doc, {}, self.tmp, name=name, preset="final")
+            data, w, h = S.frames(r["path"])
+            f = data[3]
+            pix = [f[i:i + 3] for i in range(0, len(f), 3)]
+            # darker than the grey background: under a 50% box (~64) or a shadow
+            return sum(1 for p in pix if max(p) < 100), sum(1 for p in pix if max(p) < 120)
+
+        dark_plain, shaded_plain = frame("plain", {"size": 100})
+        dark_boxed, _ = frame("boxed", {"size": 100, "bg": "rgba(0,0,0,.5)"})
+        self.assertGreater(dark_boxed, 15000)  # the box behind the title
+        self.assertLess(dark_plain, dark_boxed / 4)  # no box by default
+        self.assertGreater(shaded_plain, 300)  # but a shadow around the letters
+
     @unittest.skipUnless(S.HAVE_FFMPEG and has_filter("drawtext"), "this ffmpeg has no drawtext")
     def test_titles_with_drawtext_when_no_pillow(self):
         with mock.patch.object(titles, "have_pillow", lambda: False):

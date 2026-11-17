@@ -46,8 +46,9 @@ export function atLabel(frame: number, fps: number): string {
   return shortTime(frame, fps, frame % r !== 0);
 }
 
-/** "2 s", "0.5 s", "1 min 12 s" */
+/** "2 s", "0.5 s", "1 min 12 s"; under a tenth of a second, frames ("1 frame", "2 frames"), never "0 s" */
 export function durLabel(frames: number, fps: number): string {
+  if (frames > 0 && frames / fps < 0.05) return frames === 1 ? "1 frame" : `${frames} frames`;
   return durationLabel(frames, fps);
 }
 

@@ -119,8 +119,20 @@ function rangeHeaders(info: ObjectInfo, start: number, end: number, partial: boo
   if (partial) h["content-range"] = `bytes ${start}-${end}/${info.size}`;
   if (info.etag) h.etag = info.etag;
   if (info.lastModified) h["last-modified"] = info.lastModified.toUTCString();
-  if (opts.downloadName) h["content-disposition"] = `attachment; filename="${opts.downloadName.replace(/["\\\r\n]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(opts.downloadName)}`;
+  if (opts.downloadName) h["content-disposition"] = contentDisposition("attachment", opts.downloadName);
   return h;
+}
+
+/**
+ * A `content-disposition` value for any file name. Header values must be Latin-1 (fetch's
+ * `Headers` throws on anything else: a cut named "Launch — v2" broke downloads), so the plain
+ * `filename=` is an ASCII fallback (other characters become `_`) and RFC 5987 `filename*` carries
+ * the real UTF-8 name, which every current browser prefers.
+ */
+export function contentDisposition(kind: "attachment" | "inline", name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const star = encodeURIComponent(name).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${star}`;
 }
 
 function toNodeReadable(body: Body): Readable {

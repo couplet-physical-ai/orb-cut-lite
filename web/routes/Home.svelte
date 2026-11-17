@@ -1,11 +1,11 @@
 <script lang="ts">
   /**
-   * Home: your cuts / shared with you / everyone's, as cards (name, length, who is on it, when it
-   * changed), and New cut. Collaborator avatars come from each cut's member list, fetched for the
-   * cards that have more than the owner (the list row only carries the owner and a count).
+   * Home: your cuts / shared with you / everyone's, as cards (name, length, who is on it, who has it
+   * open now, when it changed), and New cut. The list row carries the first four people
+   * (`members`), the total (`member_count`) and the live count (`live`): one request for the page.
    */
   import { onMount } from "svelte";
-  import { colorFor, renderUrls, type CutScope, type CutSummary, type Member } from "../../shared/protocol";
+  import { colorFor, renderUrls, type CutScope, type CutSummary } from "../../shared/protocol";
   import AppHeader from "../components/AppHeader.svelte";
   import NewCutDialog from "../components/NewCutDialog.svelte";
   import PersonAvatar from "../components/PersonAvatar.svelte";
@@ -25,7 +25,6 @@
   let cuts = $state<CutSummary[] | null>(null);
   let error = $state("");
   let showNew = $state(false);
-  let members = $state<Record<string, Member[]>>({});
   let now = $state(Date.now());
 
   function readScope(): CutScope {
@@ -46,30 +45,11 @@
       const list = await api("GET /api/cuts", { query: { scope } });
       if (n !== seq) return;
       cuts = list;
-      void loadMembers(list);
     } catch (e) {
       if (n !== seq) return;
       cuts = cuts ?? [];
       error = e instanceof ApiFailure ? e.detail : "Couldn't load the cuts. Check your connection.";
     }
-  }
-
-  /** the member lists of shared cards, four at a time, first 40 cards */
-  async function loadMembers(list: CutSummary[]) {
-    const todo = list.filter((c) => (c.member_count ?? 1) > 1 && !members[c.id]).slice(0, 40);
-    let i = 0;
-    const worker = async () => {
-      while (i < todo.length) {
-        const c = todo[i++];
-        try {
-          const ms = await api("GET /api/cuts/:id/members", { params: { id: c.id } });
-          members = { ...members, [c.id]: ms };
-        } catch {
-          /* the card keeps the owner and the count */
-        }
-      }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
   }
 
   onMount(() => {
@@ -99,9 +79,7 @@
   const scopeInfo = $derived(SCOPES.find((s) => s.id === scope)!);
 
   function people(c: CutSummary): { email: string; name: string; picture: string | null }[] {
-    const list = members[c.id];
-    if (list?.length) return list;
-    return [c.owner];
+    return c.members?.length ? c.members : [c.owner];
   }
 
   /** the card's picture: the server's poster, else a frame of the cut a little way in */
@@ -168,6 +146,9 @@
                   {/each}
                   {#if (c.member_count ?? ppl.length) > Math.min(ppl.length, 4)}<span class="more">+{(c.member_count ?? ppl.length) - Math.min(ppl.length, 4)}</span>{/if}
                 </span>
+                {#if c.live}
+                  <span class="live" title="{c.live} {c.live === 1 ? 'person has' : 'people have'} this cut open now"><i aria-hidden="true"></i>{c.live} live</span>
+                {/if}
                 <span class="when" title={new Date(c.updated_at).toLocaleString()}>Edited {ago(c.updated_at, now)}</span>
               </div>
             </div>
@@ -312,6 +293,21 @@
     margin-left: 6px;
     font-size: var(--t-xs);
     color: var(--text-3);
+  }
+  .live {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: 4px;
+    font-size: var(--t-xs);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .live i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--live);
   }
   .when {
     margin-left: auto;

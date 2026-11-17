@@ -364,6 +364,60 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     await until(() => !w.agentNow(), "the agent to leave");
   });
 
+  it("a last turn of only `finish` closes the reply with the summary (not the earlier narration)", async () => {
+    const cutId = await newCut("Quiet finish");
+    const w = await watch(cutId, alice);
+    llmMod.setAgentLlmForTests(
+      new FakeLlm(async (_p, turn) => {
+        if (turn === 0) return reply([say("Good. Now the title over the intro."), use("edit", { ops: [{ op: "title", text: "Hi", duration: "1s", id: "c_hi" }] })]);
+        return reply([use("finish", { summary: "Added a 1 s Hi title at the start." })]);
+      }),
+    );
+    const r = await api<AgentRun>(`/api/cuts/${cutId}/agent/runs`, { method: "POST", as: alice, body: JSON.stringify({ prompt: "title it Hi" }) });
+    expect(await finished(r.body.id, cutId)).toMatchObject({ status: "done", summary: "Added a 1 s Hi title at the start." });
+    const m = await until(() => readChat(w.doc).find((x) => x.run_id === r.body.id && x.role === "agent" && x.status === "done"), "the reply");
+    expect(m.text).toBe("Good. Now the title over the intro.\n\nAdded a 1 s Hi title at the start.");
+    // a last turn that speaks keeps its own words (no summary appended)
+    llmMod.setAgentLlmForTests(new FakeLlm(async () => reply([say("Intro is 3 s."), use("finish", { summary: "Answered: the intro is 3 s." })])));
+    const q = await api<AgentRun>(`/api/cuts/${cutId}/agent/runs`, { method: "POST", as: alice, body: JSON.stringify({ prompt: "how long is the intro?" }) });
+    await finished(q.body.id, cutId);
+    const m2 = await until(() => readChat(w.doc).find((x) => x.run_id === q.body.id && x.role === "agent" && x.status === "done"), "the answer");
+    expect(m2.text).toBe("Intro is 3 s.");
+  });
+
+  it("shutdown: abortAllRuns stops the working run (its chat message closes) and starts no queued run", async () => {
+    const cutId = await newCut("Shutdown");
+    const w = await watch(cutId, alice);
+    const fake = new FakeLlm(async (_p, _turn, { signal, onText }) => {
+      onText("Working on it");
+      for (let i = 0; i < 400; i++) {
+        if (signal.aborted) throw new Error("aborted");
+        await sleep(25);
+      }
+      return reply([say("never")]);
+    });
+    llmMod.setAgentLlmForTests(fake);
+    const a = await api<AgentRun>(`/api/cuts/${cutId}/agent/runs`, { method: "POST", as: alice, body: JSON.stringify({ prompt: "the long one" }) });
+    const b = await api<AgentRun>(`/api/cuts/${cutId}/agent/runs`, { method: "POST", as: bob, body: JSON.stringify({ prompt: "waiting behind it" }) });
+    expect(b.body.status).toBe("queued");
+    await until(() => readChat(w.doc).find((m) => m.run_id === a.body.id && m.role === "agent" && m.status === "streaming"), "the streaming reply");
+    const t0 = Date.now();
+    runner.abortAllRuns();
+    await runner.idleAgent(5000);
+    expect(Date.now() - t0).toBeLessThan(4000);
+    const { getAgentRun } = await import("../../server/agent/runs");
+    expect(await getAgentRun(a.body.id)).toMatchObject({ status: "cancelled" });
+    expect((await getAgentRun(b.body.id))?.status).toBe("queued"); // left for the next boot
+    const m = await until(() => readChat(w.doc).find((x) => x.run_id === a.body.id && x.role === "agent" && x.status === "done"), "the closed reply");
+    expect(m.text).toMatch(/Stopped by the server\./);
+    expect(fake.calls).toHaveLength(1);
+    // the next boot (here: resume) picks the queued run up
+    runner.abortAllRuns({ resume: true });
+    llmMod.setAgentLlmForTests(new FakeLlm(async () => reply([say("Picked up after the restart.")])));
+    runner.kick(cutId);
+    expect(await finished(b.body.id, cutId)).toMatchObject({ status: "done", summary: "Picked up after the restart." });
+  });
+
   it("stops at the step limit, and fails clearly when the gateway is unreachable", async () => {
     const cutId = await newCut("Limits");
     const w = await watch(cutId, alice);

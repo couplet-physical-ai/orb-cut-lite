@@ -9,6 +9,7 @@ import { hostname } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { config } from "../config";
 import { storage } from "../storage";
+import { workPaths } from "../workdir";
 
 // ---------------------------------------------------------------- concurrency
 
@@ -144,7 +145,7 @@ export function pidAlive(pid: number): boolean {
 
 /** WORK_DIR/tmp: per-job scratch directories, named `<pid>-<what>-<random>` */
 export function scratchRoot(): string {
-  return join(config.workDir, "tmp");
+  return workPaths().tmp;
 }
 
 /** a fresh scratch directory for one job (remove it when the job ends) */

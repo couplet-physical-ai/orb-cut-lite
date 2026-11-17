@@ -551,7 +551,7 @@
       {#each ctl.view.markers as m (m.id)}
         {@const mx = px(m.frame)}
         {#if mx > -40 && mx < ctl.laneWidth + 40}
-          <div class="marker" class:sel={ctl.selMarkers.has(m.id)} style:left="{mx}px" style:--mc={m.color || "#F0B37A"} title={m.name}>
+          <div class="marker" class:sel={ctl.selMarkers.has(m.id)} style:left="{mx}px" style:--mc={m.color || "#E3C65B"} title={m.name}>
             <span class="pin"></span>
             {#if ctl.selMarkers.has(m.id) || ctl.zoom > 0.6}<span class="ml">{m.name}</span>{/if}
           </div>

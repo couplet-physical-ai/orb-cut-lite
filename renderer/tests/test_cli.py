@@ -310,6 +310,19 @@ class CliTools(unittest.TestCase):
         rc, lines, err = cli("poster", self.src["still"], "--out", self.tmp / "still.jpg", "--max-bytes", 4000)
         self.assertEqual((rc, lines[-1]["kind"]), (0, "image"), err)
         self.assertLessEqual(lines[-1]["bytes"], 4000)
+        # an audio poster is a waveform in teal on near-black: no orange (cut-lite)
+        wave = self.tmp / "wave.jpg"
+        rc, lines, err = cli("poster", self.src["tone"], "--out", wave)
+        if rc == 0 and lines[-1].get("event") == "done":
+            (data, w, h), lit = S.frames(wave), []
+            for i in range(0, len(data[0]), 3):
+                r, g, b = data[0][i:i + 3]
+                if max(r, g, b) > 120:
+                    lit.append((r, g, b))
+            self.assertTrue(lit, "the waveform is drawn")
+            r, g, b = (sum(c[k] for c in lit) / len(lit) for k in range(3))
+            self.assertGreater(g, r + 40, (r, g, b))  # teal: green/blue above red
+            self.assertGreater(b, r + 30, (r, g, b))
         rc, lines, _ = cli("poster", self.src["pal"], "--out", self.tmp / "tiny.jpg", "--max-bytes", 50)
         self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
         self.assertFalse((self.tmp / "tiny.jpg").exists())
