@@ -7,8 +7,8 @@
    */
   import { chapterRange, setChapter, ungroupChapter } from "../../../../shared/model";
   import { durationLabel, timecode } from "../../../../shared/model/time";
-  import { CHAPTER_COLORS } from "../../../../shared/model/types";
-  import type { BayController } from "../controller.svelte";
+  // Orb Cut Lite: the swatches leave out the brand orange (CHAPTER_COLORS[0]); a chapter already orange still shows it first
+  import { WEB_CHAPTER_COLORS, type BayController } from "../controller.svelte";
   import { shortcutFor } from "../registry.svelte";
   import Row from "./Row.svelte";
 
@@ -39,7 +39,7 @@
     {#if range}<p class="meta">{timecode(range.start, ctl.fps)} · {durationLabel(range.end - range.start, ctl.fps)}</p>{/if}
     <Row label="Color">
       <div class="sw">
-        {#each palette(CHAPTER_COLORS, ch.color) as col (col)}
+        {#each palette(WEB_CHAPTER_COLORS, ch.color) as col (col)}
             {@const on = ch.color.toLowerCase() === col.toLowerCase()}
             <button class="chip" class:on style:background={col} disabled={ro} aria-pressed={on} title={on ? `${col} (current)` : col} onclick={() => ctl.commit(setChapter(ctl.doc, ch.id, { color: col }))} aria-label="Chapter color {col}"></button>
           {/each}

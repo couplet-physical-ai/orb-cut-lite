@@ -247,7 +247,7 @@
     right: 6px;
     height: 2px;
     border-radius: 1px;
-    background: var(--accent);
+    background: var(--indicate, #7aa2f7);
     z-index: 2;
   }
   .row.over-top::before {

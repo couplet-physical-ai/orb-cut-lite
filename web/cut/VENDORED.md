@@ -82,9 +82,48 @@ merge and toasts, the command palette and registry, shortcuts (J/K/L shuttle, on
 ⌘Z, ⌘K, ?), inspectors, story lanes (scenes/chapters/markers), snapping, ripple/sync lock,
 filmstrips and waveforms, read-only mode, presence chips and remote playheads.
 
-Known upstream visuals worth a look by the UX wave: the playhead, drop-indicator line, scrub
-fill edge and the remote-change flash outline on clips use the accent orange (functional editor
-state, not decorative borders).
+### Web/UX wave (2026-11-17, exd-3c2)
+
+No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded after
+`cut/styles/app.css`) re-points the accent tokens (`--accent*`) to a neutral ink, adds
+`--indicate` (calm blue, drop lines and the remote-edit flash fallback) and `--playhead`
+(neutral white). Every person and the agent carry their presence colour (`colorFor`, `AGENT_COLOR`).
+
+11. **`Timeline.svelte`.** My playhead is `--playhead` white (was the accent orange), the overview
+    strip draws everyone's playhead in their colour and mine in white (was `#ff7212`). Others'
+    playheads are a solid 1 px line in their colour with initials ("Agent" for the agent) on the
+    ruler (`playheadTag`, web/lib/presence.ts). Files dragged from the desktop onto the lanes
+    show a blue "Drop to upload here" line and call `ctl.onFilesDropped` (the host uploads them and
+    places each one at the drop point once ready).
+12. **`TrackLane.svelte`.** Clips the others have selected get an inset outline in their colour
+    (`selectionColors`); the remote-change flash is an inset outline + tint in the writer's
+    colour (`ctl.flashColor`, else `--indicate` blue), no orange glow.
+13. **`controller.svelte.ts`.** `flashColor`, `onFilesDropped`; remote toasts lead with the
+    writer's name (bold, from the log entry's `name`), "Agent for Maya" for agent edits, carry the
+    writer's colour and replace each other per writer (`key`).
+14. **`Toasts.svelte`.** Rewritten for that: avatar ringed in the person's colour (the agent mark
+    for the agent), the name in bold then what they did, no tone bar.
+15. **`StoryLanes.svelte`.** Scene/chapter blocks: a hairline in the block colour all round
+    instead of a 2 px coloured left stripe. **`StoryPanel.svelte`**: the drag drop line is
+    `--indicate` blue. **`Viewer.svelte`**: the scrub fill edge is `--playhead` white.
+16. **`EditBay.svelte`.** Props `chrome` (false hides `BayBar`; the editor page draws one bar
+    with the same actions) and `onReady(ctl)`; elements inside `[data-bay-keys]` (the editor
+    bar, the drawers) count as the bay for shortcuts.
+17. **`lib/api.ts`.** `RemoteChangeSignal` gains `name`, `kind`, `onBehalfOf`; `PresenceEntry`
+    gains `kind`; `CutSession.mediaUnavailable` (the bin's empty-state reason, e.g. 501).
+18. **`lib/readiness.ts` / `lib/preview/pending.ts`.** `MediaStatus` queued/downloading/failed
+    take an optional `title`, so the web's "Uploading", "Processing", "Processing failed" replace
+    the desktop's download wording (no Retry when a title is set). **`MediaBin.svelte`**: the
+    empty state says why (media not available yet) or how (import or drop); while a media has no
+    length yet (uploading, processing, failed) the grid's second line shows that state.
+19. **No brand orange in chapter/marker colours.** `controller.svelte.ts` `WEB_CHAPTER_COLORS`
+    (the model's `CHAPTER_COLORS` without `#FF7212`): `groupSelectedScenes` passes the next one
+    to `groupChapter`, and `ChapterInspector.svelte` offers these swatches. `MarkerInspector.svelte`
+    swaps its `#FF7212` swatch for `#6EC1FF`. (Title text colours in `GeneratorInspector` keep an
+    orange swatch: that is the video's content, not the app's UI.) Chapters made elsewhere with
+    the model default (agents, MCP) can still be orange until `CHAPTER_COLORS` drops it.
+20. **`EditBay.svelte`.** `.left` gets `grid-template-columns: minmax(0, 1fr)` and `.pane`
+    `min-width: 0`: the bin's tools row pushed the left panel 17 px past its column.
 
 ## Tests
 

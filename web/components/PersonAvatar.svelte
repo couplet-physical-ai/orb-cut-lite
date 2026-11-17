@@ -1,0 +1,72 @@
+<script lang="ts">
+  /**
+   * A person (or the agent) as a round avatar. `color` (their presence colour) tints the initials
+   * and draws a ring, so the same colour reads on the timeline, the toasts and the top bar.
+   */
+  import { initials } from "../cut/lib/format";
+  import BayIcon from "../cut/bay/BayIcon.svelte";
+
+  let {
+    email,
+    name = "",
+    picture = null,
+    color = null,
+    size = 26,
+    agent = false,
+    ring = true,
+    title,
+  }: { email: string; name?: string | null; picture?: string | null; color?: string | null; size?: number; agent?: boolean; ring?: boolean; title?: string } = $props();
+
+  let broken = $state(false);
+  const c = $derived(color || "#8F9BB3");
+</script>
+
+<span
+  class="pa"
+  class:ring={ring && !!color}
+  class:agent
+  style:--c={c}
+  style:width="{size}px"
+  style:height="{size}px"
+  style:font-size="{Math.max(9, Math.round(size * 0.38))}px"
+  title={title ?? (agent ? name || "Agent" : name ? `${name} · ${email}` : email)}
+  aria-hidden={title === "" ? "true" : undefined}
+>
+  {#if agent}
+    <BayIcon name="sparkle" size={Math.round(size * 0.52)} />
+  {:else if picture && !broken}
+    <img src={picture} alt="" referrerpolicy="no-referrer" onerror={() => (broken = true)} />
+  {:else}
+    {initials(name, email)}
+  {/if}
+</span>
+
+<style>
+  .pa {
+    flex: none;
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    border-radius: 50%;
+    overflow: hidden;
+    font-weight: 620;
+    letter-spacing: 0.01em;
+    line-height: 1;
+    color: color-mix(in srgb, var(--c) 72%, white);
+    background: color-mix(in srgb, var(--c) 22%, #15171c);
+    user-select: none;
+  }
+  .pa.ring {
+    box-shadow:
+      0 0 0 1.5px var(--c),
+      0 0 0 3px var(--ring-gap, var(--surface));
+  }
+  .pa.agent {
+    color: var(--c);
+  }
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+</style>

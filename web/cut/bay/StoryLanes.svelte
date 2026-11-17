@@ -108,12 +108,11 @@
     white-space: nowrap;
     font-size: 11px;
     color: var(--text);
-    box-shadow: inset 2px 0 0 var(--c);
+    /* Orb Cut Lite: a hairline in the block's colour all round (no coloured left stripe) */
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 55%, transparent);
   }
   .blk.sel {
-    box-shadow:
-      inset 2px 0 0 var(--c),
-      inset 0 0 0 1.5px #fff;
+    box-shadow: inset 0 0 0 1.5px #fff;
   }
   .ch {
     top: 2px;

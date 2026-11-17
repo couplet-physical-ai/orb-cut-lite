@@ -73,9 +73,11 @@ export type MediaStatus =
   | { state: "local"; path: string }
   /** `paused`: a download of it was cancelled; nothing fetches it until someone asks (R2 MAJOR-1) */
   | { state: "cloud"; paused?: boolean }
-  | { state: "queued" }
-  | { state: "downloading"; bytes: number; total: number | null }
-  | { state: "failed"; reason: string; retryable: boolean; attempt: number; retryAt: number | null }
+  | { state: "queued"; title?: string }
+  | { state: "downloading"; bytes: number; total: number | null; title?: string }
+  | { state: "failed"; reason: string; retryable: boolean; attempt: number; retryAt: number | null; title?: string }
   | { state: "unavailable"; reason: string };
+// Orb Cut Lite: `title` (optional) replaces the desktop wording ("Downloading", "Waiting to download",
+// "Didn't download") with the web's ("Uploading", "Processing", "Processing failed"); see web/lib/media-state.ts.
 
 export type { ProgressInfo };

@@ -9,7 +9,8 @@
 
   const m = $derived(ctl.doc.markers.find((x) => x.id === ctl.sel.markers[0]));
   const ro = $derived(!ctl.canEdit);
-  const COLORS = ["#F0B37A", "#FF7212", "#5B8DEF", "#5BBE8A", "#E06C8C", "#C77DDB"];
+  // Orb Cut Lite: no brand orange among the marker swatches (was "#FF7212")
+  const COLORS = ["#F0B37A", "#6EC1FF", "#5B8DEF", "#5BBE8A", "#E06C8C", "#C77DDB"];
   let name = $state("");
   let input: HTMLInputElement | undefined = $state();
   $effect(() => {

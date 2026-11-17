@@ -55,14 +55,14 @@ export function pendingOf(st: MediaStatus | null | undefined): PendingInfo | nul
     case "cloud":
       return { kind: "cloud", title: "Not on this computer", fraction: null, percent: null, reason: null, action: "Download" };
     case "queued":
-      return { kind: "queued", title: "Waiting to download", fraction: null, percent: null, reason: null, action: null };
+      return { kind: "queued", title: st.title ?? "Waiting to download", fraction: null, percent: null, reason: null, action: null };
     case "downloading": {
       const f = downloadFraction(st);
       const percent = f === null ? null : `${Math.floor(f * 100)}%`;
-      return { kind: "downloading", title: joinParts("Downloading", percent ?? (st.bytes > 0 ? formatBytes(st.bytes) : null)), fraction: f, percent, reason: null, action: null };
+      return { kind: "downloading", title: joinParts(st.title ?? "Downloading", percent ?? (st.bytes > 0 && !st.title ? formatBytes(st.bytes) : null)), fraction: f, percent, reason: null, action: null };
     }
     case "failed":
-      return { kind: "failed", title: "Didn't download", fraction: null, percent: null, reason: usefulReason(st.reason), action: "Retry", ...(isRetrying(st) ? { retrying: true as const } : {}) };
+      return { kind: "failed", title: st.title ?? "Didn't download", fraction: null, percent: null, reason: usefulReason(st.reason), action: st.title ? null : "Retry", ...(isRetrying(st) ? { retrying: true as const } : {}) };
     case "unavailable": {
       const uploading = /upload/i.test(st.reason) && !/fail/i.test(st.reason);
       return { kind: "unavailable", title: uploading ? "Still uploading" : "Can't download", fraction: null, percent: null, reason: uploading ? null : st.reason || null, action: null };
@@ -107,11 +107,11 @@ export function clipStateSuffix(st: MediaStatus | null | undefined): string {
   if (!p) return "";
   switch (p.kind) {
     case "downloading":
-      return ` · downloading${p.percent ? ` ${p.percent}` : ""}`;
+      return ` · ${(st && "title" in st && st.title ? st.title : "downloading").toLowerCase()}${p.percent ? ` ${p.percent}` : ""}`;
     case "queued":
-      return " · waiting to download";
+      return ` · ${p.title.toLowerCase()}`;
     case "failed":
-      return ` · didn't download${p.reason ? `: ${p.reason}` : ""}${p.retrying ? " · trying again" : ""}`;
+      return ` · ${p.title.toLowerCase()}${p.reason ? `: ${p.reason}` : ""}${p.retrying ? " · trying again" : ""}`;
     case "unavailable":
       return ` · ${p.title.toLowerCase()}`;
     default:

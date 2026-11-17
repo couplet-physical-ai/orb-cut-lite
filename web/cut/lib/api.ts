@@ -45,6 +45,10 @@ export interface RemoteChangeSignal {
   at: number;
   /** what they did, when the session knows ("moved 3 clips") */
   summary?: string | null;
+  /** Orb Cut Lite: the writer's display name, kind and (agents) who asked, from the activity log */
+  name?: string | null;
+  kind?: "human" | "agent" | null;
+  onBehalfOf?: string | null;
 }
 
 export interface RebaseArgs {
@@ -71,6 +75,8 @@ export interface PresenceEntry {
   /** local ms of their last activity */
   at?: number;
   color?: string | null;
+  /** Orb Cut Lite: a person or an agent run */
+  kind?: "human" | "agent";
 }
 
 export interface SessionJob {
@@ -105,6 +111,8 @@ export interface CutSession {
   importFiles?(paths: string[], source?: Record<string, unknown> | null): Promise<CutMedia[]>;
   /** Orb Cut Lite (web): upload browser `File`s as media of this cut (bin's Import button, drops) */
   uploadFiles?(files: File[]): Promise<CutMedia[]>;
+  /** Orb Cut Lite: why the media list is empty when it is not the cut's fault ("Media isn't available yet.") */
+  readonly mediaUnavailable?: string | null;
   /** Orb Cut Lite: how long the bay waits after an edit before `save` (default 800 ms) */
   readonly saveDebounceMs?: number;
   readonly jobs?: SessionJob[];

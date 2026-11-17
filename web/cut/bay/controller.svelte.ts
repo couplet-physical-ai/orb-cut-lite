@@ -11,6 +11,7 @@
  */
 import { platform } from "../platform";
 import { firstName, type CutSession, type PresenceEntry } from "../lib/api";
+import { colorFor as personColor } from "../../../shared/protocol/awareness";
 import {
   addMarker, applyEdit, chain, clipById, contentEnd, copyClips, createScene, deleteRange, describeChange, describeErrors, diffDocs, editPoints, emptyDoc, groupChapter,
   History, insertEdit, normalizeDoc, overwriteEdit, pasteClips, removeClips, removeMarkers, repairDoc, rippleDelete, sceneAt, sceneOrder, sequenceDuration, snapTargets,
@@ -25,6 +26,8 @@ import { command } from "./registry.svelte";
 import type { TimelineHit } from "./registry.svelte";
 
 export const SAVE_DEBOUNCE_MS = 800;
+/** Orb Cut Lite: chapter colours without the brand orange (orange is the logo's only) */
+export const WEB_CHAPTER_COLORS = ["#6E8BFF", "#3FBF9A", "#D46BE0", "#F2C14E", "#4DB6E8", "#8F9BB3"] as const;
 export const ZOOM_MIN = 0.01;
 export const ZOOM_MAX = 32;
 /** px within which a drag snaps */
@@ -44,6 +47,10 @@ export interface Toast {
   text: string;
   tone: "info" | "ok" | "warn" | "error" | "remote";
   who?: { email: string; name: string } | null;
+  /** Orb Cut Lite: remote toasts lead with the writer's name (bold) in their colour; agents get the agent mark */
+  whoLabel?: string;
+  color?: string | null;
+  agent?: boolean;
   action?: { label: string; run(): void };
   /** a new toast with the same key replaces this one */
   key?: string;
@@ -141,6 +148,13 @@ export class BayController {
   targetTrack = $state<string | null>(null);
   /** clips changed by a collaborator (flash) */
   flash = $state.raw<Set<string>>(new Set());
+  /** Orb Cut Lite: the colour of whoever made the flashing change (null: the calm indicator blue) */
+  flashColor = $state<string | null>(null);
+  /**
+   * Orb Cut Lite: files dropped from the desktop onto the timeline (set by the host page, which
+   * uploads them and places each one at the drop point once it is ready). Null: drops are ignored.
+   */
+  onFilesDropped: ((files: File[], at: { track: string | null; frame: number }) => void) | null = null;
 
   // ---- transport
   frame = $state(0);
@@ -666,17 +680,26 @@ export class BayController {
         if (op.coll === "clips") changed.add(op.id);
       } else if (op.t === "add" && op.coll === "clips") changed.add(op.entity.id);
     }
+    // Orb Cut Lite: the writer's colour (their presence colour when they are here) and kind
+    const agent = sig.kind === "agent";
+    const color = (sig.by && this.presence.find((p) => p.email === sig.by)?.color) || (sig.by ? personColor(sig.by) : null);
     if (changed.size) {
       this.flash = changed;
+      this.flashColor = color;
       setTimeout(() => {
         if (this.flash === changed) this.flash = new Set();
       }, 1600);
     }
     if (what && sig.by !== this.session.me?.email) {
-      const who = firstName(this.session, sig.by);
+      const who = agent ? "Agent" : sig.name ? sig.name.split(/\s+/)[0] : firstName(this.session, sig.by);
+      const asker = agent && sig.onBehalfOf ? ` for ${firstName(this.session, sig.onBehalfOf)}` : "";
       const ids = [...changed].filter((id) => clipById(next, id));
-      this.toast(`${who} ${what}`, "remote", {
-        who: sig.by ? { email: sig.by, name: who } : null,
+      this.toast(`${who}${asker} ${what}`, "remote", {
+        who: sig.by ? { email: sig.by, name: sig.name || who } : null,
+        whoLabel: `${who}${asker}`,
+        color,
+        agent,
+        key: `remote:${sig.by ?? ""}`,
         action: ids.length ? { label: "Show", run: () => this.revealClips(ids) } : undefined,
       });
     }
@@ -1066,7 +1089,9 @@ export class BayController {
       return s ? [s.id] : [];
     })();
     if (!ids.length) return this.toast("Select the scenes to group (⇧-click in the scenes lane).", "info");
-    if (this.commit(groupChapter(this.doc, ids))) {
+    // Orb Cut Lite: new chapters never take the brand orange (the model's first default colour)
+    const n = this.doc.chapters.length;
+    if (this.commit(groupChapter(this.doc, ids, { color: WEB_CHAPTER_COLORS[n % WEB_CHAPTER_COLORS.length] }))) {
       const ch = this.sel.chapters[0];
       if (ch) this.renaming = { kind: "chapter", id: ch };
     }

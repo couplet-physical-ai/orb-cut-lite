@@ -5,6 +5,7 @@
   import { clipStateSuffix, pendingOf, type PendingInfo } from "../lib/preview/pending";
   import type { BayController } from "./controller.svelte";
   import { paintLane, sizeCanvas, type PaintClip, CLIP_PAD_Y, LABEL_H } from "./paint";
+  import { selectionColors } from "../../lib/presence";
 
   let { ctl, track, height }: { ctl: BayController; track: Track; height: number } = $props();
 
@@ -36,6 +37,8 @@
     }
     return m;
   });
+  // Orb Cut Lite: clips the others have selected, outlined in their colour
+  const peerSel = $derived(selectionColors(ctl.presence));
   const margin = $derived(200 / ctl.zoom);
   const f0 = $derived(ctl.scrollPx / ctl.zoom - margin);
   const f1 = $derived((ctl.scrollPx + ctl.laneWidth) / ctl.zoom + margin);
@@ -93,9 +96,13 @@
       {@const sel = ctl.selClips.has(c.id)}
       {@const tr = transitionSpan(c)}
       {@const pd = pending.get(c.id)}
+      {@const ps = sel ? undefined : peerSel.get(c.id)}
       <div
         class="clip"
         class:sel
+        class:peer-sel={!!ps}
+        style:--ps={ps?.color}
+        style:--fc={ctl.flashColor ?? undefined}
         class:flash={ctl.flash.has(c.id)}
         class:missing={pc.missing}
         class:narrow={w < 26}
@@ -104,7 +111,7 @@
         style:--c={pc.color}
         data-clip={c.id}
         data-media-state={pd?.p.retrying ? "retrying" : pd?.p.kind}
-        title="{label(c)} · {durationLabel(clipDuration(c), ctl.fps)}{pc.missing ? ' · media removed' : (pd?.suffix ?? '')}"
+        title="{label(c)} · {durationLabel(clipDuration(c), ctl.fps)}{pc.missing ? ' · media removed' : (pd?.suffix ?? '')}{ps ? ` · selected by ${ps.names.join(', ')}` : ''}"
       >
         {#if ctl.renaming?.kind === "clip" && ctl.renaming.id === c.id}
           <input
@@ -200,15 +207,22 @@
       0 0 0 1px rgba(0, 0, 0, 0.6);
     z-index: 2;
   }
+  /* Orb Cut Lite: someone else's selection, in their colour */
+  .clip.peer-sel {
+    box-shadow:
+      inset 0 0 0 1.5px var(--ps),
+      0 0 0 1px rgba(0, 0, 0, 0.5);
+    z-index: 1;
+  }
+  /* Orb Cut Lite: a remote edit flashes in the writer's colour (else the calm indicator blue), no glow */
   .clip.flash {
     animation: flash 1.4s var(--ease);
   }
   @keyframes flash {
     0%,
     40% {
-      box-shadow:
-        inset 0 0 0 2px var(--accent),
-        0 0 14px rgba(255, 114, 18, 0.35);
+      box-shadow: inset 0 0 0 2px var(--fc, var(--indicate, #7aa2f7));
+      background-color: color-mix(in srgb, var(--fc, #7aa2f7) 18%, transparent);
     }
   }
   .clip.missing {

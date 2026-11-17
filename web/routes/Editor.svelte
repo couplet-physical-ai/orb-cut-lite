@@ -1,19 +1,60 @@
 <script lang="ts">
   /**
-   * /c/:id: the vendored edit bay on the cut's live Y.Doc (YjsCutSession). The bay mounts once
-   * the first sync delivered the doc. `window.ocl = { session }` for QA / agents driving the page
-   * (the bay's controller is `window.__orbCutBay`).
+   * /c/:id: the vendored edit bay on the cut's live Y.Doc (YjsCutSession), full height, under one
+   * slim bar (EditorBar), with a resizable drawer on the right (Agent, or Versions and Activity)
+   * and the Share and Export dialogs. `window.ocl = { session, ctl }` for QA and agents driving
+   * the page (the bay's controller is also `window.__orbCutBay`).
    */
-  import { onMount } from "svelte";
-  import Avatar from "../cut/components/Avatar.svelte";
+  import { onMount, untrack } from "svelte";
+  import type { Media } from "../../shared/protocol";
+  import BrandMark from "../components/BrandMark.svelte";
   import EditBay from "../cut/bay/EditBay.svelte";
+  import type { BayController } from "../cut/bay/controller.svelte";
+  import AgentPanel from "../editor/AgentPanel.svelte";
+  import EditorBar from "../editor/EditorBar.svelte";
+  import ExportDialog from "../editor/ExportDialog.svelte";
+  import ShareDialog from "../editor/ShareDialog.svelte";
+  import type { Panel } from "../editor/types";
+  import VersionsPanel from "../editor/VersionsPanel.svelte";
   import { api, ApiFailure } from "../lib/api";
   import { YjsCutSession } from "../lib/session.svelte";
 
   let { id }: { id: string } = $props();
 
   let session = $state<YjsCutSession | null>(null);
+  let ctl = $state<BayController | null>(null);
   let error = $state<{ title: string; detail: string } | null>(null);
+  let dialog = $state<"share" | "export" | null>(null);
+
+  const PANEL_KEY = "ocl.editor.panel";
+  const WIDTH_KEY = "ocl.editor.drawer";
+  let panel = $state<Panel>(readPanel());
+  let drawerW = $state(readWidth());
+
+  function readPanel(): Panel {
+    try {
+      const v = localStorage.getItem(PANEL_KEY);
+      return v === "agent" || v === "versions" ? v : null;
+    } catch {
+      return null;
+    }
+  }
+  function readWidth(): number {
+    try {
+      const v = Number(localStorage.getItem(WIDTH_KEY));
+      return Number.isFinite(v) && v >= 300 ? Math.min(640, v) : 380;
+    } catch {
+      return 380;
+    }
+  }
+  $effect(() => {
+    try {
+      localStorage.setItem(PANEL_KEY, panel ?? "");
+      localStorage.setItem(WIDTH_KEY, String(Math.round(drawerW)));
+    } catch {
+      /* private mode */
+    }
+  });
 
   onMount(() => {
     let s: YjsCutSession | null = null;
@@ -24,10 +65,18 @@
         if (cancelled) return;
         s = new YjsCutSession({ cut, me });
         session = s;
-        (window as unknown as { ocl?: unknown }).ocl = { session: s };
+        (window as unknown as { ocl?: unknown }).ocl = {
+          session: s,
+          get ctl() {
+            return ctl;
+          },
+        };
       } catch (e) {
         const f = e instanceof ApiFailure ? e : null;
-        error = f?.status === 404 ? { title: "No such cut", detail: "It was deleted, or it isn't shared with you." } : { title: "Couldn't open the cut", detail: f?.detail ?? String(e) };
+        error =
+          f?.status === 404 || f?.status === 403
+            ? { title: "This cut isn't available", detail: "It was deleted, or it isn't shared with you. Ask its owner for access." }
+            : { title: "Couldn't open the cut", detail: f?.detail ?? "Check your connection and try again." };
       }
     })();
     return () => {
@@ -42,111 +91,232 @@
     document.title = name ? `${name} · Orb Cut Lite` : "Orb Cut Lite";
   });
 
-  const statusText = $derived.by(() => {
-    const st = session?.status;
-    return st === "ready" ? "Live" : st === "denied" ? "No access" : st === "offline" ? "Offline" : st === "reconnecting" ? "Reconnecting…" : "Connecting…";
+  // ---------------------------------------------------------------- the bay's controller
+
+  function onReady(c: BayController) {
+    ctl = c;
+    c.onFilesDropped = filesDropped;
+    if (session) {
+      session.onNotice = (text, tone) => c.toast(text, tone);
+      // a dropped file the cut already had: place the existing media instead
+      session.onUploadReplaced = (from, to) => {
+        const p = placements.get(from);
+        if (!p) return;
+        placements.delete(from);
+        placements.set(to.id, p);
+        place([to], c);
+      };
+    }
+  }
+
+  // the server closed the live connection for good on a too-large change: say so, offer a reload
+  $effect(() => {
+    const cl = session?.closed;
+    const c = ctl;
+    if (!cl || !c || (cl.kind !== "updateTooBig" && cl.kind !== "docTooBig")) return;
+    untrack(() => c.toast(cl.reason, "error", { key: "closed", ms: 3_600_000, action: { label: "Reload", run: () => location.reload() } }));
   });
-  const people = $derived.by(() => {
-    if (!session) return [];
-    void session.presence; // re-read when awareness changes
-    const seen = new Set<string>();
-    return session.participants.filter((p) => !seen.has(p.user.email) && seen.add(p.user.email));
+  const gone = $derived(
+    session?.closed?.kind === "revoked"
+      ? { title: "Your access was removed", detail: "The owner removed you from this cut or turned off access for others. Ask them to add you again." }
+      : session?.closed?.kind === "archived"
+        ? { title: "This cut was deleted", detail: "Its owner deleted it while you were here. Nothing more can be saved to it." }
+        : null,
+  );
+
+  // what I'm doing, for the others (playing, tool)
+  $effect(() => {
+    const c = ctl;
+    const s = session;
+    if (!c || !s) return;
+    const playing = c.playing;
+    const tool = c.activeTool;
+    untrack(() => s.setActivity({ playing, tool }));
   });
+
+  // ---------------------------------------------------------------- files dropped on the timeline
+
+  /** media uploading from a timeline drop -> where it lands once it is ready */
+  const placements = new Map<string, { drop: { track: string | null; cursor: number } }>();
+
+  async function filesDropped(files: File[], at: { track: string | null; frame: number }) {
+    const s = session;
+    const c = ctl;
+    if (!s || !c) return;
+    try {
+      const created = await s.uploadFiles(files);
+      const drop = { track: at.track, cursor: at.frame };
+      for (const m of created) placements.set(m.id, { drop });
+      if (created.length) c.toast(`Uploading ${created.length === 1 ? created[0].name : `${created.length} files`}. ${created.length === 1 ? "It lands" : "They land"} on the timeline when ready.`, "info");
+    } catch (err) {
+      c.toast(`Couldn't upload: ${(err as Error).message}`, "error");
+    }
+  }
+
+  $effect(() => {
+    const s = session;
+    const c = ctl;
+    if (!s || !c) return;
+    const list = s.media;
+    untrack(() => place(list, c));
+  });
+
+  function place(list: Media[], c: BayController) {
+    if (!placements.size) return;
+    for (const m of list) {
+      const p = placements.get(m.id);
+      if (!p) continue;
+      if (m.status === "failed") placements.delete(m.id);
+      if (m.status !== "ready") continue;
+      placements.delete(m.id);
+      if (!c.canEdit) continue;
+      const fits = (t: { kind: string; locked: boolean }) => !t.locked && (m.kind === "audio" ? t.kind === "audio" : m.kind === "video" ? true : t.kind !== "audio");
+      let track = c.doc.tracks.find((t) => t.id === p.drop.track) ?? null;
+      if (!track || !fits(track)) track = c.doc.tracks.find((t) => t.id === c.defaultTrack(m.kind)) ?? null;
+      if (!track) continue;
+      const frame = p.drop.cursor;
+      if (c.dropOnTimeline({ mediaId: m.id, generator: null }, track.id, frame, false)) p.drop.cursor = frame + c.mediaFrames(m);
+    }
+  }
+
+  // ---------------------------------------------------------------- drawer
+
+  function resize(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const x0 = e.clientX;
+    const w0 = drawerW;
+    const max = Math.max(320, Math.min(640, window.innerWidth * 0.45));
+    const mv = (ev: PointerEvent) => (drawerW = Math.max(300, Math.min(max, w0 - (ev.clientX - x0))));
+    const fin = () => {
+      el.removeEventListener("pointermove", mv);
+      el.removeEventListener("pointerup", fin);
+      el.removeEventListener("pointercancel", fin);
+    };
+    el.addEventListener("pointermove", mv);
+    el.addEventListener("pointerup", fin);
+    el.addEventListener("pointercancel", fin);
+  }
+  function resizeKey(e: KeyboardEvent) {
+    if (e.key === "ArrowLeft") drawerW = Math.min(640, drawerW + 20);
+    else if (e.key === "ArrowRight") drawerW = Math.max(300, drawerW - 20);
+    else return;
+    e.preventDefault();
+  }
 </script>
 
 <div class="editor">
-  <header class="topbar">
-    <a class="brand" href="/" title="All cuts">Orb Cut Lite</a>
-    <span class="sep">/</span>
-    <span class="cut-name">{session?.cut?.name ?? ""}</span>
-    {#if session && !session.canEdit && session.synced}<span class="badge">View only</span>{/if}
-    <span class="spacer"></span>
-    <span class="people" aria-label="In this cut now">
-      {#each people as p (p.user.email)}
-        <span class="person" style:--c={p.user.color}><Avatar email={p.user.email} name={p.user.name} picture={p.user.picture} size={24} title="{p.user.name}{p.user.email === session?.me?.email ? ' (you)' : ''}" /></span>
-      {/each}
-    </span>
-    <span class="status" data-status={session?.status ?? "connecting"}><span class="dot"></span>{statusText}</span>
-  </header>
-
   {#if error}
+    <header class="plain"><BrandMark /></header>
     <div class="error-box" role="alert">
       <h2>{error.title}</h2>
-      <p class="muted">{error.detail} <a href="/">Back to your cuts</a></p>
+      <p class="muted">{error.detail}</p>
+      <p><a class="btn sm" href="/">Back to your cuts</a></p>
+    </div>
+  {:else if gone}
+    <header class="plain"><BrandMark /></header>
+    <div class="error-box" role="alert">
+      <h2>{gone.title}</h2>
+      <p class="muted">{gone.detail}</p>
+      <p><a class="btn sm" href="/">Back to your cuts</a></p>
     </div>
   {:else if session?.status === "denied"}
+    <header class="plain"><BrandMark /></header>
     <div class="error-box" role="alert">
       <h2>No access</h2>
-      <p class="muted">{session.saveError} <a href="/">Back to your cuts</a></p>
+      <p class="muted">{session.saveError || "You don't have access to this cut."}</p>
+      <p><a class="btn sm" href="/">Back to your cuts</a></p>
     </div>
   {:else if session && session.synced && session.doc}
-    <div class="bay-host"><EditBay {session} /></div>
+    <EditorBar {session} {ctl} {panel} onpanel={(p) => (panel = p)} onshare={() => (dialog = "share")} onexport={() => (dialog = "export")} />
+    <div class="main" style:--drawer="{panel ? drawerW : 0}px" class:with-drawer={!!panel}>
+      <div class="bay-host"><EditBay {session} chrome={false} {onReady} /></div>
+      {#if panel}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div class="split" role="separator" aria-orientation="vertical" aria-label="Resize the panel" tabindex="0" onpointerdown={resize} onkeydown={resizeKey}></div>
+        <aside class="drawer" data-bay-keys>
+          {#if panel === "agent"}
+            <AgentPanel {session} {ctl} onclose={() => (panel = null)} />
+          {:else}
+            <VersionsPanel {session} {ctl} onclose={() => (panel = null)} />
+          {/if}
+        </aside>
+      {/if}
+    </div>
   {:else}
-    <p class="loading muted">Opening the cut…</p>
+    <header class="plain"><BrandMark /></header>
+    <div class="opening" aria-live="polite">
+      <span class="spinner"></span>
+      <span>{session?.status === "offline" || session?.status === "reconnecting" ? "Waiting for the connection…" : "Opening the cut…"}</span>
+    </div>
   {/if}
 </div>
+
+{#if session && dialog === "share"}<ShareDialog {session} onclose={() => (dialog = null)} />{/if}
+{#if session && dialog === "export"}<ExportDialog {session} {ctl} onclose={() => (dialog = null)} />{/if}
 
 <style>
   .editor {
     height: 100%;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .plain {
+    height: 48px;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .main {
+    min-height: 0;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .main.with-drawer {
+    grid-template-columns: minmax(0, 1fr) 5px var(--drawer);
   }
   .bay-host {
     min-height: 0;
+    min-width: 0;
     display: grid;
   }
-  .sep {
-    color: var(--text-3);
+  .split {
+    position: relative;
+    background: var(--line);
+    cursor: col-resize;
+    z-index: 3;
   }
-  .cut-name {
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 40vw;
+  .split::before {
+    content: "";
+    position: absolute;
+    inset: 0 -3px;
   }
-  .badge {
-    font-size: var(--t-xs);
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--raised-2);
-    color: var(--text-2);
+  .split:hover,
+  .split:focus-visible {
+    background: var(--line-strong);
+    outline: none;
   }
-  .spacer {
-    flex: 1;
+  .drawer {
+    min-height: 0;
+    min-width: 0;
   }
-  .people {
+  .opening {
     display: flex;
-    gap: 4px;
-  }
-  .person {
-    display: inline-grid;
-    border-radius: 50%;
-    box-shadow: 0 0 0 2px var(--c);
-  }
-  .status {
-    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: var(--t-sm);
+    justify-content: center;
+    gap: 10px;
     color: var(--text-2);
-    min-width: 92px;
+    font-size: var(--t-base);
   }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-3);
+  .error-box {
+    align-self: start;
   }
-  .status[data-status="ready"] .dot {
-    background: #5bbe8a;
-  }
-  .status[data-status="offline"] .dot,
-  .status[data-status="denied"] .dot {
-    background: var(--danger);
-  }
-  .loading {
-    padding: 32px;
+  .error-box p + p {
+    margin-top: 14px;
   }
 </style>

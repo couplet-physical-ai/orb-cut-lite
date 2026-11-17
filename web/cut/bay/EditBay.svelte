@@ -25,10 +25,13 @@
   import Toasts from "./Toasts.svelte";
   import Viewer from "./Viewer.svelte";
 
-  let { session }: { session: CutSession } = $props();
+  // Orb Cut Lite: `chrome={false}` hides the bay's own top bar (the host page draws one with the
+  // same actions), `onReady(ctl)` hands the controller to the host page.
+  let { session, chrome = true, onReady }: { session: CutSession; chrome?: boolean; onReady?: (ctl: BayController) => void } = $props();
 
   registerBuiltins();
   const ctl = untrack(() => new BayController(session));
+  untrack(() => onReady?.(ctl));
   // the controller is reachable from the console / QA scripts. Orb Cut Lite: in every build, not only dev (QA scripts, the live two-user check, agents driving the page)
   (globalThis as { __orbCutBay?: BayController }).__orbCutBay = ctl;
 
@@ -112,7 +115,8 @@
       if (app) return; // ⌘1-4, ⌘J, ⌘, belong to the app
       if (isTyping(e.target) || isSliderKey(e.target, e.key)) return;
       const t = e.target as Node | null;
-      const ours = !t || t === document.body || t === document.documentElement || root.contains(t);
+      // Orb Cut Lite: the host page's bar (`data-bay-keys`) counts as the bay for shortcuts
+      const ours = !t || t === document.body || t === document.documentElement || root.contains(t) || !!(t as Element).closest?.("[data-bay-keys]");
       if (!ours) return;
       if (ctl.paletteOpen) return; // the palette's input handles its own keys
       if (ctl.helpOpen && (e.key === "Escape" || e.key === "?")) {
@@ -184,6 +188,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="bay"
+  class:bare={!chrome}
   class:readonly={!ctl.canEdit}
   bind:this={root}
   tabindex="-1"
@@ -192,7 +197,7 @@
   style:--right="{rightW}px"
   style:--tl="{Math.round(tl * 1000) / 10}%"
 >
-  <BayBar {ctl} />
+  {#if chrome}<BayBar {ctl} />{/if}
   <div class="top">
     <aside class="left" aria-label="Media and story">
       <div class="tabs seg" role="group" aria-label="Left panel">
@@ -234,6 +239,9 @@
     overflow: hidden;
     outline: none;
   }
+  .bay.bare {
+    grid-template-rows: minmax(160px, 1fr) 5px minmax(180px, var(--tl));
+  }
   .top {
     min-height: 0;
     display: grid;
@@ -248,6 +256,8 @@
   .left {
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
+    /* Orb Cut Lite: the panes never grow past the column (the bin's tools row did, by 17 px) */
+    grid-template-columns: minmax(0, 1fr);
   }
   .tabs {
     margin: 10px 10px 0;
@@ -258,6 +268,7 @@
   }
   .pane {
     min-height: 0;
+    min-width: 0;
   }
   .split {
     position: relative;

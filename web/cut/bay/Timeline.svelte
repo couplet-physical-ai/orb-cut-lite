@@ -11,6 +11,7 @@
   import TrackHeader from "./TrackHeader.svelte";
   import TrackLane from "./TrackLane.svelte";
   import { fadeDrag, pan } from "./tools";
+  import { playheadTag } from "../../lib/presence";
 
   let { ctl }: { ctl: BayController } = $props();
 
@@ -350,10 +351,38 @@
       ctx.fillRect(s.start * k, OVERVIEW_H - 2, Math.max(1, (s.end - s.start) * k - 1), 2);
     }
     ctx.globalAlpha = 1;
-    ctx.fillStyle = "#ff7212";
+    // Orb Cut Lite: the others' playheads in their colour, then mine in the neutral playhead white
+    for (const p of ctl.presence) {
+      if (p.frame == null) continue;
+      ctx.fillStyle = p.color || "#9aa6b8";
+      ctx.fillRect(Math.round(p.frame * k), 0, 1, OVERVIEW_H);
+    }
+    ctx.fillStyle = "#f4f6f9";
     ctx.fillRect(Math.round(ctl.frame * k), 0, 1, OVERVIEW_H);
   });
   const vpLeft = $derived((ctl.scrollPx / ctl.zoom / overviewTotal) * ctl.laneWidth);
+
+  // Orb Cut Lite: files dragged from the desktop onto the lanes upload and land at the drop point
+  let fileOver = $state<{ x: number } | null>(null);
+  const isFileDrag = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+  function fileDragOver(e: DragEvent) {
+    if (!isFileDrag(e) || !ctl.onFilesDropped || !ctl.canEdit) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    const r = rulerEl?.getBoundingClientRect();
+    fileOver = r ? { x: Math.max(0, e.clientX - r.left) } : null;
+  }
+  function fileDrop(e: DragEvent) {
+    fileOver = null;
+    if (!isFileDrag(e) || !ctl.onFilesDropped || !ctl.canEdit) return;
+    e.preventDefault();
+    const files = [...(e.dataTransfer?.files ?? [])];
+    if (!files.length) return;
+    const hit = ctl.hitTest?.(e.clientX, e.clientY) ?? null;
+    const r = rulerEl?.getBoundingClientRect();
+    const frame = hit ? hit.frame : r ? Math.max(0, Math.round(ctl.xToFrame(e.clientX - r.left))) : ctl.frame;
+    ctl.onFilesDropped(files, { track: hit?.track?.id ?? null, frame });
+  }
   const vpWidth = $derived(Math.max(10, (ctl.laneWidth / ctl.zoom / overviewTotal) * ctl.laneWidth));
 
   function overviewDown(e: PointerEvent) {
@@ -484,6 +513,11 @@
     onwheel={wheel}
     ondblclick={dblclick}
     oncontextmenu={(e) => e.preventDefault()}
+    ondragover={fileDragOver}
+    ondragleave={(e) => {
+      if (!body?.contains(e.relatedTarget as Node | null)) fileOver = null;
+    }}
+    ondrop={fileDrop}
   >
     <div class="corner" style:height="{RULER_H}px">
       {#if tcEditing}
@@ -558,12 +592,15 @@
         {#if p.frame !== null && p.frame !== undefined}
           {@const x = px(p.frame)}
           {#if x > -2 && x < ctl.laneWidth + 2}
-            <div class="peer" style:left="{x}px" style:--pc={p.color || "#9aa6b8"} title="{p.name || p.email} is here">
-              <span class="peer-tag">{(p.name || p.email).split(/[\s@.]/)[0]}</span>
+            <div class="peer" class:agent={p.kind === "agent"} style:left="{x}px" style:--pc={p.color || "#9aa6b8"} title="{p.kind === 'agent' ? 'The agent' : p.name || p.email} is here">
+              <span class="peer-tag">{playheadTag(p)}</span>
             </div>
           {/if}
         {/if}
       {/each}
+      {#if fileOver}
+        <div class="guide drop" style:left="{fileOver.x}px" style:top="{RULER_H}px"><span class="drop-tag">Drop to upload here</span></div>
+      {/if}
       {#if guide !== null && guide !== undefined}
         <div class="guide blade" style:left="{px(guide)}px" style:top="{RULER_H}px"></div>
       {/if}
@@ -926,14 +963,16 @@
     border-left: 1px solid rgba(255, 255, 255, 0.22);
     border-right: 1px solid rgba(255, 255, 255, 0.22);
   }
+  /* Orb Cut Lite: my playhead is a clear neutral white (orange is the logo's) */
   .playhead {
     position: absolute;
     top: 0;
     bottom: 0;
     width: 1px;
     margin-left: -0.5px;
-    background: var(--accent);
-    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.4);
+    background: var(--playhead, #f4f6f9);
+    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.5);
+    z-index: 2;
   }
   .head {
     position: absolute;
@@ -941,27 +980,55 @@
     left: -6px;
     width: 13px;
     height: 15px;
-    background: var(--accent);
+    background: var(--playhead, #f4f6f9);
     clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
   }
+  /* Orb Cut Lite: everyone else's playhead: a thin line in their colour, their initials on the ruler */
   .peer {
     position: absolute;
     top: 0;
     bottom: 0;
-    width: 0;
-    border-left: 1px dashed var(--pc);
-    opacity: 0.85;
+    width: 1px;
+    margin-left: -0.5px;
+    background: var(--pc);
+    opacity: 0.9;
   }
   .peer-tag {
     position: absolute;
-    top: 2px;
-    left: 3px;
+    top: 3px;
+    left: 50%;
+    transform: translateX(-50%);
+    min-width: 18px;
+    height: 15px;
+    padding: 0 4px;
+    display: grid;
+    place-items: center;
     font-size: 9.5px;
     font-weight: 650;
-    padding: 0 4px;
-    border-radius: 3px;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    border-radius: 4px;
     background: var(--pc);
     color: #0f1115;
+    white-space: nowrap;
+  }
+  .peer.agent .peer-tag {
+    border-radius: 8px;
+  }
+  .guide.drop {
+    border-left: 1.5px solid var(--indicate, #7aa2f7);
+    bottom: 0;
+  }
+  .drop-tag {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--indicate, #7aa2f7);
+    color: #0f1115;
+    font-size: 11px;
+    font-weight: 600;
     white-space: nowrap;
   }
   .guide {

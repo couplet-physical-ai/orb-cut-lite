@@ -430,7 +430,7 @@
     top: 0;
     bottom: 0;
     background: rgba(255, 255, 255, 0.16);
-    border-right: 2px solid var(--accent);
+    border-right: 2px solid var(--playhead, #f4f6f9);
   }
   .sr {
     position: absolute;

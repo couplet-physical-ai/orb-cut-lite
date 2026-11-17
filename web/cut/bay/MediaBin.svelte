@@ -193,8 +193,9 @@
                 <span class="nm">{m.name}</span>
                 <span class="sub">
                   <BayIcon name={m.kind === "audio" ? "music" : m.kind === "image" ? "image" : "film"} size={11} />
-                  {f ? durationLabel(f, ctl.fps) : "Still"}
-                  {#if view === "list" && sl}<span class="dl" class:bad={failed}>{" · "}{sl}</span>{/if}
+                  <!-- Orb Cut Lite: while uploading/processing (no length yet) the grid says so instead of a guessed length -->
+                  {#if !m.duration_frames && m.kind !== "image" && sl && view !== "list"}<span class="dl" class:bad={/failed/i.test(sl)}>{sl}</span>{:else}{f ? durationLabel(f, ctl.fps) : "Still"}{/if}
+                  {#if view === "list" && sl}<span class="dl" class:bad={failed || /failed/i.test(sl)}>{" · "}{sl}</span>{/if}
                   {#if n}<span class="used" title="Used {n}× in the cut">{n}×</span>{/if}
                 </span>
               </span>
@@ -214,7 +215,8 @@
         {/each}
       </ul>
     {:else}
-      <p class="none">{ctl.session.media.length ? "No media matches." : "No media in this cut yet."}</p>
+      <!-- Orb Cut Lite: a quiet reason when the list itself is not available; the drop hint for editors -->
+      <p class="none">{ctl.session.media.length ? "No media matches." : (ctl.session.mediaUnavailable ?? (canUpload ? "No media yet. Import files or drop them here." : "No media in this cut yet."))}</p>
     {/if}
 
     {#if ctl.canEdit && generators.length}

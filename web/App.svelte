@@ -1,10 +1,15 @@
 <script lang="ts">
   /** The shell: one route at a time (web/lib/router.svelte.ts). */
+  import AppHeader from "./components/AppHeader.svelte";
   import { router } from "./lib/router.svelte";
   import Editor from "./routes/Editor.svelte";
   import Home from "./routes/Home.svelte";
   import Keys from "./routes/Keys.svelte";
   import Watch from "./routes/Watch.svelte";
+
+  $effect(() => {
+    if (router.route.name === "home") document.title = "Orb Cut Lite";
+  });
 </script>
 
 <svelte:document onclick={router.link} />
@@ -16,14 +21,17 @@
     <Editor id={router.route.id} />
   {/key}
 {:else if router.route.name === "watch"}
-  <Watch rid={router.route.rid} />
+  {#key router.route.rid}
+    <Watch rid={router.route.rid} />
+  {/key}
 {:else if router.route.name === "keys"}
   <Keys />
 {:else}
   <div class="page">
+    <AppHeader />
     <div class="error-box">
       <h2>Nothing here</h2>
-      <p class="muted">No page at <code>{router.route.path}</code>. <a href="/">Go to your cuts</a>.</p>
+      <p class="muted">There's no page at <code>{router.route.path}</code>. <a href="/">Go to your cuts</a>.</p>
     </div>
   </div>
 {/if}

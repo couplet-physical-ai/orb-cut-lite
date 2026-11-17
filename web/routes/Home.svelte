@@ -1,193 +1,359 @@
 <script lang="ts">
-  /** Home: the cuts you can open, and New cut. */
+  /**
+   * Home: your cuts / shared with you / everyone's, as cards (name, length, who is on it, when it
+   * changed), and New cut. Collaborator avatars come from each cut's member list, fetched for the
+   * cards that have more than the owner (the list row only carries the owner and a count).
+   */
   import { onMount } from "svelte";
-  import type { CutScope, CutSummary, Me } from "../../shared/protocol";
-  import Avatar from "../cut/components/Avatar.svelte";
-  import { timeAgo } from "../cut/lib/format";
-  import { api, ApiFailure } from "../lib/api";
-  import { router } from "../lib/router.svelte";
+  import { colorFor, renderUrls, type CutScope, type CutSummary, type Member } from "../../shared/protocol";
+  import AppHeader from "../components/AppHeader.svelte";
+  import NewCutDialog from "../components/NewCutDialog.svelte";
+  import PersonAvatar from "../components/PersonAvatar.svelte";
+  import BayIcon from "../cut/bay/BayIcon.svelte";
+  import { api, ApiFailure, withAs } from "../lib/api";
+  import { ago, clockDuration } from "../lib/format";
+  import { meStore } from "../lib/me.svelte";
 
-  let me = $state<Me | null>(null);
+  const SCOPES: { id: CutScope; label: string; empty: string }[] = [
+    { id: "mine", label: "Your cuts", empty: "You haven't made a cut yet." },
+    { id: "shared", label: "Shared with you", empty: "Nobody has shared a cut with you yet." },
+    { id: "all", label: "Everyone", empty: "There are no cuts yet." },
+  ];
+  const SCOPE_KEY = "ocl.home.scope";
+
+  let scope = $state<CutScope>(readScope());
   let cuts = $state<CutSummary[] | null>(null);
-  let scope = $state<CutScope>("all");
   let error = $state("");
-  let creating = $state(false);
-  let newName = $state("");
   let showNew = $state(false);
-  let nameInput: HTMLInputElement | undefined = $state();
+  let members = $state<Record<string, Member[]>>({});
+  let now = $state(Date.now());
 
+  function readScope(): CutScope {
+    try {
+      const s = localStorage.getItem(SCOPE_KEY);
+      if (s === "mine" || s === "shared" || s === "all") return s;
+    } catch {
+      /* private mode */
+    }
+    return "mine";
+  }
+
+  let seq = 0;
   async function load() {
+    const n = ++seq;
     error = "";
     try {
-      cuts = await api("GET /api/cuts", { query: { scope } });
+      const list = await api("GET /api/cuts", { query: { scope } });
+      if (n !== seq) return;
+      cuts = list;
+      void loadMembers(list);
     } catch (e) {
-      error = e instanceof ApiFailure ? e.detail : String(e);
+      if (n !== seq) return;
+      cuts = cuts ?? [];
+      error = e instanceof ApiFailure ? e.detail : "Couldn't load the cuts. Check your connection.";
     }
   }
 
-  onMount(async () => {
-    try {
-      me = await api("GET /api/me");
-    } catch (e) {
-      error = e instanceof ApiFailure ? e.detail : String(e);
-      return;
-    }
-    await load();
+  /** the member lists of shared cards, four at a time, first 40 cards */
+  async function loadMembers(list: CutSummary[]) {
+    const todo = list.filter((c) => (c.member_count ?? 1) > 1 && !members[c.id]).slice(0, 40);
+    let i = 0;
+    const worker = async () => {
+      while (i < todo.length) {
+        const c = todo[i++];
+        try {
+          const ms = await api("GET /api/cuts/:id/members", { params: { id: c.id } });
+          members = { ...members, [c.id]: ms };
+        } catch {
+          /* the card keeps the owner and the count */
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+  }
+
+  onMount(() => {
+    void meStore.load();
+    void load();
+    const t = setInterval(() => (now = Date.now()), 30_000);
+    const vis = () => document.visibilityState === "visible" && void load();
+    document.addEventListener("visibilitychange", vis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", vis);
+    };
   });
 
   function setScope(s: CutScope) {
+    if (s === scope) return;
     scope = s;
     cuts = null;
+    try {
+      localStorage.setItem(SCOPE_KEY, s);
+    } catch {
+      /* private mode */
+    }
     void load();
   }
 
-  async function create(e: SubmitEvent) {
-    e.preventDefault();
-    const name = newName.trim() || "Untitled cut";
-    creating = true;
-    try {
-      const cut = await api("POST /api/cuts", { body: { name } });
-      router.navigate(`/c/${cut.id}`);
-    } catch (err) {
-      error = err instanceof ApiFailure ? err.detail : String(err);
-    } finally {
-      creating = false;
-    }
+  const scopeInfo = $derived(SCOPES.find((s) => s.id === scope)!);
+
+  function people(c: CutSummary): { email: string; name: string; picture: string | null }[] {
+    const list = members[c.id];
+    if (list?.length) return list;
+    return [c.owner];
   }
 
-  const duration = (c: CutSummary) => {
+  /** the card's picture: the server's poster, else a frame of the cut a little way in */
+  function posterOf(c: CutSummary): string | null {
+    if (c.poster_url) return withAs(c.poster_url);
     if (!c.duration_frames || !c.fps) return null;
-    const s = Math.round(c.duration_frames / c.fps);
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-  };
+    const f = Math.min(c.duration_frames - 1, Math.round(Math.min(c.duration_frames * 0.15, c.fps * 3)));
+    return withAs(`${renderUrls.frame(c.id, Math.max(0, f), 480)}&v=${encodeURIComponent(c.updated_at)}`);
+  }
 
-  $effect(() => {
-    if (showNew) nameInput?.focus();
-  });
+  const ROLE: Record<string, string> = { owner: "Owner", editor: "Can edit", viewer: "Can view" };
 </script>
 
 <div class="page">
-  <header class="topbar">
-    <a class="brand" href="/">Orb Cut Lite</a>
-    <span class="spacer"></span>
-    <a class="muted small" href="/settings/keys">API keys</a>
-    {#if me}<Avatar email={me.email} name={me.name} picture={me.picture} size={26} />{/if}
-  </header>
-
-  <div class="page-inner">
+  <AppHeader />
+  <main class="page-inner">
     <div class="head">
-      <h1>Cuts</h1>
-      <div class="seg" role="group" aria-label="Which cuts">
-        <button aria-pressed={scope === "all"} onclick={() => setScope("all")}>All</button>
-        <button aria-pressed={scope === "mine"} onclick={() => setScope("mine")}>Mine</button>
-        <button aria-pressed={scope === "shared"} onclick={() => setScope("shared")}>Shared with me</button>
-      </div>
+      <h1 class="page-title">Cuts</h1>
       <span class="spacer"></span>
-      <button class="btn primary" onclick={() => (showNew = !showNew)} disabled={!me}>New cut</button>
+      <button class="btn primary" onclick={() => (showNew = true)}><BayIcon name="plus" size={15} />New cut</button>
     </div>
 
-    {#if showNew}
-      <form class="new" onsubmit={create}>
-        <input class="input" bind:this={nameInput} bind:value={newName} placeholder="Name of the cut" aria-label="Name of the new cut" maxlength="200" />
-        <button class="btn primary" type="submit" disabled={creating}>{creating ? "Creating…" : "Create"}</button>
-        <button class="btn ghost" type="button" onclick={() => (showNew = false)}>Cancel</button>
-      </form>
-    {/if}
+    <div class="scopes seg" role="group" aria-label="Which cuts">
+      {#each SCOPES as s (s.id)}
+        <button aria-pressed={scope === s.id} onclick={() => setScope(s.id)}>{s.label}</button>
+      {/each}
+    </div>
 
-    {#if error}
-      <p class="err" role="alert">{error}</p>
-    {/if}
+    {#if error}<p class="note err" role="alert">{error}</p>{/if}
 
-    {#if cuts === null && !error}
-      <p class="muted">Loading…</p>
-    {:else if cuts && !cuts.length}
-      <p class="muted empty">No cuts here yet. Start one with New cut.</p>
-    {:else if cuts}
-      <ul class="list" aria-label="Cuts">
+    {#if cuts === null}
+      <ul class="grid" aria-busy="true" aria-label="Loading cuts">
+        {#each [0, 1, 2, 3] as i (i)}<li class="card skel"><div class="poster"></div><div class="meta"><span class="bar w60"></span><span class="bar w40"></span></div></li>{/each}
+      </ul>
+    {:else if cuts.length === 0 && !error}
+      <div class="empty">
+        <p>{scopeInfo.empty}</p>
+        {#if scope !== "shared"}<button class="btn" onclick={() => (showNew = true)}><BayIcon name="plus" size={14} />New cut</button>{/if}
+      </div>
+    {:else}
+      <ul class="grid" aria-label={scopeInfo.label}>
         {#each cuts as c (c.id)}
-          <li>
-            <a class="row" href="/c/{c.id}">
-              <span class="name">{c.name}</span>
-              <span class="meta muted">
-                {#if duration(c)}<span class="mono">{duration(c)}</span> ·{/if}
-                {c.role === "owner" ? "Yours" : c.owner.name} · edited {timeAgo(Date.parse(c.updated_at))}
-              </span>
-              <span class="role">{c.role === "viewer" ? "Can watch" : c.role === "editor" ? "Can edit" : "Owner"}</span>
-            </a>
+          {@const ppl = people(c)}
+          {@const len = clockDuration(c.duration_frames, c.fps)}
+          <li class="card">
+            <a href="/c/{c.id}" class="hit" aria-label="Open {c.name}"></a>
+            <div class="poster">
+              {#if posterOf(c)}
+                <img src={posterOf(c)} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.display = "none")} />
+              {:else}
+                <span class="lanes" aria-hidden="true"><i style:width="46%"></i><i style:width="28%" style:margin-left="50%"></i><i style:width="70%" style:margin-left="8%"></i></span>
+              {/if}
+              {#if len && c.duration_frames}<span class="len num">{len}</span>{/if}
+            </div>
+            <div class="meta">
+              <div class="row1">
+                <h2 class="name" title={c.name}>{c.name}</h2>
+                {#if c.role !== "owner"}<span class="role">{ROLE[c.role] ?? c.role}</span>{/if}
+              </div>
+              <div class="row2">
+                <span class="stack" aria-label="{ppl.length} {ppl.length === 1 ? 'person' : 'people'}">
+                  {#each ppl.slice(0, 4) as p (p.email)}
+                    <PersonAvatar email={p.email} name={p.name} picture={p.picture} color={colorFor(p.email)} size={22} ring={false} />
+                  {/each}
+                  {#if (c.member_count ?? ppl.length) > Math.min(ppl.length, 4)}<span class="more">+{(c.member_count ?? ppl.length) - Math.min(ppl.length, 4)}</span>{/if}
+                </span>
+                <span class="when" title={new Date(c.updated_at).toLocaleString()}>Edited {ago(c.updated_at, now)}</span>
+              </div>
+            </div>
           </li>
         {/each}
       </ul>
     {/if}
-  </div>
+  </main>
 </div>
 
+{#if showNew}<NewCutDialog onclose={() => (showNew = false)} />{/if}
+
 <style>
-  .small {
-    font-size: var(--t-sm);
-  }
   .head {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 12px;
     margin-bottom: 18px;
   }
-  .head h1 {
-    font-size: var(--t-2xl);
+  .scopes {
+    margin-bottom: 22px;
+    width: max-content;
+    max-width: 100%;
   }
-  .spacer {
-    flex: 1;
-  }
-  .new {
-    display: flex;
-    gap: 8px;
-    margin-bottom: 18px;
-  }
-  .new .input {
-    flex: 1;
-    max-width: 420px;
-  }
-  .err {
-    color: var(--danger);
-    margin-bottom: 12px;
-  }
-  .empty {
-    padding: 32px 0;
-  }
-  .list {
+  .grid {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
-    gap: 2px;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 18px;
   }
-  .row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    align-items: center;
-    gap: 16px;
-    padding: 12px 14px;
+  .card {
+    position: relative;
     border-radius: var(--r-md);
-    text-decoration: none;
-    color: var(--text);
     background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+    overflow: hidden;
+    transition:
+      box-shadow 140ms var(--ease),
+      transform 140ms var(--ease);
   }
-  .row:hover {
-    background: var(--raised);
+  .card:not(.skel):hover {
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+  }
+  .card:has(.hit:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .hit {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border-radius: inherit;
+  }
+  .hit:focus-visible {
+    outline: none;
+  }
+  .poster {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: var(--bg-sunken);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+  }
+  .poster img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  .lanes {
+    width: 64%;
+    display: grid;
+    gap: 6px;
+    opacity: 0.55;
+  }
+  .lanes i {
+    display: block;
+    height: 9px;
+    border-radius: 3px;
+    background: #2b3a57;
+  }
+  .lanes i:nth-child(2) {
+    background: #2a4a3e;
+  }
+  .lanes i:nth-child(3) {
+    background: #2a2f38;
+  }
+  .len {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(8, 9, 12, 0.78);
+    color: var(--text);
+    font-size: var(--t-xs);
+    font-weight: 600;
+  }
+  .meta {
+    display: grid;
+    gap: 10px;
+    padding: 12px 14px 14px;
+  }
+  .row1,
+  .row2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
   .name {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--t-md);
     font-weight: 600;
+    letter-spacing: -0.005em;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .meta {
-    font-size: var(--t-sm);
-    white-space: nowrap;
-  }
   .role {
+    flex: none;
     font-size: var(--t-xs);
     color: var(--text-3);
-    min-width: 64px;
-    text-align: right;
+  }
+  .stack {
+    display: inline-flex;
+    align-items: center;
+  }
+  .stack > :global(.pa) {
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .stack > :global(.pa + .pa) {
+    margin-left: -6px;
+  }
+  .more {
+    margin-left: 6px;
+    font-size: var(--t-xs);
+    color: var(--text-3);
+  }
+  .when {
+    margin-left: auto;
+    font-size: var(--t-xs);
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+  .empty {
+    display: grid;
+    justify-items: start;
+    gap: 12px;
+    padding: 28px 2px;
+    color: var(--text-2);
+  }
+  .skel .poster {
+    background: var(--raised);
+  }
+  .skel .bar {
+    display: block;
+    height: 10px;
+    border-radius: 4px;
+    background: var(--raised-2);
+  }
+  .w60 {
+    width: 60%;
+  }
+  .w40 {
+    width: 40%;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .skel {
+      animation: pulse 1.4s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      50% {
+        opacity: 0.55;
+      }
+    }
+  }
+  @media (max-width: 640px) {
+    .page-inner {
+      padding: 20px 16px 48px;
+    }
   }
 </style>
