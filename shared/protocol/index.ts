@@ -100,6 +100,8 @@ export interface ApiEndpoints {
   "POST /api/cuts/:id/agent/runs": E<CreateAgentRunRequest, AgentRun>;
   "GET /api/cuts/:id/agent/runs": E<never, AgentRun[]>;
   "POST /api/agent/runs/:rid/cancel": E<never, AgentRun>;
+  /** undo everything a finished run changed that nobody has changed since (editor) */
+  "POST /api/agent/runs/:rid/revert": E<never, AgentRun>;
 
   // personal API keys
   "GET /api/keys": E<never, ApiKey[]>;
@@ -150,6 +152,7 @@ export const ENDPOINTS = [
   "POST /api/cuts/:id/agent/runs",
   "GET /api/cuts/:id/agent/runs",
   "POST /api/agent/runs/:rid/cancel",
+  "POST /api/agent/runs/:rid/revert",
   "GET /api/keys",
   "POST /api/keys",
   "DELETE /api/keys/:id",

@@ -14,7 +14,7 @@ import type { AppEnv } from "../auth";
 import { registerStubs } from "./stubs";
 
 /** endpoints of this module that are still 501 (agent-mcp wave: implement and remove) */
-export const AGENT_STUBS: readonly Endpoint[] = ["POST /api/cuts/:id/agent/runs", "GET /api/cuts/:id/agent/runs", "POST /api/agent/runs/:rid/cancel"];
+export const AGENT_STUBS: readonly Endpoint[] = ["POST /api/cuts/:id/agent/runs", "GET /api/cuts/:id/agent/runs", "POST /api/agent/runs/:rid/cancel", "POST /api/agent/runs/:rid/revert"];
 
 export function registerAgentRoutes(app: Hono<AppEnv>): void {
   registerStubs(app, AGENT_STUBS);
