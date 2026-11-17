@@ -1,5 +1,89 @@
 # Orb Cut Lite
 
-Orb Cut Lite is a collaborative, agent-driven video editor in the browser — many people and AI agents edit the same cut frame by frame, live.
+Orb Cut Lite is a video editor in the browser where several people and an AI agent edit the same
+cut at the same time, frame by frame, and see each other's edits land live. It is the Orb Studio
+Cut edit bay (media bin, viewer, multi-track timeline, story lanes, inspector) on a shared live
+timeline, with no simulation behind it.
 
-Full guide coming with the first release.
+- App: <https://orb-cut-lite.apps.exowatt.com> (Exowatt SSO: anyone at Exowatt can sign in)
+- Repo: [Exowatt-Labs/orb-cut-lite](https://github.com/Exowatt-Labs/orb-cut-lite)
+- Docs: <https://orb-cut-lite.docs.exowatt.com>
+
+| Page | What is in it |
+| --- | --- |
+| [User guide](guide.md) | media, editing together, sharing, export, versions, shortcuts |
+| [The agent](agent.md) | what to ask the Orb Agent, how it edits, models, revert, limits |
+| [Connect phi or Claude Code](mcp.md) | personal keys, MCP config, the tools and edit operations |
+| [REST API](api.md) | every endpoint, auth, errors |
+| [Troubleshooting](troubleshooting.md) | the messages you may see and what to do |
+| [Operations](operations.md) | for owners: env vars, services, caches, limits, restarts, logs |
+
+## Start a cut
+
+1. Open <https://orb-cut-lite.apps.exowatt.com>. Home lists cuts as cards (name, length, who is on
+   it, "2 live" when people have it open now, when it was edited) under three tabs: **Your
+   cuts**, **Shared with you**, **Everyone**.
+2. Click **New cut**. Give it a name, a **Frame rate** (30, 24, 25 or 60 fps) and a **Frame size**
+   (1920×1080 landscape HD, 1080×1920 vertical, 3840×2160 landscape 4K), then **Create cut**.
+3. The editor opens at `/c/<cut id>`. A new cut has four empty tracks: V1, V2, Titles and A1.
+4. Add media (drop files on the media bin or the timeline), drag it to the timeline, and edit.
+   Everything saves as you go; the chip next to the cut name says **Saved**.
+5. Click **Share** to add people, **Export** to render an MP4, **Versions** for history and
+   activity, **Agent** to ask the agent for an edit.
+
+Pick the frame rate with care: the editor does not change it later (the agent or MCP `cut_edit`
+can, but only while the cut has no clips). The frame size (16:9, 9:16, 1:1) and the background
+colour can be changed any time in the **Sequence** inspector, shown when nothing is selected.
+
+New cuts start with general access **Anyone at Exowatt can edit**. The owner can change that in
+**Share** (see [Share](guide.md#share)).
+
+## The editor at a glance
+
+One bar across the top: the logo (back to Home), the cut name (click to rename, editors only),
+the save chip (**Saved**, **Saving…**, **Offline**, **Reconnecting…**, **View only**), undo and
+redo, the people in the cut now (click one to jump to their playhead), **Share**, **Export**,
+**Versions**, **Agent**, the command palette and the shortcut list.
+
+Below it is the bay:
+
+- **Media** / **Story** tabs on the left: the media bin (with Title, Lower third, Caption and
+  Solid color generators) and the chapters, scenes and markers.
+- The viewer in the middle, the inspector on the right (clip, generator, scene, chapter, marker
+  or sequence properties, depending on the selection).
+- The timeline at the bottom: tracks, story lanes, everyone's playheads.
+
+**Versions** and **Agent** open a drawer on the right; drag its edge to resize it.
+
+## Relation to Orb Studio
+
+Orb Cut Lite is built from the Orb Studio Cut editor (`Exowatt-ExoDyne/orb`, pinned commit
+`e9a7357`). The edit model, the bay and the renderer are vendored from it, so:
+
+- The timeline is the same `orb-cut/1` JSON document: tracks, clips with integer frame
+  positions, scenes, chapters, markers. Exports are rendered by the same frame-exact renderer.
+- A timeline can move between the two as JSON.
+    - Orb Cut Lite to Orb Studio: `GET /api/cuts/<id>/doc` returns `{doc, version, updated_at}`.
+      `orb cut new NAME --doc FILE` accepts that file as it is. For `orb cut save` into an
+      existing Studio cut, pass `--base` with that cut's current version (the version in the
+      file is Orb Cut Lite's).
+    - Orb Studio to Orb Cut Lite: `orb cut doc CUT -o cut.json` writes `{version, doc}`. Take its
+      `doc` and create a cut with `POST /api/cuts {"name": "...", "doc": ...}`, or replace a
+      timeline with `PUT /api/cuts/<id>/doc {"doc": ..., "summary": "imported from Orb
+      Studio"}` (see [REST API](api.md)).
+- Only the timeline moves, not the media. Clips point at media by id, and each app has its own
+  media ids. Upload the files into the new cut and point the clips at the new ids, or exports
+  will refuse with "The timeline uses media that is not in this cut".
+
+What Orb Studio has that Orb Cut Lite does not:
+
+- Simulations: an orb project's renders as media with their provenance (`orb cut renders`,
+  `orb cut import --from-orb`).
+- Presentations: `orb cut publish`, the present link, and the **Live** controls that move every
+  screen watching to a chapter, pause them or show an overlay.
+- The `orb cut` CLI and its local media cache (`orb cut pull`). Here, media lives on the server and
+  plays from it; scripts use the [REST API](api.md) or [MCP](mcp.md).
+
+What Orb Cut Lite adds: one live timeline that several people and the agent edit at the same
+time, merged field by field, with presence and playheads; the agent inside the cut; and
+server-made edit proxies for frame-accurate scrubbing in the browser.

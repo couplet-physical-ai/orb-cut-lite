@@ -8,3 +8,9 @@ repo_url: https://github.com/Exowatt-Labs/orb-cut-lite
 
 nav:
   - Home: index.md
+  - User guide: guide.md
+  - The agent: agent.md
+  - Connect phi or Claude Code: mcp.md
+  - REST API: api.md
+  - Troubleshooting: troubleshooting.md
+  - Operations: operations.md
