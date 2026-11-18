@@ -31,7 +31,7 @@ static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 /// one line to stderr and to ~/Library/Logs/com.exowatt.orbcutlite/desktop.log (never secrets)
 pub fn log(msg: &str) {
-    let line = format!("{} {msg}", timestamp());
+    let line = format!("{} {msg}", log_time());
     eprintln!("[ocl-desktop] {line}");
     if let Some(m) = LOG_FILE.get() {
         if let Some(f) = m.lock().unwrap().as_mut() {
@@ -40,7 +40,8 @@ pub fn log(msg: &str) {
     }
 }
 
-fn timestamp() -> String {
+/// HH:MM:SSZ (UTC), the log's clock
+pub fn log_time() -> String {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}Z", (s / 3600) % 24, (s / 60) % 60, s % 60)
@@ -89,6 +90,13 @@ fn open_in_browser(url: &str) -> Result<(), String> {
 
 impl<R: Runtime> server::Host for TauriHost<R> {
     fn open_url(&self, url: &str) -> Result<(), String> {
+        // debug harness: the test plays the browser (reads <dir>/opened-urls) instead of Safari
+        #[cfg(debug_assertions)]
+        if let Some(d) = debug_dir() {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("opened-urls")).map_err(|e| e.to_string())?;
+            return writeln!(f, "{url}").map_err(|e| e.to_string());
+        }
         open_in_browser(url)
     }
 
@@ -340,6 +348,36 @@ fn startup_error<R: Runtime>(app: &AppHandle<R>, msg: &str) {
         .build();
 }
 
+/// debug builds: OCL_DESKTOP_DEBUG_DIR switches the test harness on (`server::debug`); release
+/// builds never read it
+#[cfg(debug_assertions)]
+fn debug_dir() -> Option<PathBuf> {
+    std::env::var_os("OCL_DESKTOP_DEBUG_DIR").map(PathBuf::from)
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_dir() -> Option<PathBuf> {
+    None
+}
+
+/// debug builds: run `<dir>/eval.js` in the main window whenever it appears (then delete it)
+#[cfg(debug_assertions)]
+fn debug_eval_loop<R: Runtime>(app: AppHandle<R>, dir: PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let path = dir.join("eval.js");
+        let Ok(js) = std::fs::read_to_string(&path) else { continue };
+        let _ = std::fs::remove_file(&path);
+        match app.get_webview_window("main") {
+            Some(w) => {
+                log(&format!("debug: eval {} bytes in the main window", js.len()));
+                let _ = w.eval(&js);
+            }
+            None => log("debug: no main window for eval.js"),
+        }
+    });
+}
+
 pub fn run() {
     tauri::Builder::default()
         .menu(build_menu)
@@ -365,6 +403,7 @@ pub fn run() {
                 cache_max_bytes: settings::cache_max_bytes(&s),
                 app_version: app.package_info().version.to_string(),
                 credentials: creds,
+                debug_dir: debug_dir(),
             };
             log(&format!("Orb Cut Lite {} starting: server {server_url}, web {}", cfg.app_version, cfg.web_dir.display()));
             let host = Arc::new(TauriHost { app: handle.clone(), origin: OnceLock::new() });
@@ -375,6 +414,10 @@ pub fn run() {
                     let url: Url = srv.launch_url().parse()?;
                     app.manage(srv.state.clone());
                     open_window(&handle, "main", url, origin, downloads_dir, None)?;
+                    #[cfg(debug_assertions)]
+                    if let Some(d) = debug_dir() {
+                        debug_eval_loop(handle.clone(), d);
+                    }
                 }
                 Err(e) => startup_error(&handle, &format!("The local server could not start: {e}")),
             }

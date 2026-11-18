@@ -25,6 +25,8 @@
 //! Same-user code (it could read the 0600 key file anyway) is outside this model.
 
 pub mod cache;
+#[cfg(debug_assertions)]
+pub mod debug;
 pub mod downloads;
 pub mod pages;
 pub mod proxy;
@@ -89,6 +91,9 @@ pub struct Config {
     pub app_version: String,
     /// stored (or debug) credentials for `server`
     pub credentials: Option<Credentials>,
+    /// debug builds only (OCL_DESKTOP_DEBUG_DIR): the test harness's folder (`server::debug`);
+    /// always None in release builds
+    pub debug_dir: Option<PathBuf>,
 }
 
 pub struct State {
@@ -101,6 +106,9 @@ pub struct State {
     pub cookie_name: String,
     session: String,
     launch_token: Mutex<Option<String>>,
+    /// debug builds with a debug dir: a one-time launch token for a test browser (`server::debug`)
+    #[cfg(debug_assertions)]
+    pub(crate) debug_launch_token: Mutex<Option<String>>,
     pub creds: RwLock<Option<Credentials>>,
     pub signin: Mutex<signin::SigninState>,
     pub upstream: proxy::Upstream,
@@ -186,6 +194,8 @@ pub async fn start(cfg: Config, host: Arc<dyn Host>) -> std::io::Result<Loopback
         cookie_name: format!("ocl_desktop_{port}"),
         session: random_token(32),
         launch_token: Mutex::new(Some(random_token(32))),
+        #[cfg(debug_assertions)]
+        debug_launch_token: Mutex::new(None),
         creds: RwLock::new(creds.clone()),
         signin: Mutex::new(signin::SigninState::default()),
         upstream,
@@ -225,6 +235,8 @@ pub async fn start(cfg: Config, host: Arc<dyn Host>) -> std::io::Result<Loopback
         }
     });
     crate::log(&format!("loopback server on 127.0.0.1:{port} for {}", state.cfg.server));
+    #[cfg(debug_assertions)]
+    debug::start(&state);
     Ok(LoopbackServer { state })
 }
 
@@ -386,6 +398,8 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Response<Body> {
         (Method::POST, "/desktop/signout") => return signin::signout(&st, req).await,
         (Method::POST, "/desktop/open") => return open_external(&st, req).await,
         (Method::POST, "/desktop/downloads") => return downloads::start(&st, req).await,
+        #[cfg(debug_assertions)]
+        (Method::POST, "/desktop/debug/report") => return debug::report(&st, req).await,
         _ => {}
     }
     if let Some(rest) = path.strip_prefix("/desktop/downloads/") {
@@ -427,6 +441,8 @@ fn launch(st: &State, req: &Request<Incoming>) -> Response<Body> {
             _ => false,
         }
     };
+    #[cfg(debug_assertions)]
+    let ok = ok || debug::take_launch_token(st, &given);
     if !ok {
         // a reload of the launch URL from the webview that already has the cookie
         if has_session(req, st) {

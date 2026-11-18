@@ -258,6 +258,7 @@ async fn setup(signed_in: bool) -> T {
         cache_max_bytes: 10 * 1024 * 1024,
         app_version: "0.0.0-test".into(),
         credentials: creds,
+        debug_dir: None,
     };
     let host = Arc::new(TestHost::default());
     *host.fake.lock().unwrap() = Some(fake.clone());
