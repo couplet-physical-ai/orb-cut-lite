@@ -26,7 +26,7 @@
     "docs:gen": "tsx scripts/gen-docs.ts",
     "desktop:build": "npm run build && tauri build --target aarch64-apple-darwin --bundles app",
     "desktop:dev": "npm run build && cargo run --manifest-path desktop/Cargo.toml",
-    "desktop:test": "cargo test --manifest-path desktop/Cargo.toml -j 6 && cargo clippy --manifest-path desktop/Cargo.toml --all-targets -j 6 -- -D warnings",
+    "desktop:test": "cargo fmt --manifest-path desktop/Cargo.toml --check && cargo test --manifest-path desktop/Cargo.toml -j 6 && cargo clippy --manifest-path desktop/Cargo.toml --all-targets -j 6 -- -D warnings",
     "release:mac": "bash scripts/release-mac.sh"
   },
   "dependencies": {

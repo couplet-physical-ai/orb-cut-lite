@@ -226,7 +226,10 @@ mod tests {
 
     #[test]
     fn server_precedence() {
-        let s = Settings { server: Some("https://b.example.com".into()), cache_max_gb: None };
+        let s = Settings {
+            server: Some("https://b.example.com".into()),
+            cache_max_gb: None,
+        };
         assert_eq!(server_from(Some("https://a.example.com".into()), &s), "https://a.example.com");
         assert_eq!(server_from(None, &s), "https://b.example.com");
         assert_eq!(server_from(Some("garbage".into()), &Settings::default()), DEFAULT_SERVER);

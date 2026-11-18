@@ -44,7 +44,10 @@ fn fresp(status: u16, body: impl Into<Bytes>, ct: &str) -> Response<Body> {
 
 async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body> {
     let path = req.uri().path().to_string();
-    f.seen.lock().unwrap().push((req.method().to_string(), req.uri().to_string(), req.headers().clone()));
+    f.seen
+        .lock()
+        .unwrap()
+        .push((req.method().to_string(), req.uri().to_string(), req.headers().clone()));
     let authed = |key: &str| req.headers().get("authorization").map(|v| v == &format!("Bearer {key}")[..]).unwrap_or(false);
     let good = (authed(KEY) || authed(NEW_KEY)) && !f.key_revoked.load(Ordering::SeqCst);
     if path == "/api/desktop/exchange" {
@@ -60,7 +63,11 @@ async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body>
             None => false,
         };
         if !ok {
-            return fresp(400, r#"{"detail":"This sign-in code is not valid any more.","code":"invalid_code"}"#, "application/json");
+            return fresp(
+                400,
+                r#"{"detail":"This sign-in code is not valid any more.","code":"invalid_code"}"#,
+                "application/json",
+            );
         }
         let out = json!({"secret": NEW_KEY, "email": "new@exowatt.com", "name": "New Person", "key": {"id": "k-1", "name": "Orb Cut Lite for Mac (Test Mac)"}});
         return fresp(201, out.to_string(), "application/json");
@@ -68,7 +75,8 @@ async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body>
     if path == "/collab" {
         // the platform edge: no Bearer past SSO here
         let mut r = fresp(302, "", "text/plain");
-        r.headers_mut().insert(header::LOCATION, HeaderValue::from_static("https://auth.apps.exowatt.com/oauth2/start?rd=x"));
+        r.headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static("https://auth.apps.exowatt.com/oauth2/start?rd=x"));
         return r;
     }
     if !good {
@@ -80,10 +88,13 @@ async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body>
         tokio::spawn(async move {
             if let Ok(io) = up.await {
                 use futures_util::{SinkExt, StreamExt};
-                let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(TokioIo::new(io), tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
+                let mut ws =
+                    tokio_tungstenite::WebSocketStream::from_raw_socket(TokioIo::new(io), tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
                 while let Some(Ok(m)) = ws.next().await {
                     if m.is_text() {
-                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::text(format!("echo:{}", m.to_text().unwrap()))).await;
+                        let _ = ws
+                            .send(tokio_tungstenite::tungstenite::Message::text(format!("echo:{}", m.to_text().unwrap())))
+                            .await;
                     }
                 }
             }
@@ -97,7 +108,11 @@ async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body>
         return r;
     }
     match (req.method().clone(), path.as_str()) {
-        (Method::GET, "/api/me") => fresp(200, r#"{"email":"farce@exowatt.com","name":"Felipe","auth":"key","dev":false}"#, "application/json"),
+        (Method::GET, "/api/me") => fresp(
+            200,
+            r#"{"email":"farce@exowatt.com","name":"Felipe","auth":"key","dev":false}"#,
+            "application/json",
+        ),
         (Method::GET, "/api/echo") => {
             let h: serde_json::Map<String, Value> = req.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or("")))).collect();
             let mut r = fresp(200, Value::Object(h).to_string(), "application/json");
@@ -107,7 +122,8 @@ async fn fake_handle(f: Arc<Fake>, mut req: Request<Incoming>) -> Response<Body>
         }
         (Method::GET, "/api/sso") => {
             let mut r = fresp(302, "", "text/plain");
-            r.headers_mut().insert(header::LOCATION, HeaderValue::from_static("https://auth.apps.exowatt.com/oauth2/start?rd=x"));
+            r.headers_mut()
+                .insert(header::LOCATION, HeaderValue::from_static("https://auth.apps.exowatt.com/oauth2/start?rd=x"));
             r
         }
         (Method::DELETE, "/api/keys/self") => {
@@ -264,7 +280,16 @@ async fn setup(signed_in: bool) -> T {
     *host.fake.lock().unwrap() = Some(fake.clone());
     let srv = start(cfg, host.clone()).await.unwrap();
     let client = Client::builder(TokioExecutor::new()).build_http();
-    let mut t = T { srv, fake, host, _dir: dir, data_dir, downloads, cookie: String::new(), client };
+    let mut t = T {
+        srv,
+        fake,
+        host,
+        _dir: dir,
+        data_dir,
+        downloads,
+        cookie: String::new(),
+        client,
+    };
     // the webview's first request
     let launch = t.srv.launch_url();
     let pq = launch.split_once(&t.srv.state.origin).unwrap().1.to_string();
@@ -323,7 +348,14 @@ impl T {
     }
 
     fn upstream_saw(&self, path: &str) -> Vec<HeaderMap> {
-        self.fake.seen.lock().unwrap().iter().filter(|(_, u, _)| u.split('?').next() == Some(path)).map(|(_, _, h)| h.clone()).collect()
+        self.fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, u, _)| u.split('?').next() == Some(path))
+            .map(|(_, _, h)| h.clone())
+            .collect()
     }
 }
 
@@ -343,13 +375,20 @@ async fn eventually(mut f: impl FnMut() -> bool) {
 async fn refuses_a_wrong_host_header() {
     let t = setup(true).await;
     let port = t.srv.port();
-    for host in [format!("localhost:{port}"), format!("evil.example:{port}"), "127.0.0.1".to_string(), format!("127.0.0.1:{}", port + 1)] {
+    for host in [
+        format!("localhost:{port}"),
+        format!("evil.example:{port}"),
+        "127.0.0.1".to_string(),
+        format!("127.0.0.1:{}", port + 1),
+    ] {
         let a = t.get_with("/api/me", &[("host", &host)], true).await;
         assert_eq!(a.status, StatusCode::MISDIRECTED_REQUEST, "{host}");
         assert_eq!(a.json()["code"], "bad_host");
     }
     // the callback and the launch URL check the Host too
-    let a = t.get_with("/auth/callback?code=x&state=y", &[("host", &format!("evil.example:{port}"))], false).await;
+    let a = t
+        .get_with("/auth/callback?code=x&state=y", &[("host", &format!("evil.example:{port}"))], false)
+        .await;
     assert_eq!(a.status, StatusCode::MISDIRECTED_REQUEST);
     assert!(t.upstream_saw("/api/me").is_empty(), "nothing reached the server");
 }
@@ -357,7 +396,16 @@ async fn refuses_a_wrong_host_header() {
 #[tokio::test]
 async fn refuses_requests_without_the_session_cookie() {
     let t = setup(true).await;
-    for p in ["/api/me", "/desktop.json", "/", "/c/abc", "/assets/app-123.js", "/collab", "/mcp", "/transfer/download/x/y"] {
+    for p in [
+        "/api/me",
+        "/desktop.json",
+        "/",
+        "/c/abc",
+        "/assets/app-123.js",
+        "/collab",
+        "/mcp",
+        "/transfer/download/x/y",
+    ] {
         let a = t.get_with(p, &[], false).await;
         assert_eq!(a.status, StatusCode::FORBIDDEN, "{p}");
         assert_eq!(a.json()["code"], "no_session", "{p}");
@@ -437,7 +485,13 @@ async fn proxies_with_the_key_and_nothing_from_the_browser() {
     let a = t
         .get_with(
             "/api/echo?x=1",
-            &[("origin", &origin), ("authorization", "Bearer forged"), ("x-dev-user", "mallory@exowatt.com"), ("x-auth-request-email", "mallory@exowatt.com"), ("referer", "http://127.0.0.1/")],
+            &[
+                ("origin", &origin),
+                ("authorization", "Bearer forged"),
+                ("x-dev-user", "mallory@exowatt.com"),
+                ("x-auth-request-email", "mallory@exowatt.com"),
+                ("referer", "http://127.0.0.1/"),
+            ],
             true,
         )
         .await;
@@ -514,7 +568,11 @@ async fn media_fills_the_disk_cache_then_plays_from_it() {
     assert_eq!(a.body.len(), all.len());
     assert_eq!(t.fake.media_gets.load(Ordering::SeqCst), gets, "hits read no media bytes from the server");
     // the access check went upstream once (one byte), as the account
-    let checks = t.upstream_saw(&p).iter().filter(|h| h.get("range").map(|v| v == "bytes=0-0").unwrap_or(false)).count();
+    let checks = t
+        .upstream_saw(&p)
+        .iter()
+        .filter(|h| h.get("range").map(|v| v == "bytes=0-0").unwrap_or(false))
+        .count();
     assert!(checks <= 1, "re-checked at most once a minute");
 }
 
@@ -538,7 +596,8 @@ async fn ws_connect(t: &T, path: &str, headers: &[(&str, &str)]) -> Option<tokio
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut req = format!("ws://127.0.0.1:{}{path}", t.srv.port()).into_client_request().unwrap();
     for (k, v) in headers {
-        req.headers_mut().insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        req.headers_mut()
+            .insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
     }
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", t.srv.port())).await.unwrap();
     tokio_tungstenite::client_async(req, tcp).await.ok().map(|(ws, _)| ws)
@@ -550,7 +609,9 @@ async fn the_collab_socket_is_tunnelled_to_api_collab_with_the_key() {
     let t = setup(true).await;
     let origin = t.srv.state.origin.clone();
     let cookie = t.cookie.clone();
-    let mut ws = ws_connect(&t, "/collab?doc=x", &[("cookie", &cookie), ("origin", &origin)]).await.expect("upgrade");
+    let mut ws = ws_connect(&t, "/collab?doc=x", &[("cookie", &cookie), ("origin", &origin)])
+        .await
+        .expect("upgrade");
     ws.send(tokio_tungstenite::tungstenite::Message::text("hello")).await.unwrap();
     let m = ws.next().await.unwrap().unwrap();
     assert_eq!(m.to_text().unwrap(), "echo:hello");
@@ -560,7 +621,9 @@ async fn the_collab_socket_is_tunnelled_to_api_collab_with_the_key() {
     assert!(saw[0].get("cookie").is_none() && saw[0].get("origin").is_none());
     // no cookie, or a foreign page: refused before anything goes upstream
     assert!(ws_connect(&t, "/collab", &[("origin", &origin)]).await.is_none());
-    assert!(ws_connect(&t, "/collab", &[("cookie", &cookie), ("origin", "https://evil.example")]).await.is_none());
+    assert!(ws_connect(&t, "/collab", &[("cookie", &cookie), ("origin", "https://evil.example")])
+        .await
+        .is_none());
     assert_eq!(t.upstream_saw("/api/collab").len(), 1);
 }
 
@@ -582,11 +645,23 @@ async fn browser_sign_in_end_to_end() {
     let code = "C".repeat(43);
     // a callback with another state (a page trying to sign the app in as someone else): refused,
     // and the real sign-in stays pending
-    let a = t.get_with(&format!("/auth/callback?code={code}&state=wrongwrongwrongwrong"), &[("sec-fetch-site", "cross-site")], false).await;
+    let a = t
+        .get_with(
+            &format!("/auth/callback?code={code}&state=wrongwrongwrongwrong"),
+            &[("sec-fetch-site", "cross-site")],
+            false,
+        )
+        .await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST);
     assert!(t.upstream_saw("/api/desktop/exchange").is_empty());
     // the browser comes back (no cookie: it is the system browser)
-    let a = t.get_with(&format!("/auth/callback?code={code}&state={}", q["state"]), &[("sec-fetch-site", "cross-site")], false).await;
+    let a = t
+        .get_with(
+            &format!("/auth/callback?code={code}&state={}", q["state"]),
+            &[("sec-fetch-site", "cross-site")],
+            false,
+        )
+        .await;
     assert_eq!(a.status, StatusCode::OK, "{}", String::from_utf8_lossy(&a.body));
     assert!(String::from_utf8_lossy(&a.body).contains("Signed in as New Person"));
     assert!(!String::from_utf8_lossy(&a.body).contains(NEW_KEY));
@@ -647,7 +722,9 @@ async fn a_key_revoked_elsewhere_signs_the_app_out() {
 #[tokio::test]
 async fn downloads_land_in_downloads_and_reveal() {
     let t = setup(true).await;
-    let a = t.post("/desktop/downloads", &json!({"url": "https://evil.example/x", "name": "x.mp4"}).to_string()).await;
+    let a = t
+        .post("/desktop/downloads", &json!({"url": "https://evil.example/x", "name": "x.mp4"}).to_string())
+        .await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST);
     let body = json!({"url": format!("/api/renders/{MID}/content"), "name": "../My cut.mp4"}).to_string();
     let a = t.post("/desktop/downloads", &body).await;

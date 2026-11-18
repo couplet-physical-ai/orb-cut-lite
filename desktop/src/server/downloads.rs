@@ -86,7 +86,10 @@ pub fn download_path_allowed(url: &str) -> bool {
         && !url.contains("..")
         && !url.contains('\\')
         && !url.contains("//")
-        && url.parse::<hyper::Uri>().map(|u| u.scheme().is_none() && u.authority().is_none()).unwrap_or(false)
+        && url
+            .parse::<hyper::Uri>()
+            .map(|u| u.scheme().is_none() && u.authority().is_none())
+            .unwrap_or(false)
 }
 
 /// `POST /desktop/downloads {url, name}` -> 201 {id}
@@ -97,7 +100,11 @@ pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     };
     let url = body.get("url").and_then(Value::as_str).unwrap_or("").to_string();
     if !download_path_allowed(&url) {
-        return error(StatusCode::BAD_REQUEST, "bad_request", "Only exports and media of this server can be downloaded.");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Only exports and media of this server can be downloaded.",
+        );
     }
     let Some(creds) = st.credentials() else {
         return error(StatusCode::UNAUTHORIZED, "signed_out", "Orb Cut Lite for Mac is signed out.");
@@ -107,13 +114,28 @@ pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     let _ = std::fs::create_dir_all(&dir);
     let (path, file) = match create_unique(&dir, &name) {
         Ok(x) => x,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "download_failed", &format!("Could not create the file in Downloads: {e}")),
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "download_failed",
+                &format!("Could not create the file in Downloads: {e}"),
+            )
+        }
     };
     let id = random_token(12);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&name).to_string();
     st.downloads.items.lock().unwrap().insert(
         id.clone(),
-        Download { id: id.clone(), name: name.clone(), file_name, path: path.clone(), state: "running", received: 0, total: None, error: None },
+        Download {
+            id: id.clone(),
+            name: name.clone(),
+            file_name,
+            path: path.clone(),
+            state: "running",
+            received: 0,
+            total: None,
+            error: None,
+        },
     );
     let st2 = st.clone();
     let id2 = id.clone();
@@ -145,7 +167,11 @@ async fn run(st: &Arc<State>, id: &str, url: &str, creds: &crate::settings::Cred
         }
         return Err(format!("The server answered {}.", resp.status()));
     }
-    let total = resp.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let total = resp
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
     st.downloads.update(id, |d| d.total = total);
     let mut body = resp.into_body();
     let mut got: u64 = 0;
@@ -196,7 +222,11 @@ pub async fn route(st: &Arc<State>, method: &Method, rest: &str, _req: Request<I
                     *r.status_mut() = StatusCode::NO_CONTENT;
                     r
                 }
-                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "reveal_failed", &format!("Could not show the file in Finder: {e}")),
+                Err(e) => error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "reveal_failed",
+                    &format!("Could not show the file in Finder: {e}"),
+                ),
             }
         }
         _ => error(StatusCode::NOT_FOUND, "not_found", "Not found."),

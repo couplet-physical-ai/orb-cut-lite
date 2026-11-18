@@ -230,7 +230,11 @@ pub async fn start(cfg: Config, host: Arc<dyn Host>) -> std::io::Result<Loopback
                     let st = st.clone();
                     async move { Ok::<_, Infallible>(handle(st, req).await) }
                 });
-                let _ = http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), svc).with_upgrades().await;
+                let _ = http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .with_upgrades()
+                    .await;
             });
         }
     });
@@ -245,7 +249,8 @@ pub async fn start(cfg: Config, host: Arc<dyn Host>) -> std::io::Result<Loopback
 pub fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
     let mut r = Response::new(full(v.to_string()));
     *r.status_mut() = status;
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
@@ -308,7 +313,10 @@ fn cross_site_reason(req: &Request<Incoming>, st: &State) -> Option<String> {
     }
     if let Some(origin) = req.headers().get(header::ORIGIN) {
         if origin.as_bytes() != st.origin.as_bytes() {
-            return Some(format!("origin {}", String::from_utf8_lossy(origin.as_bytes()).chars().take(100).collect::<String>()));
+            return Some(format!(
+                "origin {}",
+                String::from_utf8_lossy(origin.as_bytes()).chars().take(100).collect::<String>()
+            ));
         }
     }
     None
@@ -339,7 +347,11 @@ fn is_json(req: &Request<Incoming>) -> bool {
 /// read a small JSON body (the /desktop/* POSTs); the error is the answer to send
 pub async fn read_json(req: Request<Incoming>) -> Result<Value, Box<Response<Body>>> {
     if !is_json(&req) {
-        return Err(Box::new(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Send JSON with content-type: application/json.")));
+        return Err(Box::new(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Send JSON with content-type: application/json.",
+        )));
     }
     let limited = http_body_util::Limited::new(req.into_body(), 64 * 1024);
     let bytes = match limited.collect().await {
@@ -390,7 +402,11 @@ async fn route(st: Arc<State>, req: Request<Incoming>) -> Response<Body> {
     match (method.clone(), path.as_str()) {
         (Method::GET, "/desktop.json") => return info(&st),
         (Method::GET, "/desktop/signin") => {
-            return if st.signed_in() { redirect("/") } else { html(StatusCode::OK, pages::signin_page(&st)) };
+            return if st.signed_in() {
+                redirect("/")
+            } else {
+                html(StatusCode::OK, pages::signin_page(&st))
+            };
         }
         (Method::POST, "/desktop/signin/start") => return signin::start(&st, req).await,
         (Method::POST, "/desktop/signin/cancel") => return signin::cancel(&st, req).await,
@@ -453,7 +469,8 @@ fn launch(st: &State, req: &Request<Incoming>) -> Response<Body> {
     }
     let mut r = redirect(if st.signed_in() { "/" } else { "/desktop/signin" });
     let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", st.cookie_name, st.session);
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).expect("cookie is ascii"));
+    r.headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).expect("cookie is ascii"));
     r
 }
 

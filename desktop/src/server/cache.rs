@@ -85,7 +85,8 @@ pub fn cacheable(uri: &Uri) -> bool {
 
 fn is_uuid(s: &str) -> bool {
     s.len() == 36
-        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+        && s.char_indices()
+            .all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 pub fn cache_key(server: &str, account: &str, path: &str) -> String {
@@ -116,7 +117,11 @@ pub fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, Uns
         return Ok(Some((size.saturating_sub(n), size - 1)));
     }
     let start: u64 = a.parse().map_err(|_| Unsatisfiable)?;
-    let end: u64 = if b.is_empty() { size - 1 } else { b.parse::<u64>().map_err(|_| Unsatisfiable)?.min(size - 1) };
+    let end: u64 = if b.is_empty() {
+        size - 1
+    } else {
+        b.parse::<u64>().map_err(|_| Unsatisfiable)?.min(size - 1)
+    };
     if start >= size || start > end {
         return Err(Unsatisfiable);
     }
@@ -147,7 +152,14 @@ impl MediaCache {
                 match (meta, md) {
                     (Some(m), Some(md)) if md.len() == m.size => {
                         let last_used = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        entries.insert(key.to_string(), Entry { meta: m, last_used, touched: Instant::now() });
+                        entries.insert(
+                            key.to_string(),
+                            Entry {
+                                meta: m,
+                                last_used,
+                                touched: Instant::now(),
+                            },
+                        );
                     }
                     _ => {
                         let _ = std::fs::remove_file(&p);
@@ -167,7 +179,12 @@ impl MediaCache {
                 }
             }
         }
-        let cache = MediaCache { dir, max_bytes, inner: Mutex::new(Inner { entries, ..Default::default() }), slots: Arc::new(Semaphore::new(FILLS_AT_ONCE)) };
+        let cache = MediaCache {
+            dir,
+            max_bytes,
+            inner: Mutex::new(Inner { entries, ..Default::default() }),
+            slots: Arc::new(Semaphore::new(FILLS_AT_ONCE)),
+        };
         cache.evict_over_cap(None);
         cache
     }
@@ -229,7 +246,11 @@ impl MediaCache {
     pub fn purge_account(&self, server: &str, account: &str) {
         let keys: Vec<String> = {
             let g = self.inner.lock().unwrap();
-            g.entries.iter().filter(|(_, e)| e.meta.server == server && e.meta.account == account).map(|(k, _)| k.clone()).collect()
+            g.entries
+                .iter()
+                .filter(|(_, e)| e.meta.server == server && e.meta.account == account)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for k in keys {
             self.evict(&k);
@@ -276,7 +297,14 @@ impl MediaCache {
         std::fs::rename(self.part(key), self.bin(key))?;
         {
             let mut g = self.inner.lock().unwrap();
-            g.entries.insert(key.to_string(), Entry { meta, last_used: SystemTime::now(), touched: Instant::now() });
+            g.entries.insert(
+                key.to_string(),
+                Entry {
+                    meta,
+                    last_used: SystemTime::now(),
+                    touched: Instant::now(),
+                },
+            );
             g.verified.insert(key.to_string(), Instant::now());
         }
         self.evict_over_cap(Some(key));
@@ -371,7 +399,8 @@ impl MediaCache {
             Err(Unsatisfiable) => {
                 let mut resp = Response::new(super::empty());
                 *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                resp.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap());
+                resp.headers_mut()
+                    .insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap());
                 resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 return Ok(resp);
             }
@@ -408,7 +437,11 @@ impl MediaCache {
         if let Some(v) = &meta.etag {
             set(h, header::ETAG, v);
         }
-        set(h, header::CACHE_CONTROL, meta.cache_control.as_deref().unwrap_or("private, max-age=31536000, immutable"));
+        set(
+            h,
+            header::CACHE_CONTROL,
+            meta.cache_control.as_deref().unwrap_or("private, max-age=31536000, immutable"),
+        );
         if let Some(v) = &meta.content_disposition {
             set(h, header::CONTENT_DISPOSITION, v);
         }
@@ -446,15 +479,27 @@ async fn verify(st: &Arc<State>, key: &str, meta: &Meta, creds: &Credentials) ->
     let mut req = Request::new(super::empty());
     *req.uri_mut() = st.upstream.uri(&meta.path);
     let h = req.headers_mut();
-    h.insert(header::HOST, HeaderValue::from_str(&st.upstream.authority).unwrap_or(HeaderValue::from_static("localhost")));
+    h.insert(
+        header::HOST,
+        HeaderValue::from_str(&st.upstream.authority).unwrap_or(HeaderValue::from_static("localhost")),
+    );
     h.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
     h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    h.insert(header::USER_AGENT, HeaderValue::from_str(&super::proxy::user_agent()).unwrap_or(HeaderValue::from_static("orb-cut-lite-desktop")));
+    h.insert(
+        header::USER_AGENT,
+        HeaderValue::from_str(&super::proxy::user_agent()).unwrap_or(HeaderValue::from_static("orb-cut-lite-desktop")),
+    );
     super::proxy::apply_auth(h, creds);
     let answer = tokio::time::timeout(Duration::from_secs(10), st.upstream.send(req)).await;
     let resp = match answer {
         Ok(Ok(r)) => r,
-        _ => return if st.cache.verified_within(key, OFFLINE_GRACE) { Verdict::Serve } else { Verdict::Unreachable },
+        _ => {
+            return if st.cache.verified_within(key, OFFLINE_GRACE) {
+                Verdict::Serve
+            } else {
+                Verdict::Unreachable
+            }
+        }
     };
     let status = resp.status();
     let header = |n: header::HeaderName| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -462,7 +507,11 @@ async fn verify(st: &Arc<State>, key: &str, meta: &Meta, creds: &Credentials) ->
         StatusCode::PARTIAL_CONTENT => header(header::CONTENT_RANGE).and_then(|v| v.rsplit('/').next().and_then(|t| t.parse::<u64>().ok())),
         StatusCode::OK => header(header::CONTENT_LENGTH).and_then(|v| v.parse::<u64>().ok()),
         s if s.is_server_error() => {
-            return if st.cache.verified_within(key, OFFLINE_GRACE) { Verdict::Serve } else { Verdict::Unreachable };
+            return if st.cache.verified_within(key, OFFLINE_GRACE) {
+                Verdict::Serve
+            } else {
+                Verdict::Unreachable
+            };
         }
         _ => {
             if status == StatusCode::UNAUTHORIZED {
@@ -507,12 +556,21 @@ pub async fn serve(st: &Arc<State>, req: Request<Incoming>, creds: Credentials) 
             }
             Verdict::Gone => st.cache.evict(&key),
             Verdict::Unreachable => {
-                return error(StatusCode::BAD_GATEWAY, "upstream_unreachable", &format!("Orb Cut Lite can't reach {} right now.", st.cfg.server));
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    &format!("Orb Cut Lite can't reach {} right now.", st.cfg.server),
+                );
             }
         }
     }
     let mut resp = super::proxy::forward(st, req, &creds).await;
-    let immutable = resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).map(|v| v.contains("immutable")).unwrap_or(false);
+    let immutable = resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("immutable"))
+        .unwrap_or(false);
     if (resp.status() == StatusCode::OK || resp.status() == StatusCode::PARTIAL_CONTENT) && immutable {
         st.cache.schedule_fill(st, key, path.clone(), creds);
     }

@@ -68,7 +68,8 @@ pub async fn serve(st: &State, req: &Request<Incoming>) -> Response<Body> {
     let path = req.uri().path();
     if path == "/pwa/register.js" || path == "/pwa/sw.js" {
         let mut r = Response::new(full("// the Mac app needs no service worker\n"));
-        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
         r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         return r;
     }
@@ -91,7 +92,11 @@ pub async fn serve(st: &State, req: &Request<Incoming>) -> Response<Body> {
     }
     match file(&root.join("index.html"), "no-cache", head).await {
         Some(r) => r,
-        None => error(StatusCode::SERVICE_UNAVAILABLE, "not_built", "The web app is missing from this build of Orb Cut Lite."),
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_built",
+            "The web app is missing from this build of Orb Cut Lite.",
+        ),
     }
 }
 

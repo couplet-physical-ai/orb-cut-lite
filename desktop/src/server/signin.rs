@@ -83,7 +83,11 @@ pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     );
     {
         let mut g = st.signin.lock().unwrap();
-        g.pending = Some(Pending { state, verifier, at: Instant::now() });
+        g.pending = Some(Pending {
+            state,
+            verifier,
+            at: Instant::now(),
+        });
         g.status = Status::Waiting;
         g.error = None;
     }
@@ -150,16 +154,29 @@ pub async fn callback(st: &Arc<State>, req: Request<Incoming>) -> Response<Body>
     };
     let Some(pending) = pending else {
         crate::log("sign-in: refused a callback that does not match the sign-in in progress");
-        return html(StatusCode::BAD_REQUEST, pages::callback_page(false, "This sign-in link is not for the sign-in in progress", "Start signing in again from Orb Cut Lite."));
+        return html(
+            StatusCode::BAD_REQUEST,
+            pages::callback_page(
+                false,
+                "This sign-in link is not for the sign-in in progress",
+                "Start signing in again from Orb Cut Lite.",
+            ),
+        );
     };
     if query_param(&req, "error").is_some() {
         set_error(st, "Sign-in was cancelled in the browser.");
-        return html(StatusCode::OK, pages::callback_page(false, "Sign-in cancelled", "You can close this tab. Orb Cut Lite stays signed out."));
+        return html(
+            StatusCode::OK,
+            pages::callback_page(false, "Sign-in cancelled", "You can close this tab. Orb Cut Lite stays signed out."),
+        );
     }
     let code = query_param(&req, "code").unwrap_or_default();
     if code.len() != 43 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         set_error(st, "The browser returned an incomplete sign-in.");
-        return html(StatusCode::BAD_REQUEST, pages::callback_page(false, "That did not work", "The sign-in link was incomplete. Start again from Orb Cut Lite."));
+        return html(
+            StatusCode::BAD_REQUEST,
+            pages::callback_page(false, "That did not work", "The sign-in link was incomplete. Start again from Orb Cut Lite."),
+        );
     }
     match exchange(st, &code, &pending).await {
         Ok(c) => {
@@ -171,7 +188,10 @@ pub async fn callback(st: &Arc<State>, req: Request<Incoming>) -> Response<Body>
                 g.error = None;
             }
             st.host.signed_in();
-            html(StatusCode::OK, pages::callback_page(true, &format!("Signed in as {name}"), "Orb Cut Lite is ready: go back to the app."))
+            html(
+                StatusCode::OK,
+                pages::callback_page(true, &format!("Signed in as {name}"), "Orb Cut Lite is ready: go back to the app."),
+            )
         }
         Err(msg) => {
             crate::log(&format!("sign-in: the exchange failed: {msg}"));

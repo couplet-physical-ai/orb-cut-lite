@@ -94,7 +94,11 @@ impl<R: Runtime> server::Host for TauriHost<R> {
         #[cfg(debug_assertions)]
         if let Some(d) = debug_dir() {
             use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("opened-urls")).map_err(|e| e.to_string())?;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join("opened-urls"))
+                .map_err(|e| e.to_string())?;
             return writeln!(f, "{url}").map_err(|e| e.to_string());
         }
         open_in_browser(url)
@@ -177,12 +181,23 @@ fn free_download_path(dir: &Path, suggested: &str) -> PathBuf {
 
 /// an app window on the loopback origin: links elsewhere open in the browser, `target=_blank`
 /// links to the app open another app window, the title follows the page
-fn open_window<R: Runtime>(app: &AppHandle<R>, label: &str, url: Url, origin: String, downloads: PathBuf, features: Option<NewWindowFeatures>) -> tauri::Result<WebviewWindow<R>> {
+fn open_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    url: Url,
+    origin: String,
+    downloads: PathBuf,
+    features: Option<NewWindowFeatures>,
+) -> tauri::Result<WebviewWindow<R>> {
     let nav_origin = origin.clone();
     let new_origin = origin.clone();
     let new_app = app.clone();
     let new_downloads = downloads.clone();
-    let start = if features.is_some() { WebviewUrl::External("about:blank".parse().unwrap()) } else { WebviewUrl::External(url) };
+    let start = if features.is_some() {
+        WebviewUrl::External("about:blank".parse().unwrap())
+    } else {
+        WebviewUrl::External(url)
+    };
     let mut b = WebviewWindowBuilder::new(app, label, start)
         .title("Orb Cut Lite")
         .inner_size(1440.0, 920.0)
@@ -245,7 +260,12 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let about = PredefinedMenuItem::about(
         app,
         Some("About Orb Cut Lite"),
-        Some(AboutMetadata { name: Some("Orb Cut Lite".into()), version: Some(version), copyright: Some("Exowatt".into()), ..Default::default() }),
+        Some(AboutMetadata {
+            name: Some("Orb Cut Lite".into()),
+            version: Some(version),
+            copyright: Some("Exowatt".into()),
+            ..Default::default()
+        }),
     )?;
     let signout = MenuItem::with_id(app, "signout", "Sign Out", true, None::<&str>)?;
     let app_menu = Submenu::with_items(
@@ -284,13 +304,22 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         app,
         "View",
         true,
-        &[&MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?, &sep()?, &PredefinedMenuItem::fullscreen(app, None)?],
+        &[
+            &MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?,
+            &sep()?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
     )?;
     let window = Submenu::with_items(
         app,
         "Window",
         true,
-        &[&PredefinedMenuItem::minimize(app, None)?, &PredefinedMenuItem::maximize(app, Some("Zoom"))?, &sep()?, &PredefinedMenuItem::close_window(app, None)?],
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, Some("Zoom"))?,
+            &sep()?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
     )?;
     let help = Submenu::with_items(app, "Help", true, &[&MenuItem::with_id(app, "help", "Orb Cut Lite Help", true, None::<&str>)?])?;
     Menu::with_items(app, &[&app_menu, &edit, &view, &window, &help])
@@ -299,14 +328,20 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 fn on_menu<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     match event.id().as_ref() {
         "signout" => {
-            let Some(state) = app.try_state::<Arc<server::State>>().map(|s| s.inner().clone()) else { return };
+            let Some(state) = app.try_state::<Arc<server::State>>().map(|s| s.inner().clone()) else {
+                return;
+            };
             tauri::async_runtime::spawn(async move {
                 server::signin::sign_out(&state).await;
                 state.host.signed_out();
             });
         }
         "reload" => {
-            let w = app.webview_windows().into_values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| app.get_webview_window("main"));
+            let w = app
+                .webview_windows()
+                .into_values()
+                .find(|w| w.is_focused().unwrap_or(false))
+                .or_else(|| app.get_webview_window("main"));
             if let Some(w) = w {
                 let _ = w.eval("location.reload()");
             }
@@ -408,8 +443,15 @@ pub fn run() {
                 credentials: creds,
                 debug_dir: debug_dir(),
             };
-            log(&format!("Orb Cut Lite {} starting: server {server_url}, web {}", cfg.app_version, cfg.web_dir.display()));
-            let host = Arc::new(TauriHost { app: handle.clone(), origin: OnceLock::new() });
+            log(&format!(
+                "Orb Cut Lite {} starting: server {server_url}, web {}",
+                cfg.app_version,
+                cfg.web_dir.display()
+            ));
+            let host = Arc::new(TauriHost {
+                app: handle.clone(),
+                origin: OnceLock::new(),
+            });
             match tauri::async_runtime::block_on(server::start(cfg, host.clone())) {
                 Ok(srv) => {
                     let origin = srv.state.origin.clone();
