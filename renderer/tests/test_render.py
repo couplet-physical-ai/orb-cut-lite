@@ -699,7 +699,15 @@ class TitleLayoutFixture(unittest.TestCase):
                 if want is None:
                     self.assertIsNone(lay)
                     continue
-                self.assertEqual(list(lay["box"]), want["box"])
+                # x and width: text shaping differs a little between Pillow/HarfBuzz/FreeType builds
+                # (Debian bookworm's Pillow 9.4, the CI and CT image, is up to ~1.2 % narrower or wider
+                # than Pillow 12 on a Mac); y and height are exact.
+                x, y, w, h = lay["box"]
+                wx, wy, ww, wh = want["box"]
+                slack = max(2, round(0.015 * ww))
+                self.assertEqual((y, h), (wy, wh), (lay["box"], want["box"]))
+                self.assertLessEqual(abs(w - ww), slack, (lay["box"], want["box"]))
+                self.assertLessEqual(abs((x + w / 2) - (wx + ww / 2)), slack, (lay["box"], want["box"]))
                 self.assertEqual([(t, top, lh) for t, _b, _fp, top, lh, _w in lay["lines"]],
                                  [(ln["text"], ln["top"], ln["height"]) for ln in want["lines"]])
 
