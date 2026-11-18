@@ -92,8 +92,12 @@ pub fn cache_key(server: &str, account: &str, path: &str) -> String {
     sha256_hex(&format!("{server}\n{account}\n{path}"))
 }
 
+/// a Range the file cannot satisfy (416)
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unsatisfiable;
+
 /// a single `bytes=` range -> (start, end inclusive); Ok(None) = the whole file; Err = 416
-pub fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+pub fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, Unsatisfiable> {
     let Some(h) = h else { return Ok(None) };
     let Some(spec) = h.trim().strip_prefix("bytes=") else { return Ok(None) };
     if spec.contains(',') {
@@ -102,19 +106,19 @@ pub fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()>
     let Some((a, b)) = spec.trim().split_once('-') else { return Ok(None) };
     let (a, b) = (a.trim(), b.trim());
     if size == 0 {
-        return Err(());
+        return Err(Unsatisfiable);
     }
     if a.is_empty() {
-        let n: u64 = b.parse().map_err(|_| ())?;
+        let n: u64 = b.parse().map_err(|_| Unsatisfiable)?;
         if n == 0 {
-            return Err(());
+            return Err(Unsatisfiable);
         }
         return Ok(Some((size.saturating_sub(n), size - 1)));
     }
-    let start: u64 = a.parse().map_err(|_| ())?;
-    let end: u64 = if b.is_empty() { size - 1 } else { b.parse::<u64>().map_err(|_| ())?.min(size - 1) };
+    let start: u64 = a.parse().map_err(|_| Unsatisfiable)?;
+    let end: u64 = if b.is_empty() { size - 1 } else { b.parse::<u64>().map_err(|_| Unsatisfiable)?.min(size - 1) };
     if start >= size || start > end {
-        return Err(());
+        return Err(Unsatisfiable);
     }
     Ok(Some((start, end)))
 }
@@ -253,7 +257,7 @@ impl MediaCache {
             out
         };
         for k in victims {
-            crate::log(&format!("cache: evicted {}", k.get(..12).unwrap_or(k)));
+            crate::log(&format!("cache: evicted {}", k.get(..12).unwrap_or(k.as_str())));
             self.evict(&k);
         }
     }
@@ -364,7 +368,7 @@ impl MediaCache {
         let size = meta.size;
         let r = match parse_range(range, size) {
             Ok(r) => r,
-            Err(()) => {
+            Err(Unsatisfiable) => {
                 let mut resp = Response::new(super::empty());
                 *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
                 resp.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap());
@@ -492,7 +496,7 @@ pub async fn serve(st: &Arc<State>, req: Request<Incoming>, creds: Credentials) 
                 match st.cache.serve_file(&key, &meta, range.as_deref(), false).await {
                     Ok(r) => return r,
                     Err(e) => {
-                        crate::log(&format!("cache: could not read {}: {e}", key.get(..12).unwrap_or(&key)));
+                        crate::log(&format!("cache: could not read {}: {e}", key.get(..12).unwrap_or(key.as_str())));
                         st.cache.evict(&key);
                     }
                 }
@@ -539,10 +543,10 @@ mod tests {
         assert_eq!(parse_range(Some("bytes=-1000"), 100), Ok(Some((0, 99))));
         assert_eq!(parse_range(Some("bytes=50-1000"), 100), Ok(Some((50, 99))));
         assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), Ok(None));
-        assert_eq!(parse_range(Some("bytes=100-"), 100), Err(()));
-        assert_eq!(parse_range(Some("bytes=9-3"), 100), Err(()));
-        assert_eq!(parse_range(Some("bytes=-0"), 100), Err(()));
-        assert_eq!(parse_range(Some("bytes=x-"), 100), Err(()));
+        assert_eq!(parse_range(Some("bytes=100-"), 100), Err(Unsatisfiable));
+        assert_eq!(parse_range(Some("bytes=9-3"), 100), Err(Unsatisfiable));
+        assert_eq!(parse_range(Some("bytes=-0"), 100), Err(Unsatisfiable));
+        assert_eq!(parse_range(Some("bytes=x-"), 100), Err(Unsatisfiable));
         assert_eq!(parse_range(Some("items=0-1"), 100), Ok(None));
     }
 

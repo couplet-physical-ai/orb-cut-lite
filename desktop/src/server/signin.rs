@@ -64,7 +64,7 @@ fn enc(s: &str) -> String {
 /// `POST /desktop/signin/start` -> {connect_url}; opens the browser
 pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     if let Err(r) = read_json(req).await {
-        return r;
+        return *r;
     }
     if st.signed_in() {
         return error(StatusCode::CONFLICT, "signed_in", "Orb Cut Lite for Mac is already signed in.");
@@ -99,7 +99,7 @@ pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
 /// `POST /desktop/signin/cancel`
 pub async fn cancel(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     if let Err(r) = read_json(req).await {
-        return r;
+        return *r;
     }
     let mut g = st.signin.lock().unwrap();
     g.pending = None;
@@ -247,7 +247,7 @@ pub async fn sign_out(st: &Arc<State>) -> bool {
 /// `POST /desktop/signout` -> {ok, revoked}; the web app then loads /desktop/signin
 pub async fn signout(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     if let Err(r) = read_json(req).await {
-        return r;
+        return *r;
     }
     let revoked = sign_out(st).await;
     json_response(StatusCode::OK, &json!({ "ok": true, "revoked": revoked }))

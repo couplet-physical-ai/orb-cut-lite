@@ -93,7 +93,7 @@ pub fn download_path_allowed(url: &str) -> bool {
 pub async fn start(st: &Arc<State>, req: Request<Incoming>) -> Response<Body> {
     let body = match read_json(req).await {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let url = body.get("url").and_then(Value::as_str).unwrap_or("").to_string();
     if !download_path_allowed(&url) {

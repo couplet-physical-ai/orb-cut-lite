@@ -277,7 +277,7 @@ fn harden(mut r: Response<Body>) -> Response<Body> {
 
 // ---------------------------------------------------------------- the guard
 
-fn header_str<'a>(req: &'a Request<Incoming>, name: header::HeaderName) -> Option<&'a str> {
+fn header_str(req: &Request<Incoming>, name: header::HeaderName) -> Option<&str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
@@ -324,20 +324,20 @@ fn is_json(req: &Request<Incoming>) -> bool {
         .unwrap_or(false)
 }
 
-/// read a small JSON body (the /desktop/* POSTs)
-pub async fn read_json(req: Request<Incoming>) -> Result<Value, Response<Body>> {
+/// read a small JSON body (the /desktop/* POSTs); the error is the answer to send
+pub async fn read_json(req: Request<Incoming>) -> Result<Value, Box<Response<Body>>> {
     if !is_json(&req) {
-        return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Send JSON with content-type: application/json."));
+        return Err(Box::new(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Send JSON with content-type: application/json.")));
     }
     let limited = http_body_util::Limited::new(req.into_body(), 64 * 1024);
     let bytes = match limited.collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The request body is too large.")),
+        Err(_) => return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The request body is too large."))),
     };
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "bad_json", "The request body must be JSON."))
+    serde_json::from_slice(&bytes).map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "bad_json", "The request body must be JSON.")))
 }
 
 /// paths the server answers (proxied with the key)
@@ -460,7 +460,7 @@ fn info(st: &State) -> Response<Body> {
 async fn open_external(st: &State, req: Request<Incoming>) -> Response<Body> {
     let body = match read_json(req).await {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let Some(raw) = body.get("url").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "bad_request", "url is required.");

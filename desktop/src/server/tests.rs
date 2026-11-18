@@ -533,14 +533,14 @@ async fn a_cached_file_the_account_lost_is_never_served() {
 
 // ---------------------------------------------------------------- websocket
 
-async fn ws_connect(t: &T, path: &str, headers: &[(&str, &str)]) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, tokio_tungstenite::tungstenite::Error> {
+async fn ws_connect(t: &T, path: &str, headers: &[(&str, &str)]) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut req = format!("ws://127.0.0.1:{}{path}", t.srv.port()).into_client_request().unwrap();
     for (k, v) in headers {
         req.headers_mut().insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
     }
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", t.srv.port())).await.unwrap();
-    tokio_tungstenite::client_async(req, tcp).await.map(|(ws, _)| ws)
+    tokio_tungstenite::client_async(req, tcp).await.ok().map(|(ws, _)| ws)
 }
 
 #[tokio::test]
@@ -558,8 +558,8 @@ async fn the_collab_socket_is_tunnelled_to_api_collab_with_the_key() {
     assert_eq!(saw[0].get("authorization").unwrap(), &format!("Bearer {KEY}")[..]);
     assert!(saw[0].get("cookie").is_none() && saw[0].get("origin").is_none());
     // no cookie, or a foreign page: refused before anything goes upstream
-    assert!(ws_connect(&t, "/collab", &[("origin", &origin)]).await.is_err());
-    assert!(ws_connect(&t, "/collab", &[("cookie", &cookie), ("origin", "https://evil.example")]).await.is_err());
+    assert!(ws_connect(&t, "/collab", &[("origin", &origin)]).await.is_none());
+    assert!(ws_connect(&t, "/collab", &[("cookie", &cookie), ("origin", "https://evil.example")]).await.is_none());
     assert_eq!(t.upstream_saw("/api/collab").len(), 1);
 }
 
