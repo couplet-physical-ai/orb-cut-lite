@@ -17,6 +17,7 @@ Each area owns its files and talks to the others only through the contracts in t
 | media and render | `server/routes/{media,renders}.ts`, `server/media/**`, `server/render/**`, `shared/protocol/{media,renders}.ts` | `0003_media.sql`: `media`, `renders` |
 | agent and MCP | `server/routes/{agent,keys,desktop}.ts`, `server/agent/**`, `server/mcp.ts`, `server/capabilities/**`, `server/transfer.ts`, `server/media/{import,ssrf}.ts`, `server/render/storyboard.ts`, `shared/protocol/{agent,keys,desktop}.ts`, `shared/capabilities/**` (the registry; `cli.ts` / `status-cli.ts` are the CLI's) | `0004_agent.sql`: `agent_runs`, `api_keys`; `0006_agent_surface.sql`: `edit_batches`, `idempotency_keys`, `app_secrets`; `0009_desktop_codes.sql`: `desktop_codes` |
 | web | `web/**` (shell, routes, `web/editor/**`, `web/lib/**`, the vendored bay `web/cut/**`) | none |
+| Mac app | `desktop/**` (Tauri 2 shell + the authenticating loopback server, Rust; contract `desktop/CONTRACT.md`), `scripts/release-mac.sh`, `packaging/render-cask.sh` | none |
 | renderer | `renderer/**` (vendored Python, `renderer/VENDORED.md`) | none |
 | model | `shared/model/**` (vendored, pure TS; change only to re-sync from orb) | none |
 | platform | `app-manifest.yml`, `.woodpecker/**`, `mkdocs.yml`, `docs-requirements.txt`, `docs/**` | none |
