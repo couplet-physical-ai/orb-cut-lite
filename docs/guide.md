@@ -84,8 +84,14 @@ cut that is deleted) sees "Your access was removed" or "This cut was deleted".
 
 **Share** in the top bar.
 
+People appear with their name and photo from the Exowatt people directory (Bingo) everywhere in
+the app: the top bar, Home's cut cards, **Share**, presence avatars, the activity log, versions
+and agent requests. Someone the directory does not know (or while it cannot be reached) shows a
+name made from their email and their initials. A name or photo change in the directory shows up
+within a few hours; versions and log entries keep the name they were written with.
+
 - **Add people by name or email**: suggestions come from people who have used Orb Cut Lite and
-  from the Exowatt people directory; before you type, the people you already share cuts with come
+  from the Exowatt people directory (Bingo); before you type, the people you already share cuts with come
   first, then other recent users. Pick **Can edit** or **Can view**, then **Add**. Only
   Exowatt addresses can be added. Owners and editors can add people; editors can only add new
   people, not change existing ones.

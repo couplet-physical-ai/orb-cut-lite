@@ -61,6 +61,7 @@ export const TITLE_SIZE = 64;
  * - lower_third: left aligned at x = 6% of the width, block bottom at 82% of the height, on a
  *   `style.bg` box (default rgba(0,0,0,0.5)) padded 0.35 x size.
  * - color = style.color ?? #ffffff; centre/top titles get a soft shadow, no box unless style.bg.
+ * - font: Inter, title weight 650, subtitle 500 (the renderer: Inter Display SemiBold / Medium, renderer/fonts).
  */
 function renderTitle(el: HTMLElement, g: TitleGenerator, ctx: GeneratorContext) {
   const k = ctx.height / 1080;
@@ -78,7 +79,9 @@ function renderTitle(el: HTMLElement, g: TitleGenerator, ctx: GeneratorContext) 
   s.flexDirection = "column";
   s.gap = `${0.35 * size}px`;
   s.color = color;
-  s.fontFamily = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif';
+  // cut-lite: Inter first (self-hosted, web/app.css), the face exports draw with (renderer/fonts), so a
+  // title looks the same in the preview on every OS and in the MP4 (upstream: the system UI font first)
+  s.fontFamily = '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif';
   s.lineHeight = "1.08";
   s.whiteSpace = "pre-wrap";
   s.boxSizing = "border-box";

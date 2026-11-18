@@ -23,6 +23,7 @@ import { nameFromEmail } from "../shared/protocol/common";
 import { config } from "./config";
 import { dbConfigured, query } from "./db";
 import { apiError } from "./http";
+import { enrichCaller, nameSourceOf, pictureSourceOf, type NameSource, type PictureSource } from "./people";
 
 export interface Caller {
   email: string;
@@ -32,6 +33,13 @@ export interface Caller {
   auth: "sso" | "key" | "dev";
   /** personal key id when `auth === "key"` */
   keyId?: string | null;
+  /**
+   * where `name` came from: a verified token claim (never replaced), Bingo (server/people.ts), or
+   * the email address (a placeholder). Inferred when absent (`nameSourceOf`).
+   */
+  nameSource?: NameSource;
+  /** where `picture` came from (null / absent: no picture, or inferred) */
+  pictureSource?: PictureSource | null;
 }
 
 export type HeaderSource = Pick<Headers, "get">;
@@ -78,7 +86,9 @@ export function pickIdentity(claims: unknown, headerEmail?: string | null): Omit
   const email = optStr(c.email)?.toLowerCase();
   if (!email || c.email_verified === false) return null;
   if (headerEmail !== undefined && headerEmail !== null && optStr(headerEmail)?.toLowerCase() !== email) return null;
-  return { email, name: optStr(c.name) ?? nameFromEmail(email), picture: optStr(c.picture) ?? null };
+  const name = optStr(c.name);
+  const picture = optStr(c.picture);
+  return { email, name: name ?? nameFromEmail(email), picture: picture ?? null, nameSource: name ? "claim" : "email", pictureSource: picture ? "claim" : null };
 }
 
 function bearer(headers: HeaderSource): { present: boolean; token: string | null } {
@@ -139,14 +149,20 @@ export function logRejected(reason: string, now = Date.now(), log: (msg: string)
 function devIdentity(email: string): Caller | null {
   const e = email.trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+$/.test(e)) return null;
-  return { email: e, name: nameFromEmail(e), picture: null, auth: "dev" };
+  return { email: e, name: nameFromEmail(e), picture: null, auth: "dev", nameSource: "email", pictureSource: null };
 }
 
 /**
- * The caller of a request (HTTP or WebSocket upgrade), or null when unauthenticated.
+ * The caller of a request (HTTP or WebSocket upgrade), or null when unauthenticated, with Bingo's
+ * name and photo where the credential carried none (server/people.ts; fails open, capped wait).
  * `url` carries the dev `?as=` override.
  */
 export async function resolveCaller(headers: HeaderSource, url: URL | null): Promise<Caller | null> {
+  const caller = await authenticate(headers, url);
+  return caller ? enrichCaller(caller) : null;
+}
+
+async function authenticate(headers: HeaderSource, url: URL | null): Promise<Caller | null> {
   try {
     if (config.devAuth) {
       const as = url?.searchParams.get("as") || headers.get("x-dev-user");
@@ -160,7 +176,7 @@ export async function resolveCaller(headers: HeaderSource, url: URL | null): Pro
     }
     if (config.auth.trustHeadersWithoutJwt) {
       const email = optStr(headers.get("x-auth-request-email"))?.toLowerCase();
-      if (email && emailAllowed(email)) return { email, name: nameFromEmail(email), picture: null, auth: "sso" };
+      if (email && emailAllowed(email)) return { email, name: nameFromEmail(email), picture: null, auth: "sso", nameSource: "email", pictureSource: null };
       return null;
     }
     if (config.devAuth && config.auth.devUserEmail) return devIdentity(config.auth.devUserEmail);
@@ -174,22 +190,33 @@ export async function resolveCaller(headers: HeaderSource, url: URL | null): Pro
 // ---------------------------------------------------------------- users table
 
 const TOUCH_EVERY_MS = 5 * 60 * 1000;
-const touched = new Map<string, number>();
+const touched = new Map<string, { at: number; sig: string }>();
 
-/** upsert the caller into `users` (profile + last_seen_at), at most every 5 min per person */
+/**
+ * upsert the caller into `users` (profile + last_seen_at): at most every 5 min per person, or at
+ * once when their name / picture changed (a Bingo answer arrived, a rename). A name or picture
+ * from a verified claim always wins; Bingo's replaces anything but a claim (a legacy row's
+ * non-email-derived name counts as one); an email-derived name never replaces a stored one.
+ */
 export async function touchUser(caller: Caller): Promise<void> {
   if (!dbConfigured()) return;
   const now = Date.now();
-  if (now - (touched.get(caller.email) ?? 0) < TOUCH_EVERY_MS) return;
-  touched.set(caller.email, now);
+  const nameSource = nameSourceOf(caller);
+  const pictureSource = caller.picture ? pictureSourceOf(caller) : null;
+  const sig = `${caller.name}\n${caller.picture ?? ""}\n${nameSource}\n${pictureSource ?? ""}`;
+  const last = touched.get(caller.email);
+  if (last && last.sig === sig && now - last.at < TOUCH_EVERY_MS) return;
+  touched.set(caller.email, { at: now, sig });
   try {
     await query(
-      `insert into users (email, name, picture, last_seen_at) values ($1, $2, $3, now())
+      `insert into users (email, name, picture, name_source, picture_source, last_seen_at) values ($1, $2, $3, $4, $5, now())
        on conflict (email) do update set
-         name = case when excluded.name <> '' and $4 then excluded.name else users.name end,
-         picture = coalesce(excluded.picture, users.picture),
+         name = case when ${NAME_WINS} then excluded.name else users.name end,
+         name_source = case when ${NAME_WINS} then excluded.name_source else users.name_source end,
+         picture = case when ${PICTURE_WINS} then excluded.picture else users.picture end,
+         picture_source = case when ${PICTURE_WINS} then excluded.picture_source else users.picture_source end,
          last_seen_at = now()`,
-      [caller.email, caller.name, caller.picture, caller.auth === "sso"],
+      [caller.email, caller.name, caller.picture, nameSource, pictureSource, nameFromEmail(caller.email)],
     );
   } catch (err) {
     touched.delete(caller.email);
@@ -197,9 +224,22 @@ export async function touchUser(caller: Caller): Promise<void> {
   }
 }
 
+/** the incoming name replaces the stored one: a claim, or Bingo over anything but a claim */
+const NAME_WINS = `excluded.name <> '' and (excluded.name_source = 'claim' or (excluded.name_source = 'bingo'
+  and not coalesce(users.name_source = 'claim', users.name <> '' and users.name <> $6)))`;
+/** the incoming picture replaces the stored one: a claim's, or Bingo's over anything but a claim's */
+const PICTURE_WINS = `excluded.picture is not null and (excluded.picture_source = 'claim' or (excluded.picture_source = 'bingo'
+  and not coalesce(users.picture_source = 'claim', users.picture is not null)))`;
+
 /** ensure a users row exists (no throttling): creators and members must resolve to a person */
 export async function ensureUser(caller: Caller): Promise<void> {
-  await query(`insert into users (email, name, picture) values ($1, $2, $3) on conflict (email) do nothing`, [caller.email, caller.name, caller.picture]);
+  await query(`insert into users (email, name, picture, name_source, picture_source) values ($1, $2, $3, $4, $5) on conflict (email) do nothing`, [
+    caller.email,
+    caller.name,
+    caller.picture,
+    nameSourceOf(caller),
+    caller.picture ? pictureSourceOf(caller) : null,
+  ]);
 }
 
 // ---------------------------------------------------------------- Hono glue

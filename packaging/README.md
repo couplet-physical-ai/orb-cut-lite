@@ -17,7 +17,7 @@ all of them from a `vX.Y.Z` tag. No GitHub Actions, no Docker.
 
 ## The tarball
 
-`orb-cut-lite-X.Y.Z.tar.gz` (≈1.8 MB, ≈7 MB unpacked) holds one directory:
+`orb-cut-lite-X.Y.Z.tar.gz` (≈2.4 MB, ≈8 MB unpacked) holds one directory:
 
 ```
 orb-cut-lite-X.Y.Z/
@@ -26,6 +26,7 @@ orb-cut-lite-X.Y.Z/
   dist/server/{index,migrate}.js the server, fully bundled: no node_modules anywhere
   dist/web/                      the SPA (incl. pwa/)
   renderer/cutrender/*.py        the export renderer (Python ≥ 3.11, Pillow optional)
+  renderer/fonts/                Inter Display 4.1 SemiBold + Medium, the OFL (titles in exports)
   migrations/*.sql  scripts/install.sh  package.json  README.md  cli/README.md
 ```
 

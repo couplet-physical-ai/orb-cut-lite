@@ -5,7 +5,11 @@ Pillow (when installed: Orb Studio's environment has it) draws a rounded box beh
 drawtext draws each line on its own box. cut-lite: like the editor's preview
 (web/cut/lib/preview/generators.ts), only lower thirds get the default box; a centre/top title has a
 box only when `style.bg` says so, else a soft shadow (upstream boxed every title, so an export did
-not look like the editor). Fonts: Helvetica Neue on a Mac, else Inter / Noto Sans /
+not look like the editor). Fonts (cut-lite): Inter, the preview's face, shipped with the renderer
+(renderer/fonts: Inter Display 4.1 SemiBold for titles, Medium for subtitles, OFL; the browser draws
+Inter's display optical size at title sizes; `ORB_TITLE_FONT_DIR` names another directory holding
+those two files), so an export looks the same on every machine; only when they are missing,
+upstream's lookup: Helvetica Neue on a Mac, else Inter / Noto Sans /
 Liberation Sans / DejaVu Sans.
 """
 from __future__ import annotations
@@ -21,7 +25,12 @@ from .probe import ffmpeg_exe, has_filter
 DEFAULT_STYLE = {"color": "#ffffff", "bg": "rgba(0,0,0,.5)", "size": 64}
 # cut-lite: the preview's text shadow for box-less titles (0 0.04em 0.25em rgba(0,0,0,.55))
 SHADOW_ALPHA = 0.55
-# (path, ttc index or None); the first that exists wins
+# cut-lite: the bundled fonts, the preview's Inter: at title sizes (>= 32 px) the browser draws its display
+# optical size (opsz 32), so Inter Display; titles at weight 650 -> SemiBold, subtitles at 500 -> Medium
+FONT_DIR_ENV = "ORB_TITLE_FONT_DIR"
+BUNDLED_FONT_DIR = Path(__file__).resolve().parent.parent / "fonts"
+INTER = {True: "InterDisplay-SemiBold.ttf", False: "InterDisplay-Medium.ttf"}
+# (path, ttc index or None); the first that exists wins (after the bundled fonts)
 BOLD = [("/System/Library/Fonts/HelveticaNeue.ttc", 1), ("/System/Library/Fonts/Helvetica.ttc", 1),
         ("/Library/Fonts/Inter-SemiBold.ttf", None), ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", None),
         ("/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf", None),
@@ -40,7 +49,13 @@ REGULAR = [("/System/Library/Fonts/HelveticaNeue.ttc", 0), ("/System/Library/Fon
 
 
 def font_file(bold):
-    """(path, index) of the first installed font for titles (bold) or subtitles."""
+    """(path, index) of the font for titles (bold) or subtitles: Inter from $ORB_TITLE_FONT_DIR or the
+    renderer's own fonts/ (cut-lite), else the first installed system font."""
+    env = os.environ.get(FONT_DIR_ENV)
+    for d in ([Path(env).expanduser()] if env else []) + [BUNDLED_FONT_DIR]:
+        p = d / INTER[bold]
+        if p.is_file():
+            return str(p), None
     for path, idx in (BOLD if bold else REGULAR):
         if os.path.exists(path):
             return path, idx

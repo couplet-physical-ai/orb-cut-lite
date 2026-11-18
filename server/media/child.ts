@@ -26,7 +26,9 @@ export const CHILD_ENV_ALLOW: readonly string[] = [
   "PYTHONPATH",
   "ORB_FFMPEG",
   "ORB_FFPROBE",
-  // fonts for the renderer's titles (ffmpeg drawtext / Pillow) and shared libraries of a non-system ffmpeg
+  // fonts for the renderer's titles (ORB_TITLE_FONT_DIR: another Inter dir than renderer/fonts; fontconfig
+  // for ffmpeg drawtext) and shared libraries of a non-system ffmpeg
+  "ORB_TITLE_FONT_DIR",
   "FONTCONFIG_FILE",
   "FONTCONFIG_PATH",
   "LD_LIBRARY_PATH",

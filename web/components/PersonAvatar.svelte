@@ -17,8 +17,10 @@
     title,
   }: { email: string; name?: string | null; picture?: string | null; color?: string | null; size?: number; agent?: boolean; ring?: boolean; title?: string } = $props();
 
-  let broken = $state(false);
+  // the picture that failed to load (a new picture gets its own try; initials meanwhile)
+  let broken = $state<string | null>(null);
   const c = $derived(color || "#8F9BB3");
+  const alt = $derived(title === "" ? "" : name || email);
 </script>
 
 <span
@@ -34,8 +36,8 @@
 >
   {#if agent}
     <BayIcon name="sparkle" size={Math.round(size * 0.52)} />
-  {:else if picture && !broken}
-    <img src={picture} alt="" referrerpolicy="no-referrer" onerror={() => (broken = true)} />
+  {:else if picture && broken !== picture}
+    <img src={picture} {alt} referrerpolicy="no-referrer" onerror={() => (broken = picture)} />
   {:else}
     {initials(name, email)}
   {/if}

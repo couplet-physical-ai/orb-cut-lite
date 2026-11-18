@@ -231,7 +231,7 @@
       {#if b.kind === "user"}
         <div class="msg user" class:mine={b.mine}>
           <div class="by">
-            <PersonAvatar email={b.message.by} name={b.message.name} color={session.people.find((p) => p.email === b.message.by)?.color ?? null} size={20} ring={false} title="" />
+            <PersonAvatar email={b.message.by} name={b.message.name} picture={session.people.find((p) => p.email === b.message.by)?.picture ?? null} color={session.people.find((p) => p.email === b.message.by)?.color ?? null} size={20} ring={false} title="" />
             <span class="who">{b.mine ? "You" : authorName(b.message)}</span>
             <span class="t" title={new Date(b.message.at).toLocaleString()}>{stamp(b.message.at)}</span>
           </div>

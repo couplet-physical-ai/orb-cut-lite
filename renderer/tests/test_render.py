@@ -407,6 +407,61 @@ class Titles(unittest.TestCase):
         self.assertGreater(dark, 200)  # the box behind the lower third
         self.assertTrue(near(px(fr, 2, x=10, y=10), (255, 16, 16)))
 
+    def test_bundled_fonts_are_inter_4_1(self):
+        """cut-lite: renderer/fonts holds Inter 4.1's static Display SemiBold + Medium (the preview's face)
+        and the OFL, byte for byte as in the release zip (VENDORED.md)."""
+        import hashlib
+
+        want = {"InterDisplay-SemiBold.ttf": "0310d7a325896129730c6c8cf9a6e0f81ee258bedf77b1ff059b2a7b75f74e02",
+                "InterDisplay-Medium.ttf": "99665c256585aeaab2d06950c2d7715cca8fd7883c2d0e7a421b8b287e1f17de",
+                "Inter-LICENSE.txt": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"}
+        for name, sha in want.items():
+            self.assertEqual(hashlib.sha256((titles.BUNDLED_FONT_DIR / name).read_bytes()).hexdigest(), sha, name)
+
+    def test_font_lookup_prefers_inter(self):
+        """Bundled Inter first; ORB_TITLE_FONT_DIR overrides it; the system lookup only without either."""
+        import shutil
+
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop(titles.FONT_DIR_ENV, None)
+            self.assertEqual(titles.font_file(True), (str(titles.BUNDLED_FONT_DIR / "InterDisplay-SemiBold.ttf"), None))
+            self.assertEqual(titles.font_file(False), (str(titles.BUNDLED_FONT_DIR / "InterDisplay-Medium.ttf"), None))
+            other = self.tmp / "fonts"
+            other.mkdir()
+            shutil.copy(titles.BUNDLED_FONT_DIR / "InterDisplay-SemiBold.ttf", other)
+            os.environ[titles.FONT_DIR_ENV] = str(other)
+            self.assertEqual(titles.font_file(True), (str(other / "InterDisplay-SemiBold.ttf"), None))
+            # a file the override lacks comes from the bundle
+            self.assertEqual(titles.font_file(False), (str(titles.BUNDLED_FONT_DIR / "InterDisplay-Medium.ttf"), None))
+            os.environ.pop(titles.FONT_DIR_ENV)
+            with mock.patch.object(titles, "BUNDLED_FONT_DIR", self.tmp / "nothing"):
+                self.assertEqual(titles.font_file(True), next(
+                    ((p, i) for p, i in titles.BOLD if Path(p).exists()), (None, None)))  # upstream's lookup
+
+    @unittest.skipUnless(S.have_pillow(), "Pillow is not installed")
+    def test_a_title_is_drawn_in_inter(self):
+        """The rendered letters have Inter Display SemiBold's width (DejaVu/Helvetica would not), centre and
+        lower third."""
+        from PIL import Image, ImageDraw, ImageFont
+
+        def ink_width(a):
+            box = a.point(lambda v: 255 if v > 240 else 0).getbbox()  # opaque text only (box 50%, shadow <= 55%)
+            return box and box[2] - box[0]
+
+        ref = Image.new("L", (1920, 300), 0)
+        ImageDraw.Draw(ref).text((20, 150), "HELLO WORLD", fill=255, anchor="lm",
+                                 font=ImageFont.truetype(str(titles.BUNDLED_FONT_DIR / "InterDisplay-SemiBold.ttf"), 100))
+        want = ink_width(ref)
+        for align in ("center", "lower_third"):
+            out = self.tmp / f"inter-{align}.png"
+            gen = {"kind": "title", "text": "HELLO WORLD", "align": align, "style": {"size": 100}}
+            self.assertEqual(titles.render_title(gen, 1920, 1080, 1.0, out), out)
+            got = ink_width(Image.open(out).getchannel("A"))
+            self.assertIsNotNone(got, align)
+            self.assertLessEqual(abs(got - want), 2, (align, got, want))
+
     def test_titles_left_out_with_a_warning_when_nothing_can_draw_them(self):
         warnings = []
         with mock.patch.object(titles, "have_pillow", lambda: False), \

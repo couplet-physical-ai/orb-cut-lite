@@ -144,6 +144,15 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
     `rgba(240, 179, 122, …)`). The server-made audio poster (renderer `probe.poster`) draws its
     waveform in the bin's teal, not orange (see renderer/VENDORED.md).
 
+### Export font parity (2026-11-17)
+
+23. **`lib/preview/generators.ts` title font.** The title's `font-family` puts `"Inter"` first
+    (upstream: `-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", …`, so a Mac drew
+    SF Pro and everything else Inter). Inter is the app's self-hosted face (`web/app.css`,
+    Inter 4.1 variable) and the one the renderer now draws exports with (`renderer/fonts`, see
+    renderer/VENDORED.md), so a title looks the same in the editor on every OS and in the MP4.
+    Weights unchanged (650 title, 500 subtitle). `tests/web/title-font.test.ts` covers it.
+
 ## Tests
 
 Ported (vitest; imports rewritten the same way; all pass):

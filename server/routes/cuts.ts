@@ -48,6 +48,7 @@ import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } fro
 import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDocVersion, type ServerOrigin } from "../collab";
 import { iso, maybeOne, one, query, tx } from "../db";
 import { apiError, readJson, requireJsonBody, uuidParam } from "../http";
+import { bingoBase, bingoHeaders, bingoKey, enrichPeople, photoUrl, primeProfile, resetProfileCache } from "../people";
 import { registerStubs } from "./stubs";
 
 /** endpoints of this module that are still 501 (none: every cuts-area endpoint is real) */
@@ -99,10 +100,11 @@ export async function membersOf(cut: CutRow): Promise<Member[]> {
       order by coalesce(nullif(u.name, ''), m.email)`,
     [cut.id, cut.owner_email],
   );
-  return [
+  // Bingo's name / photo for people with an email-derived name or no photo (server/people.ts)
+  return enrichPeople<Member>([
     { ...person(cut.owner_email, owner[0]?.name, owner[0]?.picture), role: "owner", added_by: null, added_at: iso(cut.created_at) },
     ...rows.map((r) => ({ ...person(r.email, r.name, r.picture), role: r.role, added_by: r.added_by, added_at: iso(r.added_at) })),
-  ];
+  ]);
 }
 
 export async function toCut(cut: CutRow, role: Role): Promise<Cut> {
@@ -205,10 +207,11 @@ export const peopleTuning = { timeoutMs: 3000, cacheMs: 60_000, backoffMs: 30_00
 const bingoCache = new Map<string, { at: number; hits: PersonHit[] }>();
 let bingoDownUntil = 0;
 
-/** forget cached Bingo answers and the error back-off (tests) */
+/** forget cached Bingo answers (searches and profiles) and the error back-offs (tests) */
 export function resetPeopleCache(): void {
   bingoCache.clear();
   bingoDownUntil = 0;
+  resetProfileCache();
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -217,13 +220,15 @@ const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? 
  * Active Exowatt people whose name or email contains `q`, from Bingo (Exowatt's people
  * directory: GET {BINGO_URL}/api/v1/people?status=ACTIVE&limit=20&q=, Bearer BINGO_API_KEY; the
  * orb-studio-cloud people router is the reference). [] without a key; throws when Bingo fails.
- * Cached 60 s per query; after a failure Bingo is skipped for 30 s.
+ * Cached 60 s per query; after a failure Bingo is skipped for 30 s. Pictures outside the photo
+ * hosts are dropped (server/people.ts `photoUrl`, the CSP's img-src); every hit primes the
+ * profile cache.
  */
 async function searchBingo(q: string): Promise<PersonHit[]> {
-  const key = (process.env.BINGO_API_KEY ?? "").trim();
+  const key = bingoKey();
   if (!key) return [];
   if (Date.now() < bingoDownUntil) throw new Error("Bingo failed recently; skipping it for a moment");
-  const base = ((process.env.BINGO_URL ?? "").trim() || "https://bingo.apps.exowatt.com").replace(/\/+$/, "");
+  const base = bingoBase();
   const ck = `${base}\n${q.toLowerCase()}`;
   const hit = bingoCache.get(ck);
   if (hit && Date.now() - hit.at < peopleTuning.cacheMs) return hit.hits;
@@ -233,7 +238,7 @@ async function searchBingo(q: string): Promise<PersonHit[]> {
   if (q) url.searchParams.set("q", q);
   let hits: PersonHit[];
   try {
-    const r = await fetch(url, { headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "orb-cut-lite" }, signal: AbortSignal.timeout(peopleTuning.timeoutMs) });
+    const r = await fetch(url, { headers: bingoHeaders(key), redirect: "error", signal: AbortSignal.timeout(peopleTuning.timeoutMs) });
     if (!r.ok) throw new Error(`people search answered HTTP ${r.status}`);
     const body = (await r.json()) as { people?: unknown };
     const people = Array.isArray(body?.people) ? (body.people as Record<string, unknown>[]) : [];
@@ -245,7 +250,7 @@ async function searchBingo(q: string): Promise<PersonHit[]> {
         return {
           email,
           name: str(p.name) ?? nameFromEmail(email),
-          picture: str(p.picture),
+          picture: photoUrl(p.picture),
           title: str(p.title),
           department: dept && typeof dept === "object" ? str((dept as { name?: unknown }).name) : str(dept),
           source: "bingo" as const,
@@ -255,6 +260,7 @@ async function searchBingo(q: string): Promise<PersonHit[]> {
     bingoDownUntil = Date.now() + peopleTuning.backoffMs;
     throw err;
   }
+  for (const h of hits) primeProfile(h.email, { name: str(h.name), picture: h.picture });
   bingoCache.set(ck, { at: Date.now(), hits });
   while (bingoCache.size > peopleTuning.cacheMax) bingoCache.delete(bingoCache.keys().next().value!);
   return hits;
@@ -341,13 +347,16 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
         limit 500`,
       [caller.email, scope, CARD_MEMBERS],
     );
-    return c.json(
-      rows.map((r): CutSummary => ({
-        ...toSummary(r, r.role),
-        members: (r.members_json ?? []).map((p) => person(p.email, p.name, p.picture)),
-        live: livePeopleCount(r.id),
-      })),
-    );
+    const cards = rows.map((r): CutSummary => ({
+      ...toSummary(r, r.role),
+      members: (r.members_json ?? []).map((p) => person(p.email, p.name, p.picture)),
+      live: livePeopleCount(r.id),
+    }));
+    // Bingo's names / photos for owners and card avatars (one lookup per distinct person)
+    const everyone = await enrichPeople(cards.flatMap((c) => [c.owner, ...(c.members ?? [])]));
+    const byEmail = new Map(everyone.map((p) => [p.email.toLowerCase(), p]));
+    const pick = (p: Person): Person => byEmail.get(p.email.toLowerCase()) ?? p;
+    return c.json(cards.map((card) => ({ ...card, owner: pick(card.owner), members: card.members?.map(pick) })));
   });
 
   // POST /api/cuts {name, description?, doc?}
@@ -591,15 +600,21 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     const caller = requireCaller(c);
     const q = (c.req.query("q") ?? "").replace(/\s+/g, " ").trim().slice(0, 100);
     // empty / whitespace q: suggestions (collaborators, then recent users); Bingo only for a real query
-    if (!q) return c.json((await suggestUsers(caller.email)).slice(0, peopleTuning.limit));
+    // people who signed in show Bingo's name / photo when theirs is email-derived / missing (cached
+    // profiles only: a search never waits on per-person lookups)
+    if (!q) return c.json(await enrichPeople((await suggestUsers(caller.email)).slice(0, peopleTuning.limit), 0));
     const [users, bingo] = await Promise.all([searchUsers(q), searchBingo(q).catch(warn("Bingo people search"))]);
+    // one hit per email: users first (they signed in here), with Bingo's name, photo, title and
+    // department when Bingo found the same person (the directory is the source of truth)
+    const fromBingo = new Map((bingo ?? []).map((b) => [b.email.toLowerCase(), b]));
     const seen = new Set<string>();
     const out: PersonHit[] = [];
-    for (const p of [...users, ...(bingo ?? [])]) {
+    for (const p of [...(await enrichPeople(users, 0)), ...(bingo ?? [])]) {
       const k = p.email.toLowerCase();
       if (seen.has(k)) continue;
       seen.add(k);
-      out.push(p);
+      const b = p.source === "users" ? fromBingo.get(k) : undefined;
+      out.push(b ? { ...p, name: b.name, picture: b.picture ?? p.picture, title: b.title, department: b.department } : p);
       if (out.length >= peopleTuning.limit) break;
     }
     return c.json(out);

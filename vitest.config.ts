@@ -24,6 +24,8 @@ export default defineConfig({
     environment: "node",
     testTimeout: 20_000 * TIME_FACTOR,
     hookTimeout: 10_000 * TIME_FACTOR,
-    env: { OCL_TEST_TIME_FACTOR: String(TIME_FACTOR) },
+    // BINGO_API_KEY: never the developer's real key (their shell may export one): tests that want
+    // Bingo point BINGO_API_KEY / BINGO_URL at a local fake themselves
+    env: { OCL_TEST_TIME_FACTOR: String(TIME_FACTOR), BINGO_API_KEY: "" },
   },
 });

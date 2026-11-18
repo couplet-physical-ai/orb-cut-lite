@@ -10,7 +10,11 @@ For the app's owners. Developer setup is in the repo's `README.md`; module contr
   health check `/api/health`. Public without SSO: `/api/health`, `/preview`, `/api/openapi.json`.
 - Services: **PostgreSQL** (cuts, members, live documents, versions, media and render rows, agent
   runs, keys) and **MinIO** (S3: media originals, proxies, posters, peaks, renders).
-- System packages: `ffmpeg`, `python3`, `python3-pil`, `fonts-dejavu-core` (the renderer).
+- System packages: `ffmpeg`, `python3`, `python3-pil`, `fonts-dejavu-core` (the renderer). Titles
+  in exports are drawn in Inter, the editor preview's font, from the repo's `renderer/fonts`
+  (Inter Display 4.1 SemiBold + Medium, OFL), so they need no system font; DejaVu is only the
+  fallback if those files are missing. `ORB_TITLE_FONT_DIR` points the renderer at another
+  directory holding `InterDisplay-SemiBold.ttf` / `InterDisplay-Medium.ttf`.
 - Surfaces: HTTP (SSO, `api_auth: both`: SSO or a personal `ocl_` key) and MCP at `/mcp`
   (internal). WebSockets are on (`/collab`).
 - LLM: `claude-sonnet-5-5` and `claude-opus-5-5` through the gateway, 60 requests a minute.
@@ -60,7 +64,8 @@ Optional knobs (defaults in brackets):
 | `MEDIA_TIMEOUT_FACTOR` [4], `MEDIA_TIMEOUT_MIN_MS` [per step], `MEDIA_TIMEOUT_MAX_MS` [12 h] | step time limits (see Limits) |
 | `MEDIA_PEAKS_MAX_SECONDS` [6 h] | longer audio gets no waveform (the media is still ready) |
 | `ORB_FFMPEG` | the ffmpeg to use (ffprobe beside it); else `ffmpeg` on `PATH` |
-| `BINGO_API_KEY` (manifest secret, optional), `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory for the Share search; without a key it lists only people who have used the app |
+| `BINGO_API_KEY` (manifest secret, optional), `BINGO_URL` [`https://bingo.apps.exowatt.com`] | the people directory: the Share search, and people's names and photos (the platform's SSO token carries only the email). Each person is looked up by exact email (`/api/v1/people/by-email/…`, nothing else is sent), cached in memory 6 h (not found: 30 min), at most 1.5 s of waiting per uncached person. Fails open: without a key, or while Bingo is down or slow, names fall back to the email ("Farce") and the Share search lists only people who have used the app; one `[people] Bingo profile lookup failed (…)` warning per 5 min, never the key |
+| `BINGO_PHOTO_HOSTS` (optional) | extra photo hosts (comma-separated, `*.example.com` for subdomains) for directory photos and the page's `img-src` CSP; built in: `lightspeed-photos.share.exowatt.com`, `avatars.slack-edge.com`, `secure.gravatar.com`, `*.googleusercontent.com`. A photo on any other host is dropped (initials instead) |
 | `COLLAB_STORE_DEBOUNCE_MS` [2000], `COLLAB_STORE_MAX_DEBOUNCE_MS` [10000] | how soon a live change is written to the database |
 | `COLLAB_TIMEOUT_MS` [30000] | close a socket after this long without a message or pong |
 | `COLLAB_MAX_UPDATE_BYTES` [8 MiB], `COLLAB_MAX_DOC_BYTES` [32 MiB] | size limits of one live update and one cut's document |
@@ -116,8 +121,8 @@ Optional knobs (defaults in brackets):
   `WORK_DIR/pytmp/<pid>` (wiped when the server starts using it; those of dead processes are swept
   when the workers start). Size the disk for it like `WORK_DIR/tmp`.
 - Children see only `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
-  ORB_FFPROBE, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (plus `PYTHONUNBUFFERED=1` for
-  the renderer): no API keys, S3 or database credentials.
+  ORB_FFPROBE, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (plus
+  `PYTHONUNBUFFERED=1` for the renderer): no API keys, S3 or database credentials.
 - Every child leads its own process group; when it ends (done, cancelled, timed out, killed) what
   is left of the group is killed, and so are the groups still running when the server exits.
   Cancel is SIGTERM to the renderer first (it removes its partial files), SIGKILL of the group

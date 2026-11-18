@@ -111,7 +111,19 @@ Notable semantics:
   (`COLLAB_CLOSE.archived`).
 - People: `GET /api/people` with an empty `q` suggests the caller's collaborators first (by
   shared cuts, then last seen), then other recent users, never the caller; Bingo only for a real
-  query.
+  query. One hit per email: a `users` hit Bingo's search also found takes Bingo's name, picture,
+  title and department; Bingo pictures outside the photo hosts are dropped.
+- Names and photos (`server/people.ts`): with `BINGO_API_KEY`, `resolveCaller` fills a caller's
+  name / picture from Bingo (`GET {BINGO_URL}/api/v1/people/by-email/{email}`, exact email match,
+  allowed domains only) unless it came from a verified token claim, so `/api/me`, awareness
+  (`sanitizeClientAwareness`), log entries, versions, agent runs and MCP edits carry it;
+  `touchUser` stores it (`users.name_source` / `picture_source`: `claim` > `bingo` > `email`; a
+  legacy NULL-source non-email-derived name counts as a claim). Read paths (`membersOf`, cut
+  cards, people search) apply `enrichPeople`: Bingo's name over an email-derived one, Bingo's
+  picture when none; they never write. In-memory cache per email: found 6 h (stale served while
+  one refresh runs), not found 30 min; a request waits at most 1.5 s for an uncached person; errors
+  back off 30 s (401/403: 5 min) and fail open. No key = no calls. The SPA's only CSP is
+  `img-src 'self' data: blob:` + the photo hosts (`imgSrcPolicy`, `BINGO_PHOTO_HOSTS`).
 - Media: `POST` checks type (415), size against `MAX_UPLOAD_BYTES` 8 GiB (413) and free disk
   (507, counting the declared bytes of uploads in flight); the `PUT` streams to storage while
   hashing, at most `MEDIA_UPLOAD_SLOTS` (4) at once per server (one more: 429 `busy`, `Retry-After:
@@ -294,14 +306,15 @@ through `render/cli.ts` (`python -m cutrender`, `OCL_PYTHON`/`PYTHON`, `ORB_FFMP
   server); `TMPDIR` is the job's scratch dir (`WORK_DIR/tmp/<pid>-<job>-*`) or
   `WORK_DIR/pytmp/<pid>` (wiped on first use; dead pids' swept at worker start); environment is
   an allowlist: `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
-  ORB_FFPROBE, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (+ `PYTHONUNBUFFERED=1` for the
-  renderer). Cancel: SIGTERM to the renderer, SIGKILL of the group 10 s later.
+  ORB_FFPROBE, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH`
+  (+ `PYTHONUNBUFFERED=1` for the renderer). Cancel: SIGTERM to the renderer, SIGKILL of the
+  group 10 s later.
 - Media and render error messages carry no stderr tails (logged as `[renderer] …`); a scratch
   dir that cannot be made (ENOSPC/EACCES) fails the job with "The server's work disk is full or
   not writable right now…".
 
 **`server/auth.ts`**: `resolveCaller(headers, url)`, `requireCaller(c)` (401), `type Caller`
-(`email, name, picture, auth: "sso" | "key" | "dev", keyId?`), `type AppEnv`,
+(`email, name, picture, auth: "sso" | "key" | "dev", keyId?, nameSource?, pictureSource?`), `type AppEnv`,
 `setApiKeyResolver(fn)` (installed by `registerKeyRoutes`), `ensureUser`, `touchUser`,
 `parseAudiences`, `emailAllowed`, `logRejected(reason)` (`[auth] rejected:` at most once a
 minute per reason, with the folded count). Dev identities (`?as=`, `x-dev-user`,
@@ -394,7 +407,8 @@ Read by the server (defaults in brackets):
 | `DEV_USER_EMAIL` | default dev identity (`NODE_ENV` development/test only) |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | LLM gateway for the agent |
 | `LLM_GATEWAY_URL`, `LLM_API_KEY` | fallback gateway settings |
-| `BINGO_API_KEY`, `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory for `/api/people` |
+| `BINGO_API_KEY`, `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory: `/api/people`, names and photos (`server/people.ts`) |
+| `BINGO_PHOTO_HOSTS` | extra photo hosts for directory pictures and the `img-src` CSP |
 | `OCL_PYTHON`, else `PYTHON` [`python3`] | the renderer's python |
 | `ORB_FFMPEG` | ffmpeg (ffprobe beside it), for the server and the renderer |
 | `RENDERER_DIR` [`renderer`], `WEB_DIR` [`dist/web`], `MIGRATIONS_DIR` [`migrations`] | paths |

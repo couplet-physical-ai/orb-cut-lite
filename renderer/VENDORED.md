@@ -19,6 +19,7 @@
 | `probe.py` | `orb/cut/probe.py` | `76a44abd64b0afaf3eb2888896b93fff26f9cf6754c8b1357110c0d112a39da5` |
 | `errors.py` | shim: `OrbError` from `orb/lang.py`, `Cancelled` from `orb/cut/api.py` (same constructors) | — |
 | `__init__.py` | new (package marker, `UPSTREAM` constant) | — |
+| `../fonts/` | new: Inter 4.1 SemiBold + Medium and the OFL (see *Fonts*) | — |
 | `frame.py` | new: one composited frame as a JPEG, through render's segment machinery | — |
 | `proxy.py` | new: short-GOP H.264 edit proxies | — |
 | `__main__.py` | new: the CLI (README.md); `has_sound` copied from `orb/cut/ops.py` | — |
@@ -70,6 +71,16 @@ present plumbing).
   (`SHADOW_ALPHA` 0.55, offset 0.04 x size, blur 0.125 x size, the preview's CSS) and drawtext uses
   `shadowcolor/shadowy` instead of `box=1`. An explicit `style.bg` still boxes any alignment.
   `test_render.Titles.test_centre_title_box_only_when_asked_like_the_preview` covers it.
+- **Titles are drawn in the preview's Inter** (2026-11-17): `font_file` first looks for
+  `InterDisplay-SemiBold.ttf` (titles; the preview's weight 650) / `InterDisplay-Medium.ttf`
+  (subtitles; the preview's 500) in `$ORB_TITLE_FONT_DIR`, then in the renderer's own `fonts/`
+  (`FONT_DIR_ENV`, `BUNDLED_FONT_DIR`, `INTER`), and only then walks upstream's `BOLD` /
+  `REGULAR` system lists (unchanged). Upstream drew Helvetica Neue on a Mac and DejaVu on the
+  server, while the editor draws Inter (web `generators.ts`, which cut-lite also changed to put
+  Inter first: see web/cut/VENDORED.md), so an export looked different on every machine.
+  Subtitles move from a Regular face to Medium (the preview's weight).
+  `test_render.Titles.test_bundled_fonts_are_inter_4_1`, `test_font_lookup_prefers_inter` and
+  `test_a_title_is_drawn_in_inter` (ink width = Inter Display's) cover it.
 
 ### `probe.py`
 
@@ -93,6 +104,50 @@ present plumbing).
   (`tests/fixtures/media/make.ts` `keyframes`) now reads `-of json`. `test_cli.test_proxy` asserts
   the keyframes from packets, which never had the problem.
 
+## Fonts (`fonts/`, new)
+
+Static Inter from the official release `rsms/inter` **v4.1**
+(<https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip>, sha256
+`9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`; the release publishes no
+digest, so the chain is: its `web/InterVariable.woff2` is byte-identical to the editor's
+`web/assets/fonts/InterVariable.woff2`, sha256
+`693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3`, i.e. the same Inter the preview
+draws). Copied byte for byte (checked by `test_bundled_fonts_are_inter_4_1`):
+
+| fonts/ | in the zip | bytes | sha256 |
+| --- | --- | --- | --- |
+| `InterDisplay-SemiBold.ttf` | `extras/ttf/InterDisplay-SemiBold.ttf` | 418540 | `0310d7a325896129730c6c8cf9a6e0f81ee258bedf77b1ff059b2a7b75f74e02` |
+| `InterDisplay-Medium.ttf` | `extras/ttf/InterDisplay-Medium.ttf` | 416668 | `99665c256585aeaab2d06950c2d7715cca8fd7883c2d0e7a421b8b287e1f17de` |
+| `Inter-LICENSE.txt` | `LICENSE.txt` (SIL Open Font License 1.1) | 4380 | `262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a` |
+
+Why these two:
+
+- **Display, not text Inter.** Inter 4's variable font has an optical-size axis and browsers set
+  it from the font size (`font-optical-sizing: auto`, clamped to 14–32 px): the preview's titles
+  (64 doc px by default) and subtitles (32) are drawn with the display design (opsz 32), which is
+  narrower and tighter than the text cut. Measured on a 1080p frame (WebKit preview vs Pillow):
+  "Austin walkthrough" at size 72 is 471 px wide in the preview, 474 in Inter Display SemiBold,
+  502 in text Inter SemiBold, 496 in Helvetica Neue. Titles under 32 doc px get a slightly
+  wider-spaced design in the browser than here; nothing else differs in kind.
+- **SemiBold for the title.** The preview's title weight is 650, which has no static face.
+  SemiBold (600) matches the preview's width (Bold, 700: 487 px, 3% wider and heavier) and is the
+  weight upstream's own lookup already wanted. Subtitles: 500 = Medium.
+- **TTF over OTF**: 0.42 MB each against 0.63 MB; both Pillow and ffmpeg's drawtext read them.
+
+`packaging/build.mjs` copies `fonts/*.{ttf,otf,txt}` into the release tarball and
+`scripts/release.sh` checks they are there; the platform container runs from the repo, so it has
+them too.
+
+## Upstream status
+
+Upstreamed to Orb in `61750bb` (Exowatt-ExoDyne/orb main, on top of `e9a7357`): the
+colour fix and both pipe closes (render.py), the removed accent bar and the centre/top title
+parity (titles.py; Orb's own preview `app/src/lib/cut/preview/generators.ts` draws titles the
+same way), plus Orb's live-overlay lower third lost its orange accent bar
+(`OverlayLayer.svelte`). Not sent: `frame_range`, probe's `format` / `max_bytes` (cut-lite
+features), the teal waveform (a palette choice, not a stripe) and the bundled fonts (a cut-lite
+packaging decision; Orb keeps its system-font lookup).
+
 ## Not changed (on purpose)
 
 - Frame-exact semantics, segment planning, ramps/transitions, audio batching, x264 presets, VBV
@@ -112,4 +167,5 @@ flags, all doc rules, colours, timecode, chapter lookup, Studio's shared fixture
 Left out: the 3 s high-motion-noise peak-bitrate test (slow; the VBV flags are still asserted on
 the encoder command), the cloud validator parity checks (the cloud's source is not here) and the
 live-command tests (`live.py` is not vendored). Added: frame ranges, no accent stripe, titles
-left out with a warning when nothing can draw them, and the CLI suite (`test_cli.py`).
+left out with a warning when nothing can draw them, the bundled Inter (checksums, lookup order,
+ink width), and the CLI suite (`test_cli.py`).

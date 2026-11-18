@@ -11,6 +11,7 @@ import { dirname, extname, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { Context } from "hono";
 import { config } from "./config";
+import { imgSrcPolicy } from "./people";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -68,10 +69,13 @@ export async function serveSpa(c: Context): Promise<Response> {
     const r = await fileResponse(file, c.req.method, immutable ? "public, max-age=31536000, immutable" : "no-cache");
     // the install-only service worker (web/public/pwa/sw.js) controls the whole app
     if (r && pathname === "/pwa/sw.js") r.headers.set("service-worker-allowed", "/");
+    if (r && extname(pathname).toLowerCase() === ".html") r.headers.set("content-security-policy", imgSrcPolicy());
     if (r) return r;
     if (extname(pathname)) return c.text("Not found", 404);
   }
   const index = await fileResponse(resolve(root, "index.html"), c.req.method, "no-cache");
+  // avatars come from the directory's photo hosts only (server/people.ts imgSrcPolicy)
+  index?.headers.set("content-security-policy", imgSrcPolicy());
   return index ?? c.text("The web app is not built (run `npm run build`).", 503);
 }
 

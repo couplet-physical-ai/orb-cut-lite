@@ -229,7 +229,8 @@ describe.skipIf(!DB)("members and sharing (Postgres)", () => {
     let mode: "ok" | "fail" | "slow" = "ok";
     const seen: { auth?: string; url: string }[] = [];
     const bingoPeople = () => [
-      { email: `Olga.Bingo.${tag}@exowatt.com`, name: "Olga Bingo", title: "Engineer", department: { name: "Software" }, status: "ACTIVE", picture: "https://x/p.png" },
+      { email: `Olga.Bingo.${tag}@exowatt.com`, name: "Olga Bingo", title: "Engineer", department: { name: "Software" }, status: "ACTIVE", picture: "https://lightspeed-photos.share.exowatt.com/p.png" },
+      { email: `elsewhere.${tag}@exowatt.com`, name: "Elsewhere", status: "ACTIVE", picture: "https://x/p.png" },
       { email: owner, name: "Olga (dup)", status: "ACTIVE" },
       { email: `gone.${tag}@exowatt.com`, name: "Gone", status: "TERMINATED" },
       { email: `outside.${tag}@gmail.com`, name: "Outside", status: "ACTIVE" },
@@ -237,6 +238,8 @@ describe.skipIf(!DB)("members and sharing (Postgres)", () => {
 
     beforeAll(async () => {
       bingo = createServer((req: IncomingMessage, res) => {
+        // per-person profile lookups (server/people.ts, for every signed-in caller): nobody is known
+        if (req.url?.startsWith("/api/v1/people/by-email/")) return void res.writeHead(404).end();
         seen.push({ auth: req.headers.authorization, url: req.url ?? "" });
         if (mode === "fail") {
           res.writeHead(500).end("boom");
@@ -305,9 +308,12 @@ describe.skipIf(!DB)("members and sharing (Postgres)", () => {
       seen.length = 0;
       const r = await api<PersonHit[]>(`/api/people?q=${encodeURIComponent(`olga.${tag}`)}`, { as: viewer });
       expect(r.status).toBe(200);
+      // one hit per email; the directory's name / photo / title win for someone in both
       expect(r.body).toEqual([
-        { email: owner, name: "Olga Owner", picture: null, source: "users" },
-        { email: `olga.bingo.${tag}@exowatt.com`, name: "Olga Bingo", picture: "https://x/p.png", title: "Engineer", department: "Software", source: "bingo" },
+        { email: owner, name: "Olga (dup)", picture: null, title: null, department: null, source: "users" },
+        { email: `olga.bingo.${tag}@exowatt.com`, name: "Olga Bingo", picture: "https://lightspeed-photos.share.exowatt.com/p.png", title: "Engineer", department: "Software", source: "bingo" },
+        // a photo outside the photo hosts (the CSP's img-src) is dropped
+        { email: `elsewhere.${tag}@exowatt.com`, name: "Elsewhere", picture: null, title: null, department: null, source: "bingo" },
       ]);
       expect(seen).toHaveLength(1);
       expect(seen[0].auth).toBe("Bearer test-bingo-key");

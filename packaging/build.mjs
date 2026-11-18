@@ -10,6 +10,7 @@
 //   dist/server/{index,migrate}.js  the server, fully bundled (every npm dependency inside; no node_modules)
 //   dist/web/                   the SPA (vite build)
 //   renderer/cutrender/*.py     the Python renderer (stdlib + optional Pillow)
+//   renderer/fonts/             Inter Display SemiBold + Medium (.ttf) and their OFL: the titles' font in exports
 //   migrations/*.sql, scripts/install.sh, package.json, README.md, cli/README.md
 //
 // Pure JS + Python: one tarball for macOS (arm64, x86_64) and Linux. Nothing native is bundled:
@@ -99,6 +100,7 @@ const copyFiles = (from, to, keep) => {
 };
 copyFiles(join(repo, "renderer", "cutrender"), join(stage, "renderer", "cutrender"), (f) => f.endsWith(".py"));
 copyFiles(join(repo, "renderer"), join(stage, "renderer"), (f) => f.endsWith(".md"));
+copyFiles(join(repo, "renderer", "fonts"), join(stage, "renderer", "fonts"), (f) => /\.(ttf|otf|txt)$/.test(f));
 copyFiles(join(repo, "migrations"), join(stage, "migrations"), (f) => f.endsWith(".sql"));
 mkdirSync(join(stage, "scripts"), { recursive: true });
 cpSync(join(repo, "scripts", "install.sh"), join(stage, "scripts", "install.sh"));

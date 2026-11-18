@@ -10,9 +10,12 @@ PYTHONPATH=renderer python3 -m cutrender <command> [options]
 
 Needs Python ≥ 3.11 (stdlib only), ffmpeg + ffprobe with libx264 (5.1 or newer; Debian bookworm's
 5.1.2 and Homebrew's 9.0 are both tested), and optionally Pillow (titles are drawn with Pillow when
-it imports, else with ffmpeg's `drawtext`, else left out with a `warning` event). Fonts: Helvetica
-Neue on a Mac, else Inter / Noto Sans / Liberation Sans / DejaVu Sans (`fonts-dejavu-core` on the
-server). `ORB_FFMPEG=/path/to/ffmpeg` picks the ffmpeg (ffprobe is taken from beside it), else
+it imports, else with ffmpeg's `drawtext`, else left out with a `warning` event). Fonts: titles
+are drawn in Inter, the editor preview's font, from `renderer/fonts` (Inter Display 4.1: SemiBold
+for the title, Medium for the subtitle, OFL; shipped with the repo and the release tarball, so no
+system font is needed anywhere); `ORB_TITLE_FONT_DIR=/dir` uses that directory's
+`InterDisplay-SemiBold.ttf` / `InterDisplay-Medium.ttf` first. Only when neither has them: Helvetica Neue on a Mac, else Inter / Noto
+Sans / Liberation Sans / DejaVu Sans (`fonts-dejavu-core` on the server). `ORB_FFMPEG=/path/to/ffmpeg` picks the ffmpeg (ffprobe is taken from beside it), else
 `ffmpeg` on `PATH`, else Homebrew's.
 
 ## Output protocol (all commands)

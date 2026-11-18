@@ -20,6 +20,7 @@ import { emailAllowed, requireCaller, setApiKeyResolver, type AppEnv, type Calle
 import { closeKeyConnections } from "../collab";
 import { dbConfigured, iso, maybeOne, query } from "../db";
 import { apiError, isUuid, readJson } from "../http";
+import { isPlaceholderName, type NameSource, type PictureSource } from "../people";
 
 /** endpoints of this module that are still 501 (none) */
 export const KEY_STUBS = [] as const;
@@ -69,8 +70,8 @@ const lastTouch = new Map<string, number>();
 export async function resolveApiKey(token: string): Promise<Caller | null> {
   if (!dbConfigured() || !looksLikeApiKey(token) || token.length > 200) return null;
   const hash = hashSecret(token);
-  const row = await maybeOne<KeyRow & { user_name: string | null; picture: string | null }>(
-    `select k.*, u.name as user_name, u.picture
+  const row = await maybeOne<KeyRow & { user_name: string | null; picture: string | null; name_source: NameSource | null; picture_source: PictureSource | null }>(
+    `select k.*, u.name as user_name, u.picture, u.name_source, u.picture_source
        from api_keys k
        left join users u on u.email = k.owner_email
       where k.key_hash = $1`,
@@ -88,7 +89,12 @@ export async function resolveApiKey(token: string): Promise<Caller | null> {
     lastTouch.set(row.id, now);
     void query("update api_keys set last_used_at = now() where id = $1", [row.id]).catch(() => {});
   }
-  return { email: row.owner_email, name: row.user_name || nameFromEmail(row.owner_email), picture: row.picture ?? null, auth: "key", keyId: row.id };
+  // the stored profile; resolveCaller then lets Bingo refresh what is not a claim (a NULL source
+  // is a legacy row: its non-email-derived name / its picture could only have come from a claim)
+  const name = row.user_name || nameFromEmail(row.owner_email);
+  const nameSource: NameSource = row.name_source ?? (isPlaceholderName(name, row.owner_email) ? "email" : "claim");
+  const pictureSource: PictureSource | null = row.picture ? (row.picture_source ?? "claim") : null;
+  return { email: row.owner_email, name, picture: row.picture ?? null, auth: "key", keyId: row.id, nameSource, pictureSource };
 }
 
 const CreateKey = z.strictObject({ name: z.string().trim().min(1, "name is required").max(80) });
