@@ -48,7 +48,7 @@ cask "orb-cut-lite-app" do
 
 ${url_stanza}
   name "Orb Cut Lite"
-  desc "Collaborative, agent-driven video editor (Mac app)"
+  desc "Collaborative, agent-driven video editor"
   homepage "https://orb-cut-lite.docs.exowatt.com/desktop/"
 
   # No livecheck polling: the feed is internal-only and scripts/release-mac.sh re-renders this
