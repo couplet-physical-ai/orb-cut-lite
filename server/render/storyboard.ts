@@ -9,7 +9,9 @@
  *   inside a transition, its label names both sides: "0:20 · “A” -> “B” (crossfade)".
  * - `renderStoryboard` draws each cell through `renderFrameJpeg` (the export's own frame path; 2
  *   at once; the frame bare), draws every label in a strip BELOW its frame (one `cutrender labels`
- *   run: Pillow, else drawtext; FIXES item 4: labels never hide a top title), turns failing cells into
+ *   run: Pillow, else drawtext; FIXES item 4: labels never hide a top title; room for two lines: a
+ *   long label wraps, without media file extensions (`imageLabel`), and only a label longer than two
+ *   lines ends in "…"; `cells[].label` stays complete), turns failing cells into
  *   dark placeholders (`cells[i].error` says why, drawn by the renderer's title code on a blank COPY of
  *   the doc) and tiles frames + strips with ffmpeg's `vstack` + `tile` filters
  *   in a scratch directory (own process group, 20 s timeout). Limits: long side ≤ `maxSide` (the
@@ -316,13 +318,30 @@ export function defaultColumns(n: number, doc: Pick<CutDoc, "width" | "height">)
   return Math.max(1, Math.min(12, c, n));
 }
 
+/** lines of label text a strip has room for (a longer label wraps; past that it ends in "…") */
+export const STORYBOARD_LABEL_LINES = 2;
+
 /**
  * The label strip under each frame (FIXES item 4: labels never cover the picture) for a cell `cellW`
- * wide: its text size (px, 11..22, ~4.5 % of the cell) and its height (even, ~1.9 lines).
+ * wide: its text size (px, 11..22, ~4.5 % of the cell) and its height (even, ~3.1 sizes: two lines of
+ * 1.22 sizes and a little room above and below; renderer/cutrender/labels.py `fit_lines`).
  */
-export function labelStrip(cellW: number): { height: number; size: number } {
+export function labelStrip(cellW: number): { height: number; size: number; lines: number } {
   const size = Math.max(11, Math.min(22, cellW * 0.045));
-  return { size: Math.round(size * 10) / 10, height: Math.max(2, Math.round((size * 1.9) / 2) * 2) };
+  return { size: Math.round(size * 10) / 10, height: Math.max(2, Math.round((size * 3.1) / 2) * 2), lines: STORYBOARD_LABEL_LINES };
+}
+
+/** the media file extensions an image label leaves out (shared/protocol/media.ts mediaKindOf, and a few more) */
+const MEDIA_EXT = /\.(?:mp4|m4v|mov|webm|mkv|avi|mpe?g|mts|mp3|m4a|wav|aac|flac|ogg|opus|aiff?|png|jpe?g|webp|gif|heic|tiff?)”/gi;
+
+/**
+ * A label as the IMAGE shows it when it is too long for one line: every quoted name without its
+ * media file extension (`0:06;22 · “sunrise.mp4” -> “layout-robot.mp4” (crossfade)` ->
+ * `0:06;22 · “sunrise” -> “layout-robot” (crossfade)`). A name that is only an extension is kept.
+ * The renderer picks it (labels.py `label_lines`); `cells[].label` and the text answer keep the full one.
+ */
+export function imageLabel(label: string): string {
+  return label.replace(MEDIA_EXT, (ext, at: number) => (at > 0 && label[at - 1] !== "“" ? "”" : ext));
 }
 
 /** the whole board's size for a grid of cells (each `strip` px of label below its frame) */
@@ -331,8 +350,8 @@ export function boardSize(columns: number, rows: number, cell: { w: number; h: n
   return { width: columns * cell.w + (columns - 1) * padding + 2 * margin, height: rows * (cell.h + strip) + (rows - 1) * padding + 2 * margin };
 }
 
-/** the largest even cell width ≤ `want` whose board fits `maxSide` on both sides */
-function fitCellWidth(doc: Pick<CutDoc, "width" | "height">, want: number, columns: number, rows: number, maxSide: number, labels: boolean): number {
+/** the largest even cell width ≤ `want` whose board (frames + their label strips) fits `maxSide` on both sides */
+export function fitCellWidth(doc: Pick<CutDoc, "width" | "height">, want: number, columns: number, rows: number, maxSide: number, labels: boolean): number {
   let w = Math.max(MIN_CELL_WIDTH, Math.floor(want / 2) * 2);
   while (w > MIN_CELL_WIDTH) {
     const b = boardSize(columns, rows, cellSize(doc, w), labels ? labelStrip(w).height : 0);
@@ -599,12 +618,17 @@ function placeholderReason(error: string | null): string {
 
 /**
  * The label strips (label_000.png …) under the cells: one `python -m cutrender labels` run (Pillow,
- * else ffmpeg drawtext). false when they could not be drawn (no text renderer, a failure, no time
+ * else ffmpeg drawtext), each label on up to `strip.lines` lines, its `short` form (`imageLabel`)
+ * when it does not fit one. false when they could not be drawn (no text renderer, a failure, no time
  * left): the board then has no strips and the labels are only in cells[].
  */
-async function drawStrips(dir: string, labels: string[], width: number, strip: { height: number; size: number }, signal: AbortSignal | undefined, deadline: number): Promise<boolean> {
+async function drawStrips(dir: string, labels: string[], width: number, strip: { height: number; size: number; lines: number }, signal: AbortSignal | undefined, deadline: number): Promise<boolean> {
   const spec = join(dir, "labels.json");
-  await writeFile(spec, JSON.stringify({ width, height: strip.height, size: strip.size, bg: LABEL_BG, color: LABEL_COLOR, labels: labels.map((text, i) => ({ text, out: join(dir, `label_${String(i).padStart(3, "0")}.png`) })) }));
+  const items = labels.map((text, i) => {
+    const short = imageLabel(text);
+    return { text, ...(short !== text ? { short } : {}), out: join(dir, `label_${String(i).padStart(3, "0")}.png`) };
+  });
+  await writeFile(spec, JSON.stringify({ width, height: strip.height, size: strip.size, lines: strip.lines, bg: LABEL_BG, color: LABEL_COLOR, labels: items }));
   try {
     const res = await runCli<{ text?: boolean }>("labels", [`--spec=${spec}`], { signal, timeoutMs: Math.max(5_000, Math.min(LABELS_TIMEOUT_MS, deadline + 10_000 - Date.now())), tmpDir: dir });
     if (res.text === false) console.warn("[storyboard] no Pillow and no ffmpeg drawtext: label strips are blank");

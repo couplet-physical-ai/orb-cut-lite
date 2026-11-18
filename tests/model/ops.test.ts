@@ -328,7 +328,7 @@ describe("clip edits", () => {
     const B = byId(a, "c_b");
     expect(A.out).toBe(90);
     expect(clipEnd(A) - B.start).toBe(15);
-    expect(B.transition_in).toEqual({ kind: "dip_black", frames: 15 });
+    expect(B.transition_in).toEqual({ kind: "dip_black", frames: 15, made: { head: 0, tail: 10, slide: 5 } });
   });
   it("transition: needs an adjacent previous clip", () => {
     const d = doc([clip({ id: "c_a", start: 0 }), clip({ id: "c_b", start: 40 })]);

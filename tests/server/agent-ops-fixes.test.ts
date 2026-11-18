@@ -53,7 +53,7 @@ describe("transition modes (D2)", () => {
     expect(span(r.doc, "c_a")).toEqual([0, 60, 30, 90]);
     expect(span(r.doc, "c_b")).toEqual([40, 100, 120, 180]);
     expect(span(r.doc, "c_c")).toEqual([100, 160, 0, 60]);
-    expect(r.summary).toBe("added a 0.7 s crossfade between “A” and “B”: moved “B” (c_b) 0.7 s earlier (also shifted “C” (c_c))");
+    expect(r.summary).toBe("added a 0.7 s crossfade between “A” and “B”: moved “B” (c_b) and the clip after it 0.7 s earlier");
     const ch = r.results[0].changes!;
     expect(ch.map((c) => [c.id, c.action, c.before?.start, c.after?.start])).toEqual([
       ["c_b", "moved", 60, 40],
@@ -67,7 +67,7 @@ describe("transition modes (D2)", () => {
     expect(span(r.doc, "c_a")).toEqual([0, 70, 30, 100]);
     expect(span(r.doc, "c_b")).toEqual([50, 120, 110, 180]);
     expect(span(r.doc, "c_c")).toEqual([120, 180, 0, 60]);
-    expect(r.summary).toBe("added a 0.7 s dip to black between “A” and “B”: “A” (c_a) runs 0.3 s longer (its tail handle); “B” (c_b) starts 0.3 s earlier (its head handle)");
+    expect(r.summary).toBe("added a 0.7 s dip to black between “A” and “B”: “A” (c_a) is now 2.3 s (was 2 s): 0.3 s of its tail handle; “B” (c_b) is now 2.3 s (was 2 s): it starts 0.3 s earlier (its head handle)");
   });
 
   it("extend without enough handle: the error says what each side has and the fixes", () => {
@@ -86,7 +86,7 @@ describe("transition modes (D2)", () => {
     // C has no head handle: B's tail (sunrise 180-240) gives all 20 frames
     expect(span(r.doc, "c_b")).toEqual([60, 140, 120, 200]);
     expect(span(r.doc, "c_c")).toEqual([120, 180, 0, 60]);
-    expect(r.summary).toMatch(/“B” \(c_b\) runs 0\.7 s longer \(its tail handle\)$/);
+    expect(r.summary).toBe('added a 0.7 s crossfade between “B” and “C”: “B” (c_b) is now 2.7 s (was 2 s): 0.7 s of its tail handle (mode "overlap" keeps every clip\'s length; removing the transition gives this back)');
   });
 });
 
@@ -96,7 +96,7 @@ describe("titles stack instead of replacing (D3)", () => {
     expect(clipById(r.doc, "c_t1")!.track).toBe("t_o1");
     const t2 = r.doc.tracks.find((t) => t.id === clipById(r.doc, "c_t2")!.track)!;
     expect(t2).toMatchObject({ kind: "overlay", name: "Titles 2" });
-    expect(r.results[1].summary).toBe('added title “World” at 0:01 for 2 s on a new track Titles 2 (Titles has title “Hello” (c_t1) there; placement "overwrite" replaces it)');
+    expect(r.results[1].summary).toBe('added title “World” at 0:01 for 2 s and went on a new track Titles 2 (Titles is busy there with title “Hello” (c_t1); to replace it instead, use placement "overwrite")');
     // a third one at a free time stays on Titles; one more over both uses the existing Titles 2? no: it is taken, so Titles 3
     const r2 = ok(applyBatch(r.doc, [{ op: "title", text: "Late", start: "4s", duration: "1s", id: "c_t3" }, { op: "title", text: "Over", start: "1.5s", duration: "1s", id: "c_t4" }], ctx));
     expect(clipById(r2.doc, "c_t3")!.track).toBe("t_o1");
@@ -146,7 +146,7 @@ describe("item 8: set_clip media, add_clip end, at, roll, the music bed", () => 
     expect(r.summary).toBe("set “B” to media “hive-set.mp4”");
     r = ok(applyBatch(d, [{ op: "set_clip", clips: ["c_a"], media: "short" }], ctx));
     expect(clipById(r.doc, "c_a")).toMatchObject({ media: "m_short", in: 30, out: 45 });
-    expect(r.summary).toBe("set “A” to media “short.mp4” (“short.mp4” is only 1.5 s long, so “A” (c_a) is shorter now)");
+    expect(r.summary).toBe("set “A” to media “short.mp4” (“short.mp4” is only 1.5 s long, so “A” (c_a) is now 0.5 s (was 2 s))");
     // an in point past the new media's end starts over at 0
     r = ok(applyBatch(d, [{ op: "set_clip", clips: ["c_b"], media: "m_short" }], ctx));
     expect(clipById(r.doc, "c_b")).toMatchObject({ in: 0, out: 45 });
@@ -320,7 +320,7 @@ describe("letterbox notes (item 14) and per-op changes (item 6)", () => {
 
   it("every op result lists its own changes; side effects name ids (insert's split-off tail)", () => {
     const r = ok(applyBatch(shots(), [{ op: "add_clip", media: "m_short", start: 30, mode: "insert", id: "c_ins" }, { op: "set_clip", clips: ["c_c"], volume: 0.5 }], ctx));
-    expect(r.results[0].summary).toMatch(/^inserted “short.mp4” on V1 at 0:01 \(1\.5 s\) \(also trimmed “A” \(c_a\), split off “A” \(c_\w+\) and shifted “B” \(c_b\) and “C” \(c_c\)\)$/);
+    expect(r.results[0].summary).toMatch(/^inserted “short.mp4” on V1 at 0:01 \(1\.5 s\) \(also trimmed “A” \(c_a\) to 1 s \(was 2 s\), split off “A” \(c_\w+\) and shifted “B” \(c_b\) and “C” \(c_c\)\)$/);
     const kinds = r.results[0].changes!.map((c) => `${c.action} ${c.id}`);
     expect(kinds).toEqual(expect.arrayContaining(["created c_ins", "trimmed c_a", "moved c_b", "moved c_c"]));
     expect(r.results[1].changes).toEqual([expect.objectContaining({ kind: "clip", id: "c_c", action: "changed", fields: [{ field: "volume", from: 1, to: 0.5 }] })]);

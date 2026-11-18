@@ -6,6 +6,7 @@
  */
 import { chapterRange, sequenceDuration, trackClips } from "../../shared/model/doc";
 import { CLIP_DEFAULTS, clipEnd, type Clip, type CutDoc, type CutMedia, type TitleGenerator } from "../../shared/model/types";
+import { layerSize, presetOf } from "../../shared/model/transform";
 import { normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import { durLabel, pct, tc, truncate } from "./format";
 
@@ -36,7 +37,9 @@ function clipLine(c: Clip, doc: CutDoc, media?: ReadonlyMap<string, CutMedia>): 
     const m = media?.get(c.media);
     parts.push(`media ${c.media}${m ? ` “${m.name}”` : ""} src ${c.in}–${c.out}`);
   } else if (g?.kind === "title") {
-    parts.push(`title “${truncate(g.text ?? "", 80)}”${g.subtitle ? ` / “${truncate(g.subtitle, 60)}”` : ""} (${g.align ?? "center"}${g.style && Object.keys(g.style).length ? `, style ${JSON.stringify(g.style)}` : ""})`);
+    // POLISH 10: a placed title shows where it is ("top left, 100% size"), never its unused align
+    const where = c.transform ? placementWords(c, doc, media) : (g.align ?? "center");
+    parts.push(`title “${truncate(g.text ?? "", 80)}”${g.subtitle ? ` / “${truncate(g.subtitle, 60)}”` : ""} (${where}${g.style && Object.keys(g.style).length ? `, style ${JSON.stringify(g.style)}` : ""})`);
   } else if (g?.kind === "solid") {
     parts.push(`solid ${g.color}`);
   } else if (g) {
@@ -48,14 +51,26 @@ function clipLine(c: Clip, doc: CutDoc, media?: ReadonlyMap<string, CutMedia>): 
   if (c.volume !== CLIP_DEFAULTS.volume) props.push(`volume ${pct(c.volume)}`);
   if (c.opacity !== CLIP_DEFAULTS.opacity) props.push(`opacity ${pct(c.opacity)}`);
   if (c.fit !== CLIP_DEFAULTS.fit) props.push(`fit ${c.fit}`);
-  // placement (D1): the layer's centre as a fraction of the frame and its scale (absent = full frame)
-  if (c.transform) props.push(`transform x ${round4(c.transform.x)} y ${round4(c.transform.y)} scale ${round4(c.transform.scale)}`);
+  // placement (D1): the layer's centre as a fraction of the frame and its scale (absent = full frame);
+  // a media/solid layer on a preset says it ("top right, 15% size") before the numbers
+  if (c.transform) props.push(`${g?.kind === "title" ? "" : `${placementWords(c, doc, media)}: `}transform x ${round4(c.transform.x)} y ${round4(c.transform.y)} scale ${round4(c.transform.scale)}`);
   if (c.fade_in) props.push(`fade in ${c.fade_in} f`);
   if (c.fade_out) props.push(`fade out ${c.fade_out} f`);
   if (c.transition_in) props.push(`${c.transition_in.kind === "dip_black" ? "dip to black" : "crossfade"} in ${c.transition_in.frames} f`);
   if (c.color) props.push(`color ${c.color}`);
   if (props.length) parts.push(`[${props.join(", ")}]`);
   return parts.join("  ");
+}
+
+/** a placed clip's position in words: "top left, 100% size" (a preset), else "placed at x 0.3, y 0.2, 50% size" */
+export function placementWords(c: Clip, doc: CutDoc, media?: ReadonlyMap<string, CutMedia>): string {
+  const t = c.transform;
+  if (!t) return "full frame";
+  const m = c.media ? media?.get(c.media) : null;
+  const p = presetOf(t, { doc, size: layerSize(doc, c, m) });
+  const size = `${pct(t.scale)} size`;
+  if (p) return `${p === "center" ? "centred" : p.replace("_", " ")}, ${size}`;
+  return `placed at x ${round4(t.x)}, y ${round4(t.y)}, ${size}`;
 }
 
 /** where people are: "Alice Ortiz (alice@…, human) at 120 (00:00:04:00), selected c_a" */

@@ -236,11 +236,24 @@ The server stores it per media (`audio_levels`, used by `target_lufs`). Works on
 python3 -m cutrender labels --spec SPEC.json      # or --spec - (stdin)
 ```
 
-The storyboard's label strips, all in one process: SPEC is `{width, height, size, bg?, color?,
-labels: [{text, out}]}` (1..64 labels) and each label becomes a `width × height` PNG at `out`: the
-`bg` colour with the text left-aligned at `size` px in the bundled Inter Medium, cut with "…" when too
-long. Pillow draws it, else ffmpeg `drawtext`; with neither the strips are blank. Done line:
-`{"event":"done","labels":N,"width":W,"height":H,"text":true|false,"drawn_with":"pillow"|"drawtext"|null}`.
+The storyboard's label strips, all in one process: SPEC is `{width, height, size, lines?, bg?,
+color?, labels: [{text, short?, out}]}` (1..64 labels) and each label becomes a `width × height` PNG
+at `out`: the `bg` colour with the text left-aligned at `size` px in the bundled Inter Medium, on up
+to `lines` lines (default and cap: as many as fit `height`, at most 4; 1.22 sizes a line), the block
+centred vertically. A label that fits one line is drawn as is. A longer one is drawn as its `short`
+form when given (the storyboard sends the label without media file extensions: `“sunrise.mp4”` ->
+`“sunrise”`) and wrapped (`labels.wrap`):
+
+- at spaces; when the rest still fits, the last break after `" · "` or before `"->"` wins over a
+  fuller first line (`0:06;22 · “sunrise”` / `-> “layout-robot” (crossfade)`), and no line ends on
+  `->` or starts with `·` when another break will do;
+- a word is broken only when it is wider than a line by itself;
+- what still does not fit is cut with "…" at the end of the last line.
+
+Pillow measures with the font; the ffmpeg `drawtext` fallback estimates 0.55 em a character and draws
+one `drawtext` filter (and text file) per line (ffmpeg 5.1+). With neither the strips are blank. Done
+line: `{"event":"done","labels":N,"width":W,"height":H,"lines":L,"text":true|false,"drawn_with":"pillow"|"drawtext"|null}`
+(`lines`: the most a label may use).
 
 ### `check`
 

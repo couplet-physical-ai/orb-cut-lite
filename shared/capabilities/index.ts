@@ -32,8 +32,10 @@ export { STORYBOARD_LIMITS } from "./look";
  * when the server's is newer than the one it was built with: use `ocl call` for the new tools).
  */
 // 1: the phase-1 registry (fe8683d, never served); 2: the first one served (v0.2): + cut_undo
-// `change`, `media_frame` times as --at in the CLI, per-tool `errors`.
-export const REGISTRY_VERSION = 3;
+// `change`, `media_frame` times as --at in the CLI, per-tool `errors`. 3: phase 3 (transform,
+// gain, modes, change reports). 4: v0.2.0 polish: cut_edit `plan_id` (in + out), remove_transition
+// `mode`, scenes_from_clips `boundary`, clips[].transition_in.made.
+export const REGISTRY_VERSION = 4;
 
 /** every capability, in documentation order */
 export const CAPABILITIES = [

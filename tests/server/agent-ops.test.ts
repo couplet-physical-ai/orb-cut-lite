@@ -162,10 +162,12 @@ describe("ops", () => {
   it("transition: dip to black between touching clips (by incoming or outgoing clip); refuses gaps; removes", () => {
     let r = ok(applyBatch(twoClips(), [{ op: "transition", after: "c_a", kind: "dip_black", duration: "1s" }], ctx));
     const b = clipById(r.doc, "c_b")!;
-    expect(b.transition_in).toEqual({ kind: "dip_black", frames: 30 });
-    expect(r.summary).toBe("added a 1 s dip to black between “Intro” and “Broll”: “Broll” (c_b) starts 1 s earlier (its head handle)");
+    expect(b.transition_in).toEqual({ kind: "dip_black", frames: 30, made: { head: 30, tail: 0, slide: 0 } });
+    expect(r.summary).toBe('added a 1 s dip to black between “Intro” and “Broll”: “Broll” (c_b) is now 5 s (was 4 s): it starts 1 s earlier (its head handle) (mode "overlap" keeps every clip\'s length; removing the transition gives this back)');
     r = ok(applyBatch(r.doc, [{ op: "remove_transition", clip: "c_b" }], ctx));
     expect(clipById(r.doc, "c_b")!.transition_in).toBeNull();
+    expect(clipById(r.doc, "c_b")).toMatchObject(clipById(twoClips(), "c_b")!);
+    expect(r.summary).toBe("removed the 1 s dip to black into “Broll” (c_b): “Broll” (c_b) is now 4 s (was 5 s): 1 s off its head (the way it was made)");
 
     const gap = doc([clip({ id: "c_a", start: 0, media: "m_a", in: 0, out: 30 }), clip({ id: "c_b", start: 60, media: "m_b", in: 30, out: 60 })]);
     const bad = applyBatch(gap, [{ op: "transition", clip: "c_b", kind: "crossfade" }], ctx);
@@ -223,7 +225,9 @@ describe("ops", () => {
   it("later ops in a batch see earlier ones (new ids are addressable)", () => {
     const r = ok(applyBatch(twoClips(), [{ op: "title", text: "Hello", duration: "2s", id: "c_t" }, { op: "transition", clip: "c_b", kind: "dip_black", duration: 30 }, { op: "set_clip", clips: ["c_t"], fade_in: 10 }], ctx));
     expect(r.results.map((x) => x.op)).toEqual(["title", "transition", "set_clip"]);
-    expect(r.summary).toBe("added title “Hello” at 0:00 for 2 s, added a 1 s dip to black between “Intro” and “Broll”: “Broll” (c_b) starts 1 s earlier (its head handle) and set title “Hello” to fade-in 0.3 s");
+    // POLISH 4: a batch's summary tells where things ENDED (from its final changes); results[] keep each op's own words
+    expect(r.summary).toBe("added title “Hello” at 0:00 (2 s, fade-in 0.3 s) on Titles, added a 1 s dip to black into “Broll” and extended “Broll” to 5 s");
+    expect(r.results[2].summary).toBe("set title “Hello” to fade-in 0.3 s");
     expect(r.frame).toBe(0);
   });
 
@@ -445,7 +449,7 @@ describe("new ops", () => {
     let r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"] }], ctx));
     const copy = r.doc.clips.find((c) => c.id === r.clips[0])!;
     expect([copy.start, copy.in, copy.out, copy.name]).toEqual([90, 0, 90, "Intro"]);
-    expect(r.summary).toMatch(/^duplicated “Intro” to 0:03 \(also trimmed “Broll” \(c_b\)\)$/);
+    expect(r.summary).toMatch(/^duplicated “Intro” to 0:03 \(also trimmed “Broll” \(c_b\) to 1 s \(was 4 s\)\)$/);
     r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a", "c_b"], at: "end", track: "V2", ids: ["c_a2", "c_b2"] }], ctx));
     expect(at(r.doc, "c_a2")).toEqual(["t_v2", 210, 0, 90]);
     expect(at(r.doc, "c_b2")).toEqual(["t_v2", 300, 30, 150]);
@@ -546,7 +550,13 @@ describe("new fields on existing ops", () => {
     expect(r.summary).toBe("added lower third “Ada Lovelace” at 0:00 for 3 s");
     r = ok(applyBatch(twoClips(), [{ op: "title", text: "Big", preset: "title", align: "top", id: "c_big" }], ctx));
     expect(clipById(r.doc, "c_big")!.generator).toMatchObject({ align: "top", style: { size: 72 } });
-    expect(fail(applyBatch(twoClips(), [{ op: "title", text: "x", backing: true, style: { bg: "#000000" } }], ctx)).message).toMatch(/backing or style.bg/);
+    // POLISH 6: agreeing pairs are fine (backing true + a colour, false + null); contradictions are refused
+    r = ok(applyBatch(twoClips(), [{ op: "title", text: "x", backing: true, style: { bg: "#000000" }, id: "c_x" }], ctx));
+    expect(clipById(r.doc, "c_x")!.generator).toMatchObject({ style: { bg: "#000000" } });
+    r = ok(applyBatch(twoClips(), [{ op: "title", text: "y", backing: false, style: { bg: null }, id: "c_y" }], ctx));
+    expect((clipById(r.doc, "c_y")!.generator as { style?: { bg?: unknown } }).style?.bg ?? null).toBeNull();
+    expect(fail(applyBatch(twoClips(), [{ op: "title", text: "x", backing: true, style: { bg: null } }], ctx)).message).toMatch(/backing: true and style.bg: null disagree/);
+    expect(fail(applyBatch(twoClips(), [{ op: "title", text: "x", backing: false, style: { bg: "#000000" } }], ctx)).message).toMatch(/disagree/);
   });
 
   it("title: makes a Titles track when there is no unlocked overlay track", () => {
@@ -580,7 +590,10 @@ describe("new fields on existing ops", () => {
     r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "start", by: "+10f", ripple: false }], ctx));
     expect(clipById(r.doc, "c_b")).toMatchObject({ start: 100, in: 40 });
     expect(fail(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", by: 10 }], ctx)).message).toMatch(/needs edge/);
-    expect(fail(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "end", by: 10, to: 20 }], ctx)).message).toMatch(/to or by/);
+    expect(fail(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "end", by: 10, to: 20 }], ctx)).message).toMatch(/to \(0:00;20\) and by \(to 0:07;10\) disagree/);
+    // POLISH 6: to and by that agree are fine
+    r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "end", by: "-1s", to: 180 }], ctx));
+    expect(clipEnd(clipById(r.doc, "c_b")!)).toBe(180);
   });
 
   it("move: track_shift (+1 = up on screen, audio too), clamped and said so", () => {

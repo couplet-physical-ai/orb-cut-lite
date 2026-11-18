@@ -181,8 +181,9 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
       const edit = (await client.callTool({ name: "cut_edit", arguments: args })) as Json;
       expect(edit.isError).toBeFalsy();
       expect(edit.structuredContent).toMatchObject({ written: true, batch_id: expect.any(String), audit_id: expect.any(String), log_id: expect.any(String), duration_frames: 210 });
-      // (what else the transition did, e.g. which clip moved, may follow)
-      expect(edit.structuredContent.summary).toMatch(/^added title “Hello” at 0:02 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/);
+      // a batch of several ops is summarized from its final changes (POLISH 4); each op keeps its own line
+      expect(edit.structuredContent.summary).toMatch(/^added title “Hello” at 0:02 \(2 s\) on \S+, added a 1 s dip to black into “Broll”/);
+      expect(edit.structuredContent.results[1].summary).toMatch(/^added a 1 s dip to black between “Intro” and “Broll”/);
       const again = (await client.callTool({ name: "cut_edit", arguments: args })) as Json;
       // a replay answers the first result, marked replayed (and says so in the text)
       expect(again.structuredContent).toEqual({ ...edit.structuredContent, replayed: true });
@@ -190,7 +191,7 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
       const live = normalizeDoc(await readCutDoc(cutId));
       expect(live.clips).toHaveLength(3);
       expect(clipById(live, "c_hello")!.start).toBe(60);
-      expect(clipById(live, "c_b")!.transition_in).toEqual({ kind: "dip_black", frames: 30 });
+      expect(clipById(live, "c_b")!.transition_in).toMatchObject({ kind: "dip_black", frames: 30 });
       const { query } = await import("../../server/db");
       expect(await query("select state from idempotency_keys where key = $1", [`k-${tag}-1`])).toEqual([{ state: "done" }]);
       // the same key with other arguments

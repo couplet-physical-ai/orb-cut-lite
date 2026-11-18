@@ -64,8 +64,9 @@ ocl undo                                   # your last batch, if you change your
   `ocl show`, `ocl new`, `ocl upload`, `ocl import`, `ocl export`, `ocl frame`, `ocl versions`.
 - CUT is a cut id, a unique id prefix, an editor URL or the cut's exact name. Leave it out and
   the CLI takes `--cut`, then `OCL_CUT`, then `ocl use`.
-- Every tool field is a flag (`fade_in` is `--fade-in`); lists repeat the flag; objects are JSON;
-  `@file` reads a value from a file and `@-` from stdin.
+- Every tool field is a flag (`fade_in` is `--fade-in`); lists repeat the flag or take commas
+  (`--tracks V1,A1`, `--at 1s,3s`; an exact clip, scene or marker name with a comma stays whole);
+  objects are JSON; `@file` reads a value from a file and `@-` from stdin.
 - Times are frames or strings: `2s`, `0:02;15`, `clip:Intro:end`
   ([the grammar](reference/errors.md#times)).
 

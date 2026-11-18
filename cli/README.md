@@ -95,8 +95,23 @@ Every input field is a flag, derived from the field's type (`shared/capabilities
 | choice | `--preset lower-third`, `--position top-right` (`-` stands for `_`; a typo names the nearest choice) |
 | switch | `--ripple`, `--no-ripple` |
 | nullable | `--no-color` sends null (clears it) |
-| list | repeatable: `--tracks V1 --tracks A1` (or one JSON array) |
+| list | repeatable: `--tracks V1 --tracks A1`, a comma list `--tracks V1,A1` (see below), or one JSON array `--clips '["Hello, world", "c_ab12"]'` |
 | object / list of objects | JSON: `--style '{"size":72}'`, `@file.json`, `-`; each scalar property is also a flag: `--style-size 72 --style-color '#FFD000'`, `--transform-x 0.85` (short: `--x 0.85 --y 0.15`) |
+
+Comma lists work in every list value, flag or positional word (`--tracks A1,V1`,
+`ocl edit ripple-delete c_ab12,c_cd34`, `ocl share add ada@exowatt.com,bo@exowatt.com`). What a
+comma means is decided per field from its item type (`CommaRule` in
+`shared/capabilities/cli.ts`; each list flag's `--help` says which):
+
+| List of | A comma |
+| --- | --- |
+| track refs, emails, ids, numbers, choices | always separates: `--tracks A1,V1`, `--emails ada@exowatt.com,bo@exowatt.com` |
+| times and positions | separates (`--at 1s,3s,0:04;15`; times never hold a comma), except inside an anchor's name: a piece that is not a time stays with the one before, so `--at "clip:Hello, world,5s"` is the anchor `clip:Hello, world` and `5s` |
+| clip, scene, chapter and marker refs | separates (`--clips c_ab12,V1@2s`, `--markers Beat,Drop`), unless the whole value is the exact name of one in the cut: names and title texts may hold commas, so `--clips "Hello, world"` still names the title “Hello, world”. The CLI reads the cut once to tell, and only when a piece is not an id or a ref pattern (`c_…`, `#2`, `@0:12`, `V1@2s`, `V1#3`). To mix such a name with other refs in one flag, repeat the flag or use the JSON array. |
+| free text (none today) | never separates: one value per flag |
+
+So `ocl edit set-clip "Hello, world" --volume 0.5` is one clip when the cut has a clip or title
+of that name, and `ocl edit delete Intro,Outro` is two clips (no clip is called “Intro,Outro”).
 
 Positionals are another way to give fields; words are matched by what they look like (an
 existing file, an email, a URL, a time, a choice), so an optional CUT can be left out:
@@ -131,8 +146,11 @@ ocl redo                               # undo your newest undo
 ```
 
 Op names are the `cut_edit` ops in kebab case (`add-clip`, `set-clip`, `split-scene`, …) plus
-editor verbs: `ripple-delete`, `lift`, `insert`, `overwrite`, `append`, `blade`, `nudge`,
-`crossfade`, `dip-black`. A media argument that is a local file (`./a.mp4`, `/x/y.png`, `~/z.mov`,
+editor verbs, each an op with some fields set (`ocl edit --help` lists them under Shortcuts with
+what they set): `ripple-delete` (= delete ripple:true), `lift` (= delete ripple:false), `insert`
+(= add_clip mode:insert, pushes later clips right), `overwrite` (= add_clip mode:overwrite),
+`append` (= add_clip start:append), `blade` (= split), `nudge` (= move), `crossfade` and
+`dip-black` (= transition kind:…). A media argument that is a local file (`./a.mp4`, `/x/y.png`, `~/z.mov`,
 or a file here when the bin has no media of that name) is uploaded, processed and placed by id.
 
 A batch (atomic: all or nothing, one change under your name, one undo):
@@ -182,7 +200,11 @@ cancels the run).
   outcome, failures included (a failed export is `{"error": {…, "details": {"render": {…}}}}`;
   fields are only ever added). Lists are keyed by resource: `{"cuts": […], "next_cursor": …}`. The CLI adds `file` /
   `files` where it saved something; `ocl upload --json` prints `{"uploads": [{"file", "media"}]}`;
-  `ocl export --json` prints `{"render", "file", "name", "size"}`.
+  `ocl export --json` prints `{"render", "file", "name", "size"}`. Every command's `--help` ends
+  with the keys its `--json` prints; the render commands (`export`, `render show|new|ls|cancel|download`)
+  also list the render's fields from the registry: `id`, `status`, `preset`, `chapter`, `start`/`end`
+  (the range, frames), `duration_frames`, `size`, `audio_levels {lufs, peak_db, mean_db}` (the mix's
+  measured loudness), `watch_url`, `by`, `created_at`, `finished_at`, …
 - Errors: `ocl: <message>` and `Hint: <what to do next>` on stderr, then what the error's details
   list (each problem of a batch, candidates, the clips that use media, …); with `--json` also
   `{"error": {"code", "message", "hint", "status", "details", "retry_after"}}` on stdout. The

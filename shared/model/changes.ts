@@ -400,7 +400,7 @@ const KNOWN: Record<"doc" | "tracks" | "clips" | "scenes" | "chapters" | "marker
   chapters: new Set(["id", "name", "scenes", "color", "notes"]),
   markers: new Set(["id", "frame", "name", "color"]),
 };
-const KNOWN_TRANSITION = new Set(["kind", "frames"]);
+const KNOWN_TRANSITION = new Set(["kind", "frames", "made"]);
 const KNOWN_TRANSFORM = new Set(["x", "y", "scale"]);
 const KNOWN_GENERATOR: Record<string, ReadonlySet<string>> = {
   title: new Set(["kind", "text", "subtitle", "align", "style"]),

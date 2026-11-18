@@ -53,7 +53,7 @@ import {
   type ErrorCode,
   type OpName,
 } from "../shared/capabilities";
-import { commandSpecs, GLOBAL_FLAGS, opCommandSpecs, type CommandSpec, type FlagSpec, type OpCommandSpec } from "../shared/capabilities/cli";
+import { commaNote, commandSpecs, GLOBAL_FLAGS, opCommandSpecs, type CommandSpec, type FlagSpec, type OpCommandSpec } from "../shared/capabilities/cli";
 import * as OUTPUTS from "../shared/capabilities/outputs";
 import { AGENT_LIMITS } from "../shared/protocol/agent";
 
@@ -1037,7 +1037,7 @@ function flagCell(f: FlagSpec): string {
 }
 function flagType(f: FlagSpec): string {
   if (f.type === "enum" && f.choices) return f.choices.map((c) => `\`${c}\``).join(" \\| ");
-  if (f.type === "list") return `${f.item ?? "value"}, repeatable${f.choices ? `: ${f.choices.map((c) => `\`${c}\``).join(" \\| ")}` : ""}`;
+  if (f.type === "list") return `${f.item ?? "value"}, ${commaNote(f).replace(/"([^"]*)"/g, "`$1`").replace(/: (a,b|1s,3s)/, ": `$1`")}${f.choices ? `: ${f.choices.map((c) => `\`${c}\``).join(" \\| ")}` : ""}`;
   if (f.type === "time") return "time";
   return f.type;
 }

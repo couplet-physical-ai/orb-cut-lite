@@ -84,14 +84,17 @@ export const cut_activity = capability({
   title: "Read the activity feed",
   summary: "Read the cut's activity feed: who changed what, when (people, agents, MCP/CLI batches with their batch_id)",
   description:
-    "The cut's activity feed, newest first: who, what (\"trimmed “Intro” to 8 s\"), when; MCP/CLI writes carry their batch_id (and whether undone), agent edits their run_id; sharing changes too. Last 500 entries; paged; `since` (an entry id, batch_id, run id or ISO time) gives only newer ones.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 20}`.",
+    "The cut's activity feed, newest first: who, what (\"trimmed “Intro” to 8 s\"), when; MCP/CLI writes carry their batch_id (and whether undone), agent edits their run_id; sharing changes too. Last 500 entries; paged (`next_cursor` null: no more pages); `since` (an entry id, batch_id, run id or ISO time) gives only newer ones.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 2}`, then again with `cursor`.",
   input: z.strictObject({ cut, since: z.string().trim().max(100).optional().describe("only newer entries than this entry id, batch_id, agent run id or ISO time"), limit: limit(500, 50), cursor }),
   output: z.looseObject({ entries: z.array(LogOut), ...PageOut }),
   annotations: READ,
   role: "viewer",
   errors: [],
   cli: { path: ["activity"], aliases: [["log"], ["cut", "activity"]], positionals: [{ field: "cut", label: "CUT", optional: true }] },
-  examples: [{ title: "What happened lately", mcp: { cut: "Launch teaser", limit: 20 }, cli: "ocl activity --limit 20" }],
+  examples: [
+    { title: "What happened lately", mcp: { cut: "Launch teaser", limit: 20 }, cli: "ocl activity --limit 20" },
+    { title: "Page through it two at a time: pass next_cursor back as cursor until it is null", mcp: { cut: "Launch teaser", limit: 2 }, cli: "ocl activity --limit 2" },
+  ],
 });
 
 export const chat_list = capability({

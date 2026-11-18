@@ -45,7 +45,7 @@ export const TIMELINE_HANDLERS = [
     const dry = !!input.dry_run;
     const m = await mediaContext(cut.id);
     const pres = callerPresence(presenceOf(cut.id), ctx.caller.email);
-    const res = await commitOps(cut.id, input.ops, originOf(ctx), { media: m.media, mediaKnown: m.mediaKnown, playhead: pres.playhead, selection: pres.selection, sync: !!input.sync_lock }, { dryRun: dry, summarySuffix: viaSuffix(ctx) });
+    const res = await commitOps(cut.id, input.ops, originOf(ctx), { media: m.media, mediaKnown: m.mediaKnown, playhead: pres.playhead, selection: pres.selection, sync: !!input.sync_lock }, { dryRun: dry, summarySuffix: viaSuffix(ctx), ...(input.plan_id ? { planId: input.plan_id } : {}) });
     if (!res.ok) throw batchError(res.errors);
     let batchId: string | null = null;
     if (!dry && res.changed) batchId = await recordBatch({ cutId: cut.id, by: ctx.caller, via: ctx.via, capability: "cut_edit", summary: res.summary + viaSuffix(ctx), ops: res.ops, logId: res.log?.id ?? null });
@@ -56,6 +56,7 @@ export const TIMELINE_HANDLERS = [
       dry_run: dry,
       batch_id: batchId,
       summary: res.summary,
+      plan_id: res.planId,
       results: res.results.map((x) => {
         const per = (x as { changes?: Change[] }).changes;
         return { index: x.index, op: x.op, summary: x.summary, clips: x.clips, frame: x.frame, changed: x.changed, ...(per ? { changes: per } : {}) };
@@ -73,7 +74,7 @@ export const TIMELINE_HANDLERS = [
     return {
       data,
       message: `${dry ? "Dry run, nothing written. It would have: " : res.changed ? "" : "Nothing changed: "}${dry ? res.summary : capitalize(res.summary)}.${batchId ? ` (batch ${batchId})` : ""}`,
-      text: `${head}\n${lines.join("\n")}${changeBlock ? `\n${changeBlock}` : ""}\nDuration: ${dur} frames (${tcOf(res.after, dur)}).`,
+      text: `${head}\n${lines.join("\n")}${changeBlock ? `\n${changeBlock}` : ""}\nDuration: ${dur} frames (${tcOf(res.after, dur)}).${dry && res.changed ? `\nplan_id ${res.planId}: the write with the same ops makes these same ids (pass plan_id to keep them even if the cut changes first).` : ""}`,
     };
   }),
 

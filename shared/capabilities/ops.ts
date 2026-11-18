@@ -98,18 +98,18 @@ export const OP_SCHEMAS = {
       name: Name.optional().describe("the clip's name on the timeline"),
       id: NewId.optional(),
     })
-    .describe('Place media (or a solid color) on a track; position + scale place it (a corner logo: position "top_right", scale 0.15).'),
+    .describe('Place media (or a solid color) on a track. Length: ONE of out, duration, end (or ones that agree). position + scale place it (a corner logo: position "top_right", scale 0.15).'),
   title: z
     .strictObject({
       op: z.literal("title"),
       text: z.string().trim().min(1).max(300).describe("the title text"),
       subtitle: z.string().trim().max(300).optional().describe("a second, smaller line"),
-      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets: title (center, 72), lower_third (name + role, boxed), caption (top, 48); explicit align/style win"),
+      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets: title (center, 72), lower_third (name + role, boxed), caption (top, 48, no box); explicit align/style win"),
       align: Align.optional(),
       style: TitleStyle.optional(),
       backing: z.boolean().optional().describe("the editor's Backing toggle: a translucent dark box behind the text"),
       start: Position.optional().describe('where the title starts ("at" works too; default 0)'),
-      duration: Time.optional().describe("how long it shows (default 3 s)"),
+      duration: Time.optional().describe("how long it shows (default 3 s); or end"),
       end: Position.optional().describe("timeline end (exclusive), instead of duration"),
       track: TrackRef.optional().describe("the overlay track to put it on (default the first overlay track, Titles; one is added when there is none)"),
       placement: z.enum(["stack", "overwrite"]).optional().describe("stack (default): if the track is busy then, a free overlay track; overwrite: replace"),
@@ -224,12 +224,18 @@ export const OP_SCHEMAS = {
       mode: z
         .enum(["overlap", "extend"])
         .optional()
-        .describe("overlap: later clips move earlier (cut shorter); extend: handles only, nothing moves"),
+        .describe("overlap: later clips move earlier (lengths kept); extend: handles only, nothing moves"),
     })
     .describe(
-      "Add or change a crossfade or dip to black between two touching clips on one track. No mode = the editor's rule: the incoming clip's head handle first (it starts earlier, its end stays), then the outgoing clip's tail handle (it runs longer); only what is still missing moves the incoming and later clips on its track earlier. overlap: no handles, the incoming and later clips move earlier (sync_lock: everything). extend: nothing moves, half from each clip's handle (fails, saying what each has, when short).",
+      "Add or change a crossfade or dip to black between two touching clips on one track. No mode = the editor's rule, which may LENGTHEN clips: the incoming clip's head handle first, then the outgoing clip's tail handle, then the incoming and later clips on its track move earlier. overlap: lengths kept, the incoming and later clips move earlier (sync_lock: everything). extend: nothing moves, half from each clip's handle (fails, saying what each has, when short).",
     ),
-  remove_transition: z.strictObject({ op: z.literal("remove_transition"), clip: ClipRef.describe("the incoming clip") }).describe("Remove the transition into a clip."),
+  remove_transition: z
+    .strictObject({
+      op: z.literal("remove_transition"),
+      clip: ClipRef.describe("the incoming clip"),
+      mode: z.enum(["overlap", "extend"]).optional().describe("default: undo how it was made; overlap: slide clips back; extend: give handles back"),
+    })
+    .describe("Remove the transition into a clip, undoing how it was made."),
 
   // ------------------------------------------------------------ tracks
   add_track: z.strictObject({ op: z.literal("add_track"), kind: TrackKind.describe("video, overlay (titles) or audio"), name: Name.optional().describe("the track's name (default the next free one: V2, Titles 2, A2, …)") }).describe("Add a track."),
@@ -290,8 +296,9 @@ export const OP_SCHEMAS = {
       track: TrackRef.optional().describe("whose clips become scenes (default the first video track, V1)"),
       replace: z.boolean().optional().describe("replace all existing scenes and chapters"),
       name_from_clips: z.boolean().optional().describe("name each scene after its clip (default true, like the editor)"),
+      boundary: z.enum(["start", "middle", "end"]).optional().describe("cut in a transition: start = incoming clip's start, the default; middle; end = outgoing clip's end"),
     })
-    .describe("One scene per clip of a track (the editor's Make scenes from the V1 cuts). Boundaries sit on clip starts (at a transition: where the incoming clip starts); sync-locked ripple edits keep them there."),
+    .describe("One scene per clip of a track (the editor's Make scenes from the V1 cuts). Boundaries sit on clip starts (see boundary); sync-locked ripples keep them there."),
   reorder_scene: z
     .strictObject({
       op: z.literal("reorder_scene"),
@@ -413,16 +420,16 @@ export const OP_INFO: Record<OpName, OpInfo> = {
  * `ocl edit` sugar that is not an op of its own: CLI name -> the op it runs and the fields it
  * presets. Positionals are the target op's.
  */
-export const OP_CLI_ALIASES: Record<string, { op: OpName; presets: Record<string, unknown> }> = {
-  "ripple-delete": { op: "delete", presets: { ripple: true } },
-  lift: { op: "delete", presets: { ripple: false } },
-  insert: { op: "add_clip", presets: { mode: "insert" } },
-  overwrite: { op: "add_clip", presets: { mode: "overwrite" } },
-  append: { op: "add_clip", presets: { start: "append" } },
-  blade: { op: "split", presets: {} },
-  nudge: { op: "move", presets: {} },
-  crossfade: { op: "transition", presets: { kind: "crossfade" } },
-  "dip-black": { op: "transition", presets: { kind: "dip_black" } },
+export const OP_CLI_ALIASES: Record<string, { op: OpName; presets: Record<string, unknown>; summary: string }> = {
+  "ripple-delete": { op: "delete", presets: { ripple: true }, summary: "= delete ripple:true: remove clips and close the gap (later clips move earlier)" },
+  lift: { op: "delete", presets: { ripple: false }, summary: "= delete ripple:false: remove clips and leave the gap" },
+  insert: { op: "add_clip", presets: { mode: "insert" }, summary: "= add_clip mode:insert: place media and push later clips right" },
+  overwrite: { op: "add_clip", presets: { mode: "overwrite" }, summary: "= add_clip mode:overwrite: place media over whatever is there" },
+  append: { op: "add_clip", presets: { start: "append" }, summary: "= add_clip start:append: place media after the last clip on the track" },
+  blade: { op: "split", presets: {}, summary: "= split: cut clips in two at a frame" },
+  nudge: { op: "move", presets: {}, summary: '= move: nudge clips by a few frames (--by "+1f" / "-1f")' },
+  crossfade: { op: "transition", presets: { kind: "crossfade" }, summary: "= transition kind:crossfade: dissolve into a clip" },
+  "dip-black": { op: "transition", presets: { kind: "dip_black" }, summary: "= transition kind:dip_black: fade through black into a clip" },
 };
 
 /** what to say when someone asks for an op that does not exist (the "did you mean" of cut_edit) */

@@ -236,6 +236,22 @@ export function titleBlockSize(gen: TitleGen, W: number, H: number): { w: number
 }
 
 /**
+ * The position preset a transform is (POLISH 10): the preset whose x/y (at the transform's own
+ * scale, default margin) match within half a pixel, else null. `size` as for presetTransform (the
+ * layer's size at scale 1; null = the full frame).
+ */
+export function presetOf(t: ClipTransform | null | undefined, opts: { doc: Pick<CutDoc, "width" | "height">; size: { w: number; h: number } | null }): PositionPreset | null {
+  if (!t) return null;
+  const W = opts.doc.width;
+  const H = opts.doc.height;
+  for (const p of POSITION_PRESETS) {
+    const q = presetTransform(p, { doc: opts.doc, size: opts.size, scale: t.scale });
+    if (Math.abs(q.x - t.x) * W <= 0.5 && Math.abs(q.y - t.y) * H <= 0.5) return p;
+  }
+  return null;
+}
+
+/**
  * x/y for a position preset: the layer (its size at scale 1 times `scale`) sits `margin` (a
  * fraction of the frame's short side, default 0.04) inside the named edges; "center" centres it.
  * `size` null (unknown) treats the layer as the full frame.

@@ -14,8 +14,9 @@ import { describeOps } from "../../shared/model/describe";
 import { changeReport, changeSummary, type Change } from "../../shared/model/changes";
 import { diffDocs } from "../../shared/model/ops";
 import { drawTransform } from "../../shared/model/resolve";
+import { transitionMade } from "../../shared/model/edits";
 import { stableJson } from "../../shared/ydoc";
-import { clipEnd, type Chapter, type Clip, type CutDoc, type Marker, type Scene, type Track } from "../../shared/model/types";
+import { clipEnd, type Chapter, type Clip, type CutDoc, type Marker, type Scene, type Track, type TransitionMade } from "../../shared/model/types";
 import { atLabel } from "../agent/format";
 import { livePeopleCount } from "../collab";
 
@@ -85,7 +86,7 @@ export function clipOut(doc: CutDoc, c: Clip, media: ReadonlyMap<string, { name:
     fit: c.fit ?? "contain",
     fade_in: c.fade_in ?? 0,
     fade_out: c.fade_out ?? 0,
-    transition_in: c.transition_in ? { kind: c.transition_in.kind, frames: c.transition_in.frames } : null,
+    transition_in: c.transition_in ? { kind: c.transition_in.kind, frames: c.transition_in.frames, ...(transitionMade(c.transition_in) ? { made: { ...transitionMade(c.transition_in)! } as Record<string, unknown> & TransitionMade } : {}) } : null,
     name: c.name ?? null,
     color: c.color ?? null,
     title: g?.kind === "title" ? { text: g.text ?? "", ...(g.subtitle ? { subtitle: g.subtitle } : {}), ...(g.align ? { align: g.align } : {}), ...(g.style ? { style: g.style } : {}) } : null,

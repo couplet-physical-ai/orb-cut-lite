@@ -37,6 +37,7 @@ import {
   type Track,
   type TrackKind,
   type Transition,
+  type TransitionMade,
   CLIP_DEFAULTS,
 } from "./types";
 
@@ -819,6 +820,11 @@ export const setVolume = (doc: CutDoc, ids: Iterable<string>, volume: number) =>
  * transitions; `out` is clamped to the new media's length (an `in` at or past that length starts
  * over at 0), fades to the new length, transitions retimed to the new overlap. null: not a media
  * clip, a locked track, or the same media.
+ *
+ * Its name stays (POLISH 5): a clip without a name of its own, shown by its media's file name, is
+ * named after the old media (refs by that name keep working); a clip named exactly like the new
+ * media drops the name (it would show that anyway: swapping back restores the clip exactly).
+ * Needs `opts.media` for the names.
  */
 export function setClipMedia(doc: CutDoc, id: string, mediaId: string, opts: EditOptions = {}): Edit | null {
   const d = new Draft(doc);
@@ -834,7 +840,11 @@ export function setClipMedia(doc: CutDoc, id: string, mediaId: string, opts: Edi
     } else out = lim;
   }
   const dur = clipDuration({ in: inn, out, speed: c.speed });
-  d.set("clips", id, { media: mediaId, in: inn, out, fade_in: Math.min(c.fade_in, dur), fade_out: Math.min(c.fade_out, dur) });
+  const oldName = opts.media?.(c.media)?.name;
+  const newName = opts.media?.(mediaId)?.name;
+  const own = c.name?.trim() ?? "";
+  const name = !own && oldName && oldName !== newName ? { name: oldName } : own && newName && own === newName ? { name: undefined } : {};
+  d.set("clips", id, { media: mediaId, in: inn, out, fade_in: Math.min(c.fade_in, dur), fade_out: Math.min(c.fade_out, dur), ...name });
   dropDangling(d);
   return d.finish("clip.media", "Replace media", "replaced a clip's media", { select: { clips: [id] } });
 }
@@ -976,21 +986,131 @@ function extendTail(d: Draft, p: Clip, t: number): number {
   return clipEnd(d.get("clips", p.id)!) - pe;
 }
 
+// ---------------------------------------------------------------- how a transition was made (POLISH 1)
+
+const NO_MADE: TransitionMade = { head: 0, tail: 0, slide: 0 };
+
+/** a transition's record (`made`) as whole frames >= 0; null when it has none (older, or another app's) */
+export function transitionMade(tr: Pick<Transition, "made"> | null | undefined): TransitionMade | null {
+  const m = tr?.made as Partial<TransitionMade> | undefined;
+  if (!m || typeof m !== "object") return null;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+  return { head: n(m.head), tail: n(m.tail), slide: n(m.slide), ...(m.sync === true ? { sync: true } : {}) };
+}
+
+/** frames of overlap to give back, per part: `slide` (the incoming clip and later ones move later), `tail` (off the outgoing clip's tail), `head` (off the incoming clip's head) */
+export interface GiveBack {
+  slide: number;
+  tail: number;
+  head: number;
+}
+
+/**
+ * How `k` frames of a transition's overlap come back (removing it, or making it shorter):
+ * - no mode: the way it was made (`made`): what slid slides back, a borrowed tail handle goes back,
+ *   then a borrowed head handle; whatever the record doesn't cover comes off the incoming clip's
+ *   head (the old rule, and the only one for a transition without a record);
+ * - "overlap": the incoming clip and every later clip on its track slide later by k (lengths kept);
+ * - "extend": nothing moves; the borrowed handles go back (the record's tail and head first, the
+ *   rest half off each clip, like extend made it).
+ */
+export function giveBackPlan(k: number, made: TransitionMade | null, mode?: TransitionMode): GiveBack {
+  if (k <= 0) return { slide: 0, tail: 0, head: 0 };
+  if (mode === "overlap") return { slide: k, tail: 0, head: 0 };
+  const m = made ?? NO_MADE;
+  if (mode === "extend") {
+    let tail = Math.min(m.tail, k);
+    let head = Math.min(m.head, k - tail);
+    const rest = k - tail - head;
+    tail += Math.floor(rest / 2);
+    head += rest - Math.floor(rest / 2);
+    return { slide: 0, tail, head };
+  }
+  const slide = Math.min(m.slide, k);
+  const tail = Math.min(m.tail, k - slide);
+  return { slide, tail, head: k - slide - tail };
+}
+
+/**
+ * Give back `plan` frames of the overlap between the outgoing clip `pId` and the incoming `cId`:
+ * `slide` moves c and every later clip on its track later (`sync`: the other unlocked tracks,
+ * scenes and markers too), `tail` trims p's end, `head` trims c's head. A clip keeps at least a
+ * frame (and an outgoing clip stays past its own incoming transition): what one side can't give,
+ * the other does. Returns what each part really gave.
+ */
+function giveBack(d: Draft, cId: string, pId: string, plan: GiveBack, sync: boolean): GiveBack {
+  const k = plan.slide + plan.tail + plan.head;
+  const got: GiveBack = { slide: 0, tail: 0, head: 0 };
+  let c = d.get("clips", cId)!;
+  if (plan.slide > 0) {
+    const at = c.start;
+    const follow = new Map<number, number>();
+    for (const o of clipsOn(d, c.track)) {
+      if (o.id !== cId && o.start <= at) continue;
+      follow.set(o.start, o.start + plan.slide);
+      d.set("clips", o.id, { start: o.start + plan.slide });
+    }
+    if (sync) syncOthers(d, c.track, at, plan.slide, follow);
+    got.slide = plan.slide;
+  }
+  const trimTail = (frames: number): number => {
+    const p = d.get("clips", pId);
+    if (!p || frames <= 0) return 0;
+    const q = p.transition_in ? transitionPartner(d.doc, p) : null;
+    const cur = d.get("clips", cId)!;
+    const pe = clipEnd(p);
+    const minEnd = Math.max(p.start + 1, q ? clipEnd(q) + 1 : 0, cur.start);
+    const want = Math.max(minEnd, pe - frames);
+    if (want >= pe) return 0;
+    keepHead(d, p, want - p.start);
+    const after = d.get("clips", pId);
+    return after ? pe - clipEnd(after) : 0;
+  };
+  got.tail = trimTail(plan.tail);
+  // the rest off c's head; when c can't lose that much at its speed, p's tail gives it
+  const headWant = k - got.slide - got.tail;
+  if (headWant > 0) {
+    c = d.get("clips", cId)!;
+    const p = d.get("clips", pId);
+    const target = Math.min(p ? clipEnd(p) : c.start + headWant, c.start + headWant);
+    const end = clipEnd(c);
+    if (target > c.start && target < end) {
+      const h = headTrimmed(c, target);
+      if (h.start > c.start) {
+        const dur = end - h.start;
+        d.set("clips", cId, { ...h, fade_in: Math.min(c.fade_in, dur), fade_out: Math.min(c.fade_out, dur) });
+        got.head = h.start - c.start;
+      }
+    }
+    if (got.head < headWant) got.tail += trimTail(headWant - got.head);
+  }
+  return got;
+}
+
 /**
  * Add, retime or remove (`tr` null) the transition into clip `id`. The overlap it needs, when the
  * clips don't overlap enough yet (`opts.mode`, see TransitionMode; absent = the editor's rule):
  * first the incoming clip's head handle (it starts earlier, its end stays), then the outgoing
  * clip's tail handle (it runs longer), and only then by pulling the incoming clip and every later
- * clip on its track earlier (no other track, scene or marker moves). A shorter transition trims
- * the incoming clip's head ("overlap": moves it and the later clips later instead).
+ * clip on its track earlier (no other track, scene or marker moves). The transition records how
+ * (`made`: head, tail, slide frames); removing it or making it shorter gives exactly that back
+ * (giveBackPlan; `opts.mode` overrides: "overlap" slides the clips back later, "extend" gives
+ * handles back). A transition without a record loses its overlap off the incoming clip's head.
  */
 export function setTransition(doc: CutDoc, id: string, tr: Transition | null, opts: EditOptions & { mode?: TransitionMode } = {}): Edit | null {
   const d = new Draft(doc);
   const c = d.get("clips", id);
   if (!c || isLocked(d, c.track)) return null;
+  const prev = c.transition_in ? transitionMade(c.transition_in) : null;
   if (!tr) {
     if (!c.transition_in) return null;
-    dropTransition(d, id);
+    const p = transitionPartner(d.doc, c);
+    if (p && clipEnd(p) > c.start && clipEnd(p) < clipEnd(c)) {
+      const k = clipEnd(p) - c.start;
+      giveBack(d, id, p.id, giveBackPlan(k, prev, opts.mode), opts.mode === "overlap" ? !!opts.sync : !!prev?.sync);
+      d.set("clips", id, { transition_in: null });
+    } else dropTransition(d, id);
+    dropDangling(d);
     return d.finish("clip.transition", "Remove transition", "removed a transition", { select: { clips: [id] } });
   }
   const p = previousClip(d.doc, c);
@@ -1001,6 +1121,7 @@ export function setTransition(doc: CutDoc, id: string, tr: Transition | null, op
   if (F < 1) return null;
   const O = pe - c.start;
   let need = F - O;
+  const made: TransitionMade = { ...(prev ?? NO_MADE) };
   if (opts.mode === "overlap" && need !== 0) {
     // no handles: the incoming clip and the rest of its track move by -need (lengths kept)
     const follow = new Map<number, number>();
@@ -1010,6 +1131,17 @@ export function setTransition(doc: CutDoc, id: string, tr: Transition | null, op
       d.set("clips", o.id, { start: o.start - need });
     }
     if (opts.sync) syncOthers(d, c.track, c.start, -need, follow);
+    if (need > 0) {
+      if (made.slide && !made.sync !== !opts.sync) delete made.sync;
+      else if (opts.sync) made.sync = true;
+      made.slide += need;
+    } else made.slide = Math.max(0, made.slide + need);
+  } else if (need < 0 && (opts.mode === "extend" || (prev && prev.head + prev.tail + prev.slide > 0))) {
+    // shorter: give back the way it was made (extend: handles only, nothing moves)
+    const got = giveBack(d, id, p.id, giveBackPlan(-need, prev, opts.mode), !!prev?.sync);
+    made.slide = Math.max(0, made.slide - got.slide);
+    made.tail = Math.max(0, made.tail - got.tail);
+    made.head = Math.max(0, made.head - got.head);
   } else if (opts.mode === "extend" && need > 0) {
     // nothing moves: half from each side's source handle, the other side giving more
     const headMax = headExtension(doc, c, need, opts).frames;
@@ -1023,28 +1155,46 @@ export function setTransition(doc: CutDoc, id: string, tr: Transition | null, op
     }
     const h = headExtension(doc, c, headWant, opts);
     if (h.patch) d.set("clips", id, h.patch);
-    extendTail(d, p, need - h.frames);
+    made.head += h.frames;
+    made.tail += extendTail(d, p, need - h.frames);
   } else if (need > 0) {
     // the editor's rule: incoming head handle, then outgoing tail handle, then pull
     const h = headExtension(doc, c, need, opts);
     if (h.patch) {
       d.set("clips", id, h.patch);
       need -= h.frames;
+      made.head += h.frames;
     }
-    if (need > 0) need -= extendTail(d, p, tailExtension(doc, p, need, opts));
+    if (need > 0) {
+      const t = extendTail(d, p, tailExtension(doc, p, need, opts));
+      need -= t;
+      made.tail += t;
+    }
     // pull the incoming clip and the rest of the track earlier
     if (need > 0) {
       const cur = d.get("clips", id)!;
+      const pulled = Math.min(need, cur.start);
       for (const o of clipsOn(d, c.track)) if (o.id === id || o.start > cur.start) d.set("clips", o.id, { start: Math.max(0, d.get("clips", o.id)!.start - need) });
+      made.slide += pulled;
+      delete made.sync; // the pull moves this track only
     }
   } else if (need < 0) {
+    // a transition without a record: the old rule, off the incoming clip's head
     const cur = d.get("clips", id)!;
     d.set("clips", id, headTrimmed(cur, cur.start - need));
   }
   const fin = d.get("clips", id)!;
   const finP = d.get("clips", p.id)!;
-  const overlap = clipEnd(finP) - fin.start;
-  d.set("clips", id, { transition_in: { kind: tr.kind, frames: Math.max(1, overlap) } });
+  const overlap = Math.max(1, clipEnd(finP) - fin.start);
+  // the record never claims more than the overlap (give back order: slide, tail, head)
+  let over = made.head + made.tail + made.slide - overlap;
+  for (const k of ["slide", "tail", "head"] as const) {
+    const cut = Math.min(made[k], Math.max(0, over));
+    made[k] -= cut;
+    over -= cut;
+  }
+  if (!made.slide) delete made.sync;
+  d.set("clips", id, { transition_in: { kind: tr.kind, frames: overlap, made } });
   return d.finish("clip.transition", tr.kind === "dip_black" ? "Add dip to black" : "Add cross dissolve", `added a ${tr.kind === "dip_black" ? "dip to black" : "crossfade"}`, { select: { clips: [id] } });
 }
 
@@ -1413,16 +1563,37 @@ export function deleteScenes(doc: CutDoc, ids: Iterable<string>): Edit | null {
 }
 
 /**
+ * Where a scene made from clips cuts inside a transition (POLISH 8): "start" (default) where the
+ * incoming clip starts (the boundary sits on a clip start, so sync-locked ripple edits carry it
+ * along), "middle" halfway through the blend, "end" where the outgoing clip ends (a chapter
+ * exported from there opens clean on the incoming shot).
+ */
+export type SceneBoundary = "start" | "middle" | "end";
+
+function crossfadeCut(p: Clip, n: Clip, boundary: SceneBoundary = "start"): number {
+  const pe = clipEnd(p);
+  if (boundary === "end") return pe;
+  if (boundary === "middle") return n.start + Math.floor((pe - n.start) / 2);
+  return n.start;
+}
+
+/**
  * One scene per clip of a track (default: the bottom-most visible video track with clips).
  * `replace` removes every scene and chapter first; otherwise only the time no scene covers
  * gets new scenes. Overlapping clips (transitions) cut at the incoming clip's start.
  * `plainNames` names them "Scene N" instead of after their clips.
  */
-export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: boolean; nameOf?: (c: Clip) => string | undefined; plainNames?: boolean } = {}): Edit | null {
-  const track =
-    (opts.trackId && doc.tracks.find((t) => t.id === opts.trackId)) ||
+/** the track autoScenes reads: `trackId`, else the first visible video track with clips, else any picture track with clips */
+export function autoScenesTrack(doc: CutDoc, trackId?: string): Track | undefined {
+  return (
+    (trackId && doc.tracks.find((t) => t.id === trackId)) ||
     doc.tracks.find((t) => t.kind === "video" && !t.hidden && doc.clips.some((c) => c.track === t.id)) ||
-    doc.tracks.find((t) => isVisualTrack(t) && doc.clips.some((c) => c.track === t.id));
+    doc.tracks.find((t) => isVisualTrack(t) && doc.clips.some((c) => c.track === t.id))
+  );
+}
+
+export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: boolean; nameOf?: (c: Clip) => string | undefined; plainNames?: boolean; boundary?: SceneBoundary } = {}): Edit | null {
+  const track = autoScenesTrack(doc, opts.trackId);
   if (!track) return null;
   const clips = trackClips(doc, track.id);
   if (!clips.length) return null;
@@ -1436,7 +1607,7 @@ export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: bool
   clips.forEach((c, i) => {
     const nx = clips[i + 1];
     const a = c.start;
-    const b = nx && nx.start < clipEnd(c) ? nx.start : clipEnd(c);
+    const b = nx && nx.start < clipEnd(c) ? crossfadeCut(c, nx, opts.boundary) : clipEnd(c);
     const existing = d.list("scenes");
     const free = freeSegments(
       a,

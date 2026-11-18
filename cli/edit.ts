@@ -15,6 +15,7 @@ import { PassThrough } from "node:stream";
 import { GLOBAL_FLAGS, opCommandSpecs, type OpCommandSpec } from "../shared/capabilities/cli";
 import { nearest, parseArgv, type Parsed } from "./argv";
 import type { Ctx } from "./context";
+import { settleCommaHolds } from "./commas";
 import { explicitPath } from "./files";
 import type { HintScope } from "./hints";
 import { CliError, UsageError } from "./http";
@@ -115,7 +116,7 @@ async function runSugar(ctx: Ctx, s: NonNullable<ReturnType<typeof parseSugar>>)
   const { op, parsed } = s;
   const name = `ocl edit ${op.name}`;
   const flags = sugarFlags(op);
-  const { input } = await buildInput(ctx, flags, op.positionals, parsed, { name, presets: op.presets });
+  const { input, holds } = await buildInput(ctx, flags, op.positionals, parsed, { name, presets: op.presets });
   const edit: Obj = {};
   const fields: Obj = {};
   for (const [k, v] of Object.entries(input)) (EDIT_FIELDS.has(k) && !(k in op.presets) && !op.flags.some((f) => f.field === k) ? edit : fields)[k] = v;
@@ -126,6 +127,8 @@ async function runSugar(ctx: Ctx, s: NonNullable<ReturnType<typeof parseSugar>>)
   if (edit.cut === undefined) edit.cut = ctx.needCut("ocl edit");
   edit.idempotency_key ??= `ocl-${randomUUID()}`;
   ctx.noticeFromConfig();
+  // `--clips "Hello, world"`: one clip when the cut has one of that exact name, else two refs
+  if (holds.length) await settleCommaHolds(ctx, edit.cut, fields, holds);
   // a local file as media: upload it first (only here, never inside --ops files)
   if (typeof fields.media === "string" && (await isLocalMedia(ctx, edit.cut, fields.media))) {
     const [f] = await planFiles(ctx, [fields.media]);

@@ -169,7 +169,7 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
         return { ok: true, name, result: replayed(claim.result) };
       }
     }
-    const result = withPaging(tidy(await entry.fn(input, ctx, resolved)));
+    const result = withPaging(tidy(await entry.fn(input, ctx, resolved)), input);
     checkOutput(def, result);
     if (scope && key) await storeResult(scope, key, { ...result, images: undefined });
     if (write) audit(ctx, name, cutId, dry ? "dry_run" : "ok", batchOf(result));
@@ -198,9 +198,27 @@ export function tidy(r: CapabilityResult<unknown>): CapabilityResult<unknown> {
   return { ...r, message: r.message.replace(/(?<!\.)\.\.(?=\s|$|\))/g, ".") };
 }
 
-/** paged answers say the next cursor in their text too ("more: pass cursor …"), not only in data */
-export function withPaging(r: CapabilityResult<unknown>): CapabilityResult<unknown> {
-  const next = (r.data as { next_cursor?: unknown } | null)?.next_cursor;
+const PAGE_NOUNS: Record<string, [string, string]> = { cuts: ["cut", "cuts"], media: ["media item", "media items"], renders: ["render", "renders"], versions: ["version", "versions"], entries: ["entry", "entries"], messages: ["message", "messages"], runs: ["agent run", "agent runs"] };
+
+/**
+ * Paged answers say the next cursor in their text too ("more: pass cursor …"), not only in data;
+ * when everything fit (POLISH 13) they say so: "all 3 entries (no more pages)", or "last page: 2
+ * entries (no more pages)" after a cursor.
+ */
+export function withPaging(r: CapabilityResult<unknown>, input?: unknown): CapabilityResult<unknown> {
+  const data = r.data as Record<string, unknown> | null;
+  if (!data || typeof data !== "object" || !("next_cursor" in data)) return r;
+  const next = data.next_cursor;
+  if (next === null) {
+    const key = Object.keys(data).find((k) => Array.isArray(data[k]));
+    const n = key ? (data[key] as unknown[]).length : 0;
+    if (!key || !n) return r;
+    const [one, many] = PAGE_NOUNS[key] ?? ["item", "items"];
+    const paged = !!(input && typeof input === "object" && (input as { cursor?: unknown }).cursor);
+    const line = paged ? `last page: ${n} ${n === 1 ? one : many} (no more pages)` : n === 1 ? `1 ${one} (no more pages)` : `all ${n} ${many} (no more pages)`;
+    if (r.message.includes("(no more pages)") || r.text?.includes("(no more pages)")) return r;
+    return { ...r, text: r.text ? `${r.text}\n${line}` : line };
+  }
   if (typeof next !== "string" || !next) return r;
   const line = `more: pass cursor ${next}`;
   if (r.message.includes(line) || r.text?.includes(line)) return r;

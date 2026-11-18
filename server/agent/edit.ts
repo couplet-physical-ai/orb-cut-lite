@@ -7,11 +7,12 @@
  * `next` cannot be stale, so an edit someone made a moment earlier is never overwritten.
  * Invalid batches write nothing.
  */
+import { createHash } from "node:crypto";
 import { normalizeDoc } from "../../shared/model/doc";
 import { diffDocs, type Op } from "../../shared/model/ops";
 import type { CutDoc, CutMedia } from "../../shared/model/types";
 import type { LogEntry } from "../../shared/protocol/collab";
-import { commitCutDoc, ydocToCutDoc } from "../../shared/ydoc";
+import { commitCutDoc, lastLog, stableJson, ydocToCutDoc } from "../../shared/ydoc";
 import { logEntryFor, withCutDoc, type ServerOrigin } from "../collab";
 import { services } from "../services";
 import { applyBatch, type OpError, type OpResult, type OpsContext } from "./ops";
@@ -31,6 +32,8 @@ export type CommitResult =
       /** the model ops of this write (`diffDocs(before, after)`), for revert */
       ops: Op[];
       log: LogEntry | null;
+      /** the seed of the ids this batch made (POLISH 3): the same ops on the same live cut make the same ids */
+      planId: string;
     }
   | { ok: false; errors: OpError[] };
 
@@ -45,19 +48,32 @@ export async function mediaContext(cutId: string): Promise<{ media: Map<string, 
 }
 
 /**
+ * The seed of a batch's new ids (POLISH 3): the cut, where its history stands (the newest activity
+ * entry) and its timeline, plus the ops. A dry run and the write that follows it with the same ops
+ * make the same track, clip, scene, chapter and marker ids; `plan_id` (a dry run's answer) pins them
+ * even when the cut changed in between.
+ */
+export function planIdFor(cutId: string, lastLogId: string | null, doc: CutDoc, ops: unknown): string {
+  const h = createHash("sha256").update(`${cutId}\n${lastLogId ?? ""}\n${stableJson(doc)}\n${stableJson(ops)}`).digest("hex");
+  return `p_${h.slice(0, 20)}`;
+}
+
+/**
  * Apply `ops` to the live doc of `cutId` and write the result in one transaction, attributed to
  * `origin`. `summaryPrefix` is prepended to the log summary (e.g. "via MCP: ").
- * `dryRun` builds and validates the batch on the live doc but writes nothing.
+ * `dryRun` builds and validates the batch on the live doc but writes nothing. `planId` seeds the
+ * new ids (default: planIdFor the live cut and these ops).
  */
-export async function commitOps(cutId: string, ops: unknown, origin: ServerOrigin, ctx: OpsContext, opts: { dryRun?: boolean; summarySuffix?: string } = {}): Promise<CommitResult> {
+export async function commitOps(cutId: string, ops: unknown, origin: ServerOrigin, ctx: OpsContext, opts: { dryRun?: boolean; summarySuffix?: string; planId?: string } = {}): Promise<CommitResult> {
   return withCutDoc(
     cutId,
     origin,
     (ydoc): CommitResult => {
       const before = normalizeDoc(ydocToCutDoc(ydoc));
-      const r = applyBatch(before, ops, ctx);
+      const planId = opts.planId ?? planIdFor(cutId, lastLog(ydoc)?.id ?? null, before, ops);
+      const r = applyBatch(before, ops, { ...ctx, idSeed: planId });
       if (!r.ok) return r;
-      const base = { ok: true as const, summary: r.summary, results: r.results, clips: r.clips, frame: r.frame, before };
+      const base = { ok: true as const, summary: r.summary, results: r.results, clips: r.clips, frame: r.frame, before, planId };
       if (!r.changed || opts.dryRun) return { ...base, changed: r.changed, after: r.doc, ops: r.changed ? diffDocs(before, r.doc) : [], log: null };
       const w = commitCutDoc(ydoc, r.doc, { origin, log: logEntryFor(origin, r.summary + (opts.summarySuffix ?? "")) });
       return { ...base, changed: true, after: w.doc, ops: diffDocs(before, w.doc), log: w.log };

@@ -15,6 +15,7 @@
  * ("clip:Intro:end - 0.5s"). Refs use shared/capabilities/resolve.ts: ids, exact names, title
  * text, media names, "V1@2s", "V1#3", "#2", "@0:02", "@selection".
  */
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { opFieldList } from "../../shared/capabilities/catalogue";
 import { CapabilityError, type ErrorCode } from "../../shared/capabilities/errors";
@@ -44,6 +45,7 @@ import {
   addMarker,
   addTrack,
   autoScenes,
+  autoScenesTrack,
   chain,
   createScene,
   deleteRange,
@@ -73,6 +75,8 @@ import {
   splitClips,
   splitScene,
   srcFrames,
+  transitionMade,
+  transitionPartner,
   transitionRoom,
   trimClip,
   ungroupChapter,
@@ -80,6 +84,7 @@ import {
   type EditOptions,
   type MediaLookup,
 } from "../../shared/model/edits";
+import { setIdRandom } from "../../shared/model/ids";
 import { applyEdit, type Edit } from "../../shared/model/ops";
 import { clipDuration, clipEnd, isVisualTrack, type Chapter, type Clip, type ClipTransform, type CutDoc, type CutMedia, type Marker, type Scene, type TitleGenerator, type TitleStyle, type Track } from "../../shared/model/types";
 import { describeErrors, subFrameClips, validateDoc } from "../../shared/model/validate";
@@ -128,6 +133,12 @@ export interface OpsContext {
    * the editor); cut_edit passes its `sync_lock` (default false).
    */
   sync?: boolean;
+  /**
+   * POLISH 3: seed of the ids the batch makes (tracks, clips without an id, scenes, chapters,
+   * markers): the same seed and the same ops on the same doc make the same ids, so a dry run's ids
+   * are the write's. undefined: random ids.
+   */
+  idSeed?: string;
 }
 
 export interface OpResult {
@@ -217,7 +228,7 @@ const AT_ALIAS = new Set<string>(["add_clip", "title", "move"]);
 function atAlias(i: number, name: string, o: unknown): { o: unknown } | { error: OpError } {
   if (!AT_ALIAS.has(name) || !o || typeof o !== "object" || !Object.hasOwn(o, "at")) return { o };
   const { at, ...rest } = o as Record<string, unknown>;
-  if (rest.start !== undefined) return { error: { index: i, op: name, path: "at", message: `${name}: "at" is another name for "start"; give one of them, not both.` } };
+  if (rest.start !== undefined && JSON.stringify(rest.start) !== JSON.stringify(at)) return { error: { index: i, op: name, path: "at", message: `${name}: "at" is another name for "start" and the two disagree; give one of them.` } };
   return { o: { ...rest, start: at } };
 }
 
@@ -420,6 +431,54 @@ function idList(list: readonly Clip[], media: ReadonlyMap<string, CutMedia>, max
   return shown.length <= 1 ? (shown[0] ?? "") : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
 }
 
+// ---------------------------------------------------------------- lengths (POLISH 2)
+
+/** "7.5 s (was 7 s)"; frames when the seconds would read the same */
+function lengthWas(now: number, was: number, fps: number): string {
+  const a = durLabel(now, fps);
+  const b = durLabel(was, fps);
+  return a === b ? `${plural(now, "frame")} (was ${plural(was, "frame")})` : `${a} (was ${b})`;
+}
+
+/** “sunrise.mp4” (c_sun) is now 7.5 s (was 7 s) */
+function isNow(c: Clip, was: number, fps: number, media: ReadonlyMap<string, CutMedia>): string {
+  return `${idLabel(c, media)} is now ${lengthWas(clipDuration(c), was, fps)}`;
+}
+
+/**
+ * What a transition change did to its two clips (POLISH 2), from `before` to `after`: every length
+ * change outright (“sunrise.mp4” (c_sun) is now 7.5 s (was 7 s): 0.5 s of its tail handle), then the
+ * incoming clip's move with the clips after it on its track. `lengths`: a clip's length changed.
+ */
+function pairWords(before: CutDoc, after: CutDoc, p0: Clip, c0: Clip, media: ReadonlyMap<string, CutMedia>): { text: string; lengths: boolean } {
+  const fps = after.fps;
+  const parts: string[] = [];
+  let lengths = false;
+  const p1 = clipById(after, p0.id);
+  const c1 = clipById(after, c0.id);
+  if (p1) {
+    const dl = clipDuration(p1) - clipDuration(p0);
+    if (dl) {
+      lengths = true;
+      parts.push(`${isNow(p1, clipDuration(p0), fps, media)}: ${dl > 0 ? `${durLabel(dl, fps)} of its tail handle` : `gave back ${durLabel(-dl, fps)} of its tail`}`);
+    }
+  }
+  if (c1) {
+    const dl = clipDuration(c1) - clipDuration(c0);
+    if (dl) {
+      lengths = true;
+      parts.push(`${isNow(c1, clipDuration(c0), fps, media)}: ${dl > 0 ? `it starts ${durLabel(dl, fps)} earlier (its head handle)` : `${durLabel(-dl, fps)} off its head`}`);
+    }
+    const moved = clipEnd(c1) - clipEnd(c0);
+    if (moved) {
+      const later = before.clips.filter((o) => o.track === c0.track && o.id !== c0.id && o.start > c0.start && (clipById(after, o.id)?.start ?? o.start) - o.start === moved).length;
+      const with_ = later ? ` and ${later === 1 ? "the clip after it" : `the ${later} clips after it`}` : "";
+      parts.push(`moved ${idLabel(c1, media)}${with_} ${durLabel(Math.abs(moved), fps)} ${moved < 0 ? "earlier" : "later"}`);
+    }
+  }
+  return { text: parts.join("; "), lengths };
+}
+
 // ---------------------------------------------------------------- placement (D1), gain (item 5), framing (item 14)
 
 interface PlaceFields {
@@ -437,6 +496,22 @@ const num4 = (v: number) => String(Math.round(v * 10000) / 10000);
 function checkPlace(op: PlaceFields): void {
   if (op.transform !== undefined && (op.position !== undefined || op.margin !== undefined || op.scale !== undefined)) throw new OpFail("Give transform, or position / scale / margin, not both.", { hint: 'position: "top_right" with scale 0.15 places a logo; transform {x, y, scale} sets the centre exactly' });
   if (op.margin !== undefined && op.position === undefined) throw new OpFail("margin only goes with position (it is the gap to the frame edges).");
+}
+
+/** backing and style.bg together: fine when they agree (true + a colour, false + null); contradictions refused (POLISH 6) */
+function checkBacking(op: { backing?: boolean; style?: { bg?: string | null } }): void {
+  if (op.backing === undefined || op.style?.bg === undefined) return;
+  if (op.backing && op.style.bg === null) throw new OpFail('backing: true and style.bg: null disagree (a box, and no box); give one of them.', { hint: "backing: true is the editor's translucent dark box; style.bg sets its colour" });
+  if (!op.backing && op.style.bg !== null) throw new OpFail(`backing: false and style.bg ${JSON.stringify(op.style.bg)} disagree (no box, and a box); give one of them.`, { hint: "style.bg: null (or backing: false) removes the box" });
+}
+
+/** does a picture clip (media or solid) of a track below `id`'s run anywhere under [start, start + dur)? */
+function overPictures(doc: CutDoc, id: string, start: number, dur: number): boolean {
+  const c = clipById(doc, id);
+  const at = c ? doc.tracks.findIndex((t) => t.id === c.track) : -1;
+  if (at < 0) return false;
+  const below = new Set(doc.tracks.slice(0, at).filter((t) => isVisualTrack(t) && !t.hidden).map((t) => t.id));
+  return doc.clips.some((o) => below.has(o.track) && (o.media || o.generator?.kind === "solid") && o.start < start + dur && clipEnd(o) > start);
 }
 
 /** what placement the fields say, in words ("top right, 15% size") */
@@ -573,6 +648,8 @@ interface Step {
   frame?: number | null;
   /** clip ids the op names (resolved): their changes are the op itself, not side effects */
   named?: string[];
+  /** clips whose new length is the op's purpose or already said in the summary (POLISH 2: any other length change gets a note) */
+  sized?: string[];
   /** the summary already says later clips moved ("closed the gap") */
   shiftSaid?: boolean;
 }
@@ -631,21 +708,36 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     const mediaId = m?.id ?? op.media ?? null;
     const limit = mediaId ? sourceLimit(doc, { media: mediaId }, mediaLookup(ctx)) : null;
     if (limit !== null && inF >= limit) throw new OpFail(`in (${atLabel(inF, fps)}) is at or past the end of ${m?.name ?? "the media"} (${durLabel(limit, fps)} long).`);
-    if (op.after !== undefined && op.start !== undefined) throw new OpFail("Give start or after, not both.");
-    const start = op.after ? clipEnd(findClip(doc, op.after, ctx, "after")) : point(doc, op.start ?? "append", ctx, "start", track.id);
+    // POLISH 6: start and after, or out, duration and end, may come together when they agree
+    const afterAt = op.after !== undefined ? clipEnd(findClip(doc, op.after, ctx, "after")) : null;
+    const startAt = op.start !== undefined || afterAt === null ? point(doc, op.start ?? "append", ctx, "start", track.id) : null;
+    if (afterAt !== null && startAt !== null && afterAt !== startAt)
+      throw new OpFail(`start (${atLabel(startAt, fps)}) and after (${atLabel(afterAt, fps)}, where that clip ends) disagree; give one of them.`);
+    const start = afterAt ?? startAt!;
     let out: number;
     let note = "";
-    if ([op.out, op.duration, op.end].filter((x) => x !== undefined).length > 1) throw new OpFail("Give one of out, duration or end, not several.");
-    if (op.out !== undefined) out = frames(doc, op.out, "out");
-    else if (op.duration !== undefined) {
+    const lengths: { field: string; out: number; dur: number }[] = [];
+    if (op.out !== undefined) {
+      const o = frames(doc, op.out, "out");
+      lengths.push({ field: "out", out: o, dur: Math.round((o - inF) / speed) });
+    }
+    if (op.duration !== undefined) {
       const d = lengthOf(doc, op.duration, "duration");
       if (d < 1) throw new OpFail("duration must be at least 1 frame.");
-      out = inF + srcFrames(d, speed);
-    } else if (op.end !== undefined) {
+      lengths.push({ field: "duration", out: inF + srcFrames(d, speed), dur: d });
+    }
+    if (op.end !== undefined) {
       const e = point(doc, op.end, ctx, "end", track.id);
       if (e <= start) throw new OpFail(`end (${atLabel(e, fps)}) must be after the clip's start (${atLabel(start, fps)}).`);
-      out = inF + srcFrames(e - start, speed);
-    } else if (limit !== null) out = limit;
+      lengths.push({ field: "end", out: inF + srcFrames(e - start, speed), dur: e - start });
+    }
+    if (lengths.length > 1 && lengths.some((l) => l.dur !== lengths[0].dur)) {
+      throw new OpFail(`${lengths.map((l) => l.field).join(", ").replace(/, (?=[^,]*$)/, " and ")} disagree: ${lengths.map((l) => `${l.field} makes it ${durLabel(l.dur, fps)}`).join(", ")}. Give one of out, duration or end (or values that agree).`, {
+        hint: "out is the SOURCE out point (in + length), duration the timeline length, end the timeline end",
+      });
+    }
+    if (lengths.length) out = lengths[0].out;
+    else if (limit !== null) out = limit;
     else if (kind === "image" || kind === "solid") out = inF + srcFrames(5 * Math.round(fps), speed);
     else throw new OpFail(`The length of ${m?.name ?? op.media} is not known yet; give out, duration or end.`);
     if (limit !== null && out > limit) {
@@ -707,12 +799,14 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     trackUnlocked(track);
     if (track.kind === "audio") throw new OpFail(`Track ${track.name} is an audio track; titles go on an overlay or video track.`);
     const start = point(cur, op.start ?? 0, ctx, "start", track.id);
-    if (op.end !== undefined && op.duration !== undefined) throw new OpFail("Give duration or end, not both.");
-    const dur = op.end !== undefined ? point(cur, op.end, ctx, "end", track.id) - start : op.duration !== undefined ? lengthOf(cur, op.duration, "duration") : 3 * Math.round(fps);
+    const durEnd = op.end !== undefined ? point(cur, op.end, ctx, "end", track.id) - start : null;
+    const durGiven = op.duration !== undefined ? lengthOf(cur, op.duration, "duration") : null;
+    if (durEnd !== null && durGiven !== null && durEnd !== durGiven) throw new OpFail(`duration (${durLabel(durGiven, fps)}) and end (${atLabel(start + durEnd, fps)}, ${durLabel(Math.max(0, durEnd), fps)} after start) disagree; give one of them.`);
+    const dur = durEnd ?? durGiven ?? 3 * Math.round(fps);
     if (dur < 1) throw new OpFail(`The title must last at least 1 frame (end must be after start ${atLabel(start, fps)}).`);
-    if (op.backing !== undefined && op.style?.bg !== undefined) throw new OpFail("Give backing or style.bg, not both.");
+    checkBacking(op);
     const preset = op.preset ? (TITLE_PRESETS[op.preset] as { align: TitleGenerator["align"]; size?: number }) : null;
-    const style = mergeStyle(preset?.size ? { size: preset.size } : undefined, { ...(op.style ?? {}), ...(op.backing ? { bg: TITLE_BACKING } : {}) });
+    const style = mergeStyle(preset?.size ? { size: preset.size } : undefined, { ...(op.style ?? {}), ...(op.backing && op.style?.bg === undefined ? { bg: TITLE_BACKING } : {}) });
     const gen: TitleGenerator = {
       kind: "title",
       text: op.text,
@@ -739,7 +833,8 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
           free = cur.tracks.find((t) => !before.tracks.some((o) => o.id === t.id))!;
           made = "a new track ";
         }
-        stacked = ` on ${made}${free.name} (${from.name} has ${idList(hits, ctx.media, 3)} there; placement "overwrite" replaces ${hits.length === 1 ? "it" : "them"})`;
+        // POLISH 7: say where it went and why; overwrite only as the how-to (it did not happen)
+        stacked = ` and went on ${made}${free.name} (${from.name} is busy there with ${idList(hits, ctx.media, 3)}; to replace ${hits.length === 1 ? "it" : "them"} instead, use placement "overwrite")`;
         track = free;
       }
     }
@@ -751,7 +846,9 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     const kind = op.preset === "lower_third" ? "lower third" : op.preset === "caption" ? "caption" : "title";
     const placed = transform ? `, ${placeSaid(op, transform)}` : "";
     const bars = titleOverBars(next, gen, transform, start, ctx.media);
-    return { next, summary: `added ${kind} “${truncate(op.text, 60)}” at ${atLabel(start, fps)} for ${durLabel(dur, fps)}${placed}${where}${added}${bars}`, clips: [nid], frame: start };
+    // POLISH 10: a title with no box over pictures says so (the caption preset has none by default)
+    const boxless = op.preset === "caption" && !style.bg && op.backing === undefined && op.style?.bg === undefined && overPictures(next, nid, start, dur) ? " (no box behind the text: add backing: true for busy or bright backgrounds)" : "";
+    return { next, summary: `added ${kind} “${truncate(op.text, 60)}” at ${atLabel(start, fps)} for ${durLabel(dur, fps)}${placed}${where}${added}${bars}${boxless}`, clips: [nid], frame: start };
   },
 
   trim(doc, op, ctx) {
@@ -768,12 +865,15 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       const e = trimClip(cur, c0.id, edge, frame, opts);
       if (e) cur = applyEdit(cur, e);
     };
-    if (op.to !== undefined && op.by !== undefined) throw new OpFail("Give to or by, not both.");
     if (op.edge !== undefined || op.to !== undefined || op.by !== undefined) {
       if (op.edge === undefined) throw new OpFail(`trim with ${op.to !== undefined ? "to" : "by"} needs edge ("start" or "end").`);
       if (op.to === undefined && op.by === undefined) throw new OpFail("trim with an edge needs to (a frame) or by (a signed offset).");
       const c = clipById(cur, c0.id)!;
-      const target = op.to !== undefined ? point(doc, op.to, ctx, "to", c.track) : (op.edge === "start" ? c.start : clipEnd(c)) + frames(doc, op.by!, "by", true);
+      const edgeAt = op.edge === "start" ? c.start : clipEnd(c);
+      const toAt = op.to !== undefined ? point(doc, op.to, ctx, "to", c.track) : null;
+      const byAt = op.by !== undefined ? edgeAt + frames(doc, op.by, "by", true) : null;
+      if (toAt !== null && byAt !== null && toAt !== byAt) throw new OpFail(`to (${atLabel(toAt, fps)}) and by (to ${atLabel(byAt, fps)}) disagree; give one of them.`);
+      const target = toAt ?? byAt!;
       step(op.edge, Math.max(0, target));
     }
     if (op.duration !== undefined) {
@@ -802,14 +902,13 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     else if (!headMoved) summary = `trimmed ${label} to ${durLabel(clipDuration(b), fps)} (ends at ${atLabel(clipEnd(b), fps)})`;
     else summary = `trimmed ${label} to ${atLabel(b.start, fps)}–${atLabel(clipEnd(b), fps)} (${durLabel(clipDuration(b), fps)})`;
     if (wantEnd !== null && !op.ripple && clipEnd(b) !== wantEnd) summary += ` (asked for ${atLabel(wantEnd, fps)}; held by the next clip or the media's length)`;
-    return { next: cur, summary, clips: [b.id], frame: tailMoved ? clipEnd(b) : b.start, named: [b.id] };
+    return { next: cur, summary, clips: [b.id], frame: tailMoved ? clipEnd(b) : b.start, named: [b.id], sized: [b.id] };
   },
 
   move(doc, op, ctx) {
     const fps = doc.fps;
     const list = findClips(doc, op.clips, ctx, "clips");
     for (const c of list) unlocked(doc, c, ctx.media);
-    if (op.start !== undefined && op.by !== undefined) throw new OpFail("Give start or by, not both.");
     if (op.track !== undefined && op.track_shift !== undefined) throw new OpFail("Give track or track_shift, not both.");
     const named = list.map((c) => c.id);
     const first = [...list].sort((x, y) => x.start - y.start)[0];
@@ -835,7 +934,11 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     }
     let delta = 0;
     if (op.start !== undefined) delta = point(doc, op.start, ctx, "start", target?.id ?? first.track) - first.start;
-    else if (op.by !== undefined) delta = frames(doc, op.by, "by", true);
+    if (op.by !== undefined) {
+      const by = frames(doc, op.by, "by", true);
+      if (op.start !== undefined && by !== delta) throw new OpFail(`start (${atLabel(first.start + delta, fps)}) and by (to ${atLabel(first.start + by, fps)}) disagree; give one of them.`);
+      delta = by;
+    }
     if (!delta && !shift) return { next: doc, summary: `left ${listLabel(list.map((c) => clipLabel(c, ctx.media)))} where ${list.length === 1 ? "it was" : "they were"}`, clips: named, frame: first.start, named };
     const e = moveClips(doc, named, delta, shift, { ...editOpts(ctx), magnetic: !!op.magnetic });
     if (!e) {
@@ -866,7 +969,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     const created = e.select?.clips ?? [];
     const kept = doc.clips.filter((c) => (!ids || ids.includes(c.id)) && c.start < at && at < clipEnd(c) && clipById(next, c.id) && clipEnd(clipById(next, c.id)!) !== clipEnd(c));
     const labels = kept.map((c) => clipLabel(c, ctx.media));
-    return { next, summary: `split ${listLabel(labels.length ? labels : [`${created.length} clips`])} at ${atLabel(at, fps)}`, clips: [...kept.map((c) => c.id), ...created], frame: at, named: kept.map((c) => c.id) };
+    return { next, summary: `split ${listLabel(labels.length ? labels : [`${created.length} clips`])} at ${atLabel(at, fps)}`, clips: [...kept.map((c) => c.id), ...created], frame: at, named: kept.map((c) => c.id), sized: [...kept.map((c) => c.id), ...created] };
   },
 
   delete(doc, op, ctx) {
@@ -920,11 +1023,6 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       }
       for (const c of list) steps.push((d) => setClipMedia(d, c.id, mid, editOpts(ctx)));
       said.push(`media ${swap ? `“${swap.name}”` : mid}`);
-      const lim = swap ? sourceLimit(doc, { media: swap.id }, mediaLookup(ctx)) : null;
-      if (lim !== null) {
-        const short = list.filter((c) => c.out > lim);
-        if (short.length) notes.push(`“${swap!.name}” is only ${durLabel(lim, fps)} long, so ${idList(short, ctx.media, 3)} ${short.length === 1 ? "is" : "are"} shorter now`);
-      }
     }
     if (op.speed !== undefined) {
       const ripple = op.ripple ?? true;
@@ -967,7 +1065,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       for (const c of list) steps.push((d) => setClips(d, [c.id], { generator: { ...(clipById(d, c.id)!.generator as object), kind: "solid", color: op.solid! } }, "Change color"));
       said.push(`fill ${op.solid}`);
     }
-    if (op.backing !== undefined && op.style?.bg !== undefined) throw new OpFail("Give backing or style.bg, not both.");
+    checkBacking(op);
     const titleKeys = (["text", "subtitle", "align", "style", "backing"] as const).filter((k) => op[k] !== undefined);
     if (titleKeys.length) {
       for (const c of list) {
@@ -978,7 +1076,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
         steps.push((d) => {
           const cur = clipById(d, c.id)!;
           const g = cur.generator as TitleGenerator;
-          const style = op.style !== undefined || op.backing !== undefined ? mergeStyle(g.style, { ...(op.style ?? {}), ...(op.backing !== undefined ? { bg: op.backing ? TITLE_BACKING : null } : {}) }) : g.style;
+          const style = op.style !== undefined || op.backing !== undefined ? mergeStyle(g.style, { ...(op.style ?? {}), ...(op.backing !== undefined && op.style?.bg === undefined ? { bg: op.backing ? TITLE_BACKING : null } : {}) }) : g.style;
           const gen: TitleGenerator = { ...g, ...(op.text !== undefined ? { text: op.text } : {}), ...(op.align !== undefined ? { align: op.align } : {}) };
           if (op.subtitle !== undefined) {
             if (op.subtitle) gen.subtitle = op.subtitle;
@@ -992,7 +1090,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       if (op.text !== undefined) said.push(`text “${truncate(op.text, 40)}”`);
       if (op.subtitle !== undefined) said.push(op.subtitle ? `subtitle “${truncate(op.subtitle, 40)}”` : "no subtitle");
       if (op.align !== undefined) said.push(`align ${op.align}`);
-      if (op.style !== undefined) said.push(op.style.bg === null && Object.keys(op.style).length === 1 ? "no backing box" : "title style");
+      if (op.style !== undefined && !(op.backing !== undefined && Object.keys(op.style).length === 1 && op.style.bg !== undefined)) said.push(op.style.bg === null && Object.keys(op.style).length === 1 ? "no backing box" : "title style");
       if (op.backing !== undefined) said.push(op.backing ? "a backing box" : "no backing box");
     }
     // D1: placement per clip (after fit, media and title changes: they decide the layer's size)
@@ -1027,13 +1125,24 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       if (s) notes.push(s.trim().replace(/^\(|\)$/g, ""));
     }
     if (op.media !== undefined) {
+      // POLISH 5: the clip keeps its name (refs by it keep working); POLISH 2: a length change said outright
+      if (op.name === undefined) {
+        const named = list.map((c) => ({ c, n: clipById(next, c.id) })).filter((x) => x.n && !x.c.name?.trim() && x.n.name?.trim());
+        if (named.length) notes.push(`${named.length === 1 ? `it keeps its name ${clipLabel(named[0].n!, ctx.media)}` : `they keep their names (${named.map((x) => clipLabel(x.n!, ctx.media)).join(", ")})`}, so refs by ${named.length === 1 ? "that name" : "those names"} still work; give name to rename`);
+        const back = list.map((c) => ({ c, n: clipById(next, c.id) })).filter((x) => x.n && x.c.name?.trim() && !x.n.name?.trim());
+        if (back.length) notes.push(`${idList(back.map((x) => x.n!), ctx.media, 3)} ${back.length === 1 ? "shows its" : "show their"} media's name again`);
+      }
+      const resized = list.map((c) => ({ c, n: clipById(next, c.id) })).filter((x) => x.n && clipDuration(x.n) !== clipDuration(x.c) && op.speed === undefined);
+      if (resized.length) notes.push(`${swap ? `“${swap.name}” is only ${durLabel(sourceLimit(next, { media: swap.id }, mediaLookup(ctx)) ?? 0, fps)} long, so ` : ""}${resized.map((x) => isNow(x.n!, clipDuration(x.c), fps, ctx.media)).join(", ")}`);
+    }
+    if (op.media !== undefined) {
       const boxed = list.map((c) => clipById(next, c.id)).filter((c): c is Clip => !!c && !!letterboxed(next, c, ctx.media));
       if (boxed.length) {
         const bm = letterboxed(next, boxed[0], ctx.media)!;
         notes.push(`${idList(boxed, ctx.media, 3)}: ${bm.width}×${bm.height} in a ${next.width}×${next.height} frame, letterboxed (fit contain); ${LETTERBOX_FIX}`);
       }
     }
-    return { next, summary: `set ${labels} to ${said.join(", ")}${notes.map((n) => ` (${n})`).join("")}`, clips: ids, frame: list[0].start, named: ids, shiftSaid: op.speed !== undefined };
+    return { next, summary: `set ${labels} to ${said.join(", ")}${notes.map((n) => ` (${n})`).join("")}`, clips: ids, frame: list[0].start, named: ids, shiftSaid: op.speed !== undefined, ...(op.speed !== undefined || op.media !== undefined ? { sized: ids } : {}) };
   },
 
   duplicate(doc, op, ctx) {
@@ -1131,7 +1240,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     }
     if (!e || clipEnd(clipById(next, a.id)!) !== clipById(next, b.id)!.start) throw roomErr();
     const held = f !== want ? ` (asked for ${atLabel(want, fps)}; ${f === lo || f === hi ? "each clip keeps at least a frame" : `held by the media's length: at most ${plural(later, "frame")} later, ${plural(earlier, "frame")} earlier`})` : "";
-    return { next, summary: `rolled the edit between ${la} and ${lb} to ${atLabel(f, fps)}${held}`, clips: [a.id, b.id], frame: f, named: [a.id, b.id] };
+    return { next, summary: `rolled the edit between ${la} and ${lb} to ${atLabel(f, fps)}${held}`, clips: [a.id, b.id], frame: f, named: [a.id, b.id], sized: [a.id, b.id] };
   },
 
   transition(doc, op, ctx) {
@@ -1172,34 +1281,51 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       throw new OpFail(`Couldn't add a transition between ${idLabel(prev, ctx.media)} and ${idLabel(inc, ctx.media)}: the clips are too short for one.`);
     }
     const next = applyEdit(doc, e);
-    const pa = clipById(next, prev.id)!;
     const ia = clipById(next, inc.id)!;
     const got = ia.transition_in?.frames ?? want;
+    const had = inc.transition_in ? ` (was ${durLabel(inc.transition_in.frames, fps)})` : "";
     const note = got < want ? ` (the clips only allow ${durLabel(got, fps)})` : "";
-    // D2: say what happened to both clips, with ids (per-op changes have the exact ranges)
-    const how: string[] = [];
-    const tail = clipEnd(pa) - clipEnd(prev);
-    if (tail > 0) how.push(`${idLabel(pa, ctx.media)} runs ${durLabel(tail, fps)} longer (its tail handle)`);
-    const head = clipDuration(ia) - clipDuration(inc);
-    if (head > 0) how.push(`${idLabel(ia, ctx.media)} starts ${durLabel(head, fps)} earlier (its head handle)`);
-    else if (head < 0) how.push(`${idLabel(ia, ctx.media)} lost ${durLabel(-head, fps)} of its head`);
-    const moved = clipEnd(ia) - clipEnd(inc);
-    if (moved) how.push(`moved ${idLabel(ia, ctx.media)} ${durLabel(Math.abs(moved), fps)} ${moved < 0 ? "earlier" : "later"}`);
+    // D2 + POLISH 2: what happened to both clips, with ids; every length change said outright
+    const how = pairWords(doc, next, prev, inc, ctx.media);
+    const keep = how.lengths && !op.mode ? ' (mode "overlap" keeps every clip\'s length; removing the transition gives this back)' : "";
     return {
       next,
-      summary: `added a ${durLabel(got, fps)} ${noun} between ${clipLabel(prev, ctx.media)} and ${clipLabel(inc, ctx.media)}${note}${how.length ? `: ${how.join("; ")}` : ""}`,
+      summary: `${inc.transition_in ? "set" : "added"} a ${durLabel(got, fps)} ${noun}${had} between ${clipLabel(prev, ctx.media)} and ${clipLabel(inc, ctx.media)}${note}${how.text ? `: ${how.text}` : ""}${keep}`,
       clips: [prev.id, inc.id],
       frame: ia.start,
       named: [prev.id, inc.id],
+      sized: [prev.id, inc.id],
+      shiftSaid: true,
     };
   },
 
   remove_transition(doc, op, ctx) {
+    const fps = doc.fps;
     const c = findClip(doc, op.clip, ctx, "clip");
     unlocked(doc, c, ctx.media);
     if (!c.transition_in) return { next: doc, summary: `found no transition into ${clipLabel(c, ctx.media)}`, clips: [c.id], frame: c.start, named: [c.id] };
-    const { next } = apply(doc, setTransition(doc, c.id, null, editOpts(ctx)), "Couldn't remove the transition.");
-    return { next, summary: `removed the transition into ${clipLabel(c, ctx.media)}`, clips: [c.id], frame: c.start, named: [c.id] };
+    const p = transitionPartner(doc, c);
+    const made = transitionMade(c.transition_in);
+    const { next } = apply(doc, setTransition(doc, c.id, null, { ...editOpts(ctx), ...(op.mode ? { mode: op.mode } : {}) }), "Couldn't remove the transition.");
+    const noun = c.transition_in.kind === "dip_black" ? "dip to black" : "crossfade";
+    const how = p ? pairWords(doc, next, p, c, ctx.media) : { text: "", lengths: false };
+    const why = op.mode
+      ? ` (mode "${op.mode}")`
+      : made && made.head + made.tail + made.slide > 0
+        ? " (the way it was made)"
+        : how.lengths
+          ? ' (it has no record of how it was made, so its overlap came off the incoming clip\'s head; mode "overlap" slides the clips later instead and keeps every length)'
+          : "";
+    const kept = how.text && !how.lengths ? "; every clip keeps its length" : "";
+    return {
+      next,
+      summary: `removed the ${durLabel(c.transition_in.frames, fps)} ${noun} into ${idLabel(c, ctx.media)}${how.text ? `: ${how.text}${kept}` : ""}${why}`,
+      clips: [c.id],
+      frame: clipById(next, c.id)?.start ?? c.start,
+      named: [c.id, ...(p ? [p.id] : [])],
+      sized: [c.id, ...(p ? [p.id] : [])],
+      shiftSaid: true,
+    };
   },
 
   // ------------------------------------------------------------ tracks
@@ -1382,7 +1508,8 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     const track = op.track ? findTrack(doc, op.track, ctx, "track") : undefined;
     const named = op.name_from_clips ?? true;
     const nameOf = (c: Clip): string | undefined => {
-      if (c.name?.trim()) return c.name.trim();
+      // a clip named after a media file (set_clip media keeps the old file name) reads like an unnamed one: no extension
+      if (c.name?.trim()) return [...ctx.media.values()].some((m) => m.name === c.name!.trim()) ? stripExt(c.name.trim()) : c.name.trim();
       const g = c.generator as { kind?: string; text?: unknown } | null;
       if (g?.kind === "title" && typeof g.text === "string" && g.text.trim()) return truncate(g.text.trim(), 60);
       const m = c.media ? ctx.media.get(c.media) : undefined;
@@ -1390,10 +1517,13 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     };
     const { next, edit } = apply(
       doc,
-      autoScenes(doc, { trackId: track?.id, replace: !!op.replace, ...(named ? { nameOf } : { plainNames: true }) }),
+      autoScenes(doc, { trackId: track?.id, replace: !!op.replace, ...(named ? { nameOf } : { plainNames: true }), ...(op.boundary ? { boundary: op.boundary } : {}) }),
       "No new scenes: the track has no clips, or scenes already cover them (use replace: true).",
     );
-    return { next, summary: edit.summary + (op.replace ? " (replacing the old scenes)" : "") + (named ? "" : ", named Scene 1, Scene 2, …") };
+    const read = autoScenesTrack(doc, track?.id);
+    const fades = read ? trackClips(doc, read.id).filter((c) => c.transition_in).length : 0;
+    const where = fades ? ` (at ${fades === 1 ? "the transition" : `the ${fades} transitions`} a scene cuts ${op.boundary === "end" ? "where the outgoing clip ends" : op.boundary === "middle" ? "halfway through the blend" : 'where the incoming clip starts; boundary "end" cuts where the blend is over'})` : "";
+    return { next, summary: edit.summary + (op.replace ? " (replacing the old scenes)" : "") + (named ? "" : ", named Scene 1, Scene 2, …") + where };
   },
 
   reorder_scene(doc, op, ctx) {
@@ -1476,7 +1606,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
     const touched = doc.clips.filter((c) => c.start < hi && clipEnd(c) > lo);
     const cut = touched.filter((c) => [a, b, to].some((x) => c.start < x && x < clipEnd(c)));
     const cutSaid = cut.length ? ` (cutting ${listLabel(cut.map((c) => clipLabel(c, ctx.media)))} at its edges)` : "";
-    return { next: applyEdit(doc, e), summary: `moved ${atLabel(a, fps)}–${atLabel(b, fps)} (${durLabel(b - a, fps)}) to ${atLabel(lands, fps)}${cutSaid}`, frame: lands, named: touched.map((c) => c.id), shiftSaid: true };
+    return { next: applyEdit(doc, e), summary: `moved ${atLabel(a, fps)}–${atLabel(b, fps)} (${durLabel(b - a, fps)}) to ${atLabel(lands, fps)}${cutSaid}`, frame: lands, named: touched.map((c) => c.id), sized: cut.map((c) => c.id), shiftSaid: true };
   },
 
   // ------------------------------------------------------------ markers
@@ -1552,7 +1682,7 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
  */
 function sideEffects(before: CutDoc, after: CutDoc, own: Set<string>, media: ReadonlyMap<string, CutMedia>, shiftSaid = false): string {
   const removed: Clip[] = [];
-  const trimmed: Clip[] = [];
+  const trimmed: [Clip, Clip][] = [];
   const shifted: Clip[] = [];
   const retimed: Clip[] = [];
   const dropped: Clip[] = [];
@@ -1565,7 +1695,7 @@ function sideEffects(before: CutDoc, after: CutDoc, own: Set<string>, media: Rea
       removed.push(a);
       continue;
     }
-    if (b.in !== a.in || b.out !== a.out || b.speed !== a.speed) trimmed.push(a);
+    if (b.in !== a.in || b.out !== a.out || b.speed !== a.speed) trimmed.push([a, b]);
     else if (b.start !== a.start || b.track !== a.track) shifted.push(a);
     if (a.transition_in && !b.transition_in) dropped.push(a);
     else if (a.transition_in && b.transition_in && a.transition_in.frames !== b.transition_in.frames) retimed.push(b);
@@ -1573,12 +1703,77 @@ function sideEffects(before: CutDoc, after: CutDoc, own: Set<string>, media: Rea
   const created = after.clips.filter((c) => !before1.has(c.id) && !own.has(c.id));
   const parts: string[] = [];
   if (removed.length) parts.push(`removed ${idList(removed, media)}`);
-  if (trimmed.length) parts.push(`trimmed ${idList(trimmed, media)}`);
+  if (trimmed.length) {
+    // POLISH 2: a length change of a clip the op did not name, said outright ("to 2 s (was 3 s)")
+    const fps = after.fps;
+    const shown = trimmed.slice(0, 6).map(([a, b]) => (clipDuration(a) !== clipDuration(b) ? `${idLabel(b, media)} to ${lengthWas(clipDuration(b), clipDuration(a), fps)}` : idLabel(b, media)));
+    if (trimmed.length > 6) shown.push(`${trimmed.length - 6} more`);
+    parts.push(`trimmed ${shown.length === 1 ? shown[0] : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`}`);
+  }
   if (created.length) parts.push(`split off ${idList(created, media)}`);
   if (shifted.length && !shiftSaid) parts.push(`shifted ${idList(shifted, media)}`);
   if (retimed.length) parts.push(`retimed the transition into ${idList(retimed, media)}`);
   if (dropped.length) parts.push(`dropped the transition into ${idList(dropped, media)}`);
   return parts.length ? ` (also ${joinPhrases(parts, 6)})` : "";
+}
+
+/**
+ * POLISH 2: a clip the op names (or made) whose LENGTH changed without the op being about its length
+ * (`sized`): " (note: “sunrise.mp4” (c_sun) is now 7.5 s (was 7 s))". Clips the op did not name are
+ * in sideEffects' "also trimmed … to 2 s (was 3 s)".
+ */
+function lengthNotes(before: CutDoc, after: CutDoc, own: Set<string>, sized: Set<string>, media: ReadonlyMap<string, CutMedia>): string {
+  const out: string[] = [];
+  for (const id of own) {
+    if (sized.has(id)) continue;
+    const a = clipById(before, id);
+    const b = clipById(after, id);
+    if (!a || !b || clipDuration(a) === clipDuration(b)) continue;
+    out.push(isNow(b, clipDuration(a), after.fps, media));
+  }
+  return out.length ? ` (note: ${out.join("; ")})` : "";
+}
+
+/**
+ * POLISH 9: after the batch, overlays and titles (clips on picture tracks above the base video
+ * track) that no op named and that now START over a different shot of the base track than before
+ * the batch (a ripple, with or without sync lock, moved the shots or the overlay): "title “Hive
+ * install” (c_lt) at 0:12 now starts over “staging-yard.mp4” (c_yard), not “layout-robot.mp4”
+ * (c_robot); to keep it on that shot: {"op": "move", …}". Shots added or removed by the batch don't
+ * count (placing a clip under a title is the point of that op). At most 3 notes, then "and N more".
+ */
+function shotNotes(start: CutDoc, final: CutDoc, named: Set<string>, media: ReadonlyMap<string, CutMedia>): string {
+  const base = start.tracks.find((t) => t.kind === "video" && start.clips.some((c) => c.track === t.id));
+  if (!base || !final.tracks.some((t) => t.id === base.id)) return "";
+  const shotAt = (d: CutDoc, f: number) => {
+    let best: Clip | null = null;
+    for (const c of d.clips) if (c.track === base.id && c.start <= f && clipEnd(c) > f && (!best || c.start > best.start)) best = c;
+    return best;
+  };
+  const baseAt = start.tracks.findIndex((t) => t.id === base.id);
+  const above = new Set(start.tracks.filter((t, i) => i > baseAt && isVisualTrack(t)).map((t) => t.id));
+  const notes: string[] = [];
+  let more = 0;
+  for (const o of start.clips) {
+    if (!above.has(o.track) || named.has(o.id)) continue;
+    const o2 = clipById(final, o.id);
+    if (!o2) continue;
+    const s1 = shotAt(start, o.start);
+    const s2 = shotAt(final, o2.start);
+    const s1now = s1 ? clipById(final, s1.id) : null;
+    if (!s1 || !s2 || !s1now || s1.id === s2.id || !clipById(start, s2.id)) continue;
+    if (notes.length >= 3) {
+      more++;
+      continue;
+    }
+    const off = Math.max(0, o.start - s1.start);
+    const head = `${idLabel(o2, media)} at ${timeLabel(o2.start, final.fps)} now starts over ${idLabel(s2, media)}, not ${idLabel(s1, media)}`;
+    // the same offset into its old shot when that shot is still long enough; else say why there is none
+    if (off < clipDuration(s1now)) notes.push(`${head}; to keep it on that shot: {"op": "move", "clips": ["${o.id}"], "start": "clip:${s1.id}:start${off ? ` + ${off}f` : ""}"}`);
+    else notes.push(`${head} (that shot is now ${durLabel(clipDuration(s1now), final.fps)}, shorter than where it started in it)`);
+  }
+  if (more) notes.push(`and ${more} more overlay${more === 1 ? "" : "s"}`);
+  return notes.length ? ` (note: ${notes.join("; ")})` : "";
 }
 
 /**
@@ -1622,12 +1817,41 @@ function pastEndNotes(start: CutDoc, docs: readonly CutDoc[], media: ReadonlyMap
  * validator rejects, fails the whole batch with structured errors.
  */
 export function applyBatch(base: CutDoc, rawOps: unknown, ctx: OpsContext): BatchResult {
+  if (ctx.idSeed === undefined) return applyBatchRaw(base, rawOps, ctx);
+  // the model's ids come from one generator: seed it for this (synchronous) batch only
+  const prev = setIdRandom(seededStream(ctx.idSeed));
+  try {
+    return applyBatchRaw(base, rawOps, ctx);
+  } finally {
+    setIdRandom(prev);
+  }
+}
+
+/** a deterministic stream of numbers in [0, 1) from a string (sha256 in counter mode) */
+function seededStream(seed: string): () => number {
+  let n = 0;
+  let buf = Buffer.alloc(0);
+  let at = 0;
+  return () => {
+    if (at + 4 > buf.length) {
+      buf = createHash("sha256").update(`${seed}#${n++}`).digest();
+      at = 0;
+    }
+    const v = buf.readUInt32BE(at) / 0x1_0000_0000;
+    at += 4;
+    return v;
+  };
+}
+
+function applyBatchRaw(base: CutDoc, rawOps: unknown, ctx: OpsContext): BatchResult {
   const parsed = parseOps(rawOps);
   if (!parsed.ok) return parsed;
   const start = normalizeDoc(base);
   let doc = start;
   const results: OpResult[] = [];
   const docs: CutDoc[] = [];
+  /** every clip an op of the batch named or made (their moves are the point, not a side effect) */
+  const named = new Set<string>();
   for (let i = 0; i < parsed.ops.length; i++) {
     const op = parsed.ops[i];
     const before = doc;
@@ -1639,7 +1863,8 @@ export function applyBatch(base: CutDoc, rawOps: unknown, ctx: OpsContext): Batc
     }
     const own = new Set([...(step.clips ?? []), ...(step.named ?? [])]);
     const changed = step.next !== before;
-    const effects = changed ? sideEffects(before, step.next, own, ctx.media, step.shiftSaid) : "";
+    for (const id of own) named.add(id);
+    const effects = changed ? sideEffects(before, step.next, own, ctx.media, step.shiftSaid) + lengthNotes(before, step.next, own, new Set(step.sized ?? []), ctx.media) : "";
     doc = step.next;
     docs.push(doc);
     results.push({
@@ -1653,6 +1878,8 @@ export function applyBatch(base: CutDoc, rawOps: unknown, ctx: OpsContext): Batc
     });
   }
   for (const n of pastEndNotes(start, docs, ctx.media)) results[n.index].summary += n.note;
+  const lastChanged = results.map((r) => r.changed).lastIndexOf(true);
+  if (lastChanged >= 0) results[lastChanged].summary += shotNotes(start, doc, named, ctx.media);
   const v = validateDoc(doc);
   if (!v.ok) {
     return { ok: false, errors: [{ index: null, op: null, message: `The result would break the timeline rules: ${describeErrors(v, 4)}` }, ...v.errors.slice(0, 6).map((e) => ({ index: null, op: null, path: e.path, message: e.message }))] };
@@ -1660,15 +1887,109 @@ export function applyBatch(base: CutDoc, rawOps: unknown, ctx: OpsContext): Batc
   if (subFrameClips(doc) > subFrameClips(start)) return { ok: false, errors: [{ index: null, op: null, message: "The result would leave a clip shorter than one frame; trim less." }] };
   const changedAny = results.some((r) => r.changed);
   const clips = [...new Set(results.flatMap((r) => r.clips))];
+  // POLISH 4: one changing op says what it did; a batch of several is told from its FINAL changes
+  // (an op's own summary describes the timeline right after it, which later ops may have moved)
+  const changedOps = results.filter((r) => r.changed);
+  const summary = (changedOps.length > 1 ? finalSummary(start, doc, ctx.media) : "") || joinPhrases(changedOps.map((r) => r.summary)) || joinPhrases(results.map((r) => r.summary));
   return {
     ok: true,
     doc,
     results,
-    summary: joinPhrases(results.filter((r) => r.changed).map((r) => r.summary)) || joinPhrases(results.map((r) => r.summary)),
+    summary,
     clips,
     frame: results.find((r) => r.frame !== null)?.frame ?? null,
     changed: changedAny,
   };
+}
+
+/**
+ * POLISH 4: a batch in words from its final changes (start -> final), so the answer, the activity
+ * feed and the auto version say where things ended up, not where an op left them before a later op
+ * moved them: "added “sunrise.mp4” at 0:00 (7 s), “robot.mp4” at 0:06;15 (7 s) and 2 more on V1,
+ * added 3 crossfades (0.5 s each), set “music.wav” (fade_out, volume) and added marker “Beat” at
+ * 0:20". "" when nothing differs.
+ */
+export function finalSummary(start: CutDoc, final: CutDoc, media: ReadonlyMap<string, CutMedia>): string {
+  const fps = final.fps;
+  const all = changeReport(start, final, media).changes;
+  if (!all.length) return "";
+  const phrases: string[] = [];
+  const list = (xs: string[], max = 3) => (xs.length > max ? [...xs.slice(0, max), `${xs.length - max} more`] : xs);
+  const join = (xs: string[]) => (xs.length <= 1 ? (xs[0] ?? "") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+  const of = (kind: string, action?: string) => all.filter((c) => c.kind === kind && (!action || c.action === action));
+  const clipAfter = (id: string) => clipById(final, id);
+  const clipBefore = (id: string) => clipById(start, id);
+  const label = (c: Clip) => clipLabel(c, media);
+
+  if (of("sequence").length) phrases.push("changed the sequence settings");
+  const tracks = (action: string) => of("track", action).map((c) => `“${c.name}”`);
+  if (tracks("created").length) phrases.push(`added ${tracks("created").length === 1 ? "track" : "tracks"} ${join(list(tracks("created")))}`);
+  if (tracks("removed").length) phrases.push(`removed ${tracks("removed").length === 1 ? "track" : "tracks"} ${join(list(tracks("removed")))}`);
+  const tChanged = [...of("track", "moved"), ...of("track", "changed")].map((c) => `“${c.name}”`);
+  if (tChanged.length) phrases.push(`changed ${tChanged.length === 1 ? "track" : "tracks"} ${join(list(tChanged))}`);
+
+  // new clips, per track (in track order), each at its FINAL place and length
+  const created = of("clip", "created").map((c) => clipAfter(c.id)!).filter(Boolean);
+  for (const t of final.tracks) {
+    const here = created.filter((c) => c.track === t.id).sort((a, b) => a.start - b.start);
+    if (!here.length) continue;
+    const extra = (c: Clip) => [c.fade_in ? `fade-in ${durLabel(c.fade_in, fps)}` : "", c.fade_out ? `fade-out ${durLabel(c.fade_out, fps)}` : ""].filter(Boolean).map((x) => `, ${x}`).join("");
+    phrases.push(`added ${join(list(here.map((c) => `${label(c)} at ${atLabel(c.start, fps)} (${durLabel(clipDuration(c), fps)}${extra(c)})`), 4))} on ${t.name}`);
+  }
+  // transitions: added / removed / retimed, over every clip (new ones too)
+  const added = new Map<string, number[]>();
+  const into = new Map<string, Clip>();
+  const removed: Clip[] = [];
+  const retimed: Clip[] = [];
+  for (const c of final.clips) {
+    const b = clipBefore(c.id);
+    if (c.transition_in && !b?.transition_in) {
+      added.set(c.transition_in.kind, [...(added.get(c.transition_in.kind) ?? []), c.transition_in.frames]);
+      into.set(c.transition_in.kind, c);
+    }
+    else if (c.transition_in && b?.transition_in && (b.transition_in.frames !== c.transition_in.frames || b.transition_in.kind !== c.transition_in.kind)) retimed.push(c);
+  }
+  for (const b of start.clips) if (b.transition_in && clipAfter(b.id) && !clipAfter(b.id)!.transition_in) removed.push(b);
+  for (const [kind, fr] of added) {
+    const noun = kind === "dip_black" ? ["dip to black", "dips to black"] : ["crossfade", "crossfades"];
+    const lo = Math.min(...fr);
+    const hi = Math.max(...fr);
+    const len = lo === hi ? durLabel(lo, fps) : `${durLabel(lo, fps)} to ${durLabel(hi, fps)}`;
+    phrases.push(fr.length === 1 ? `added a ${len} ${noun[0]} into ${label(into.get(kind)!)}` : `added ${fr.length} ${noun[1]} (${len}${lo === hi ? " each" : ""})`);
+  }
+  if (retimed.length) phrases.push(`changed the transition into ${join(list(retimed.map(label)))}`);
+  if (removed.length) phrases.push(`removed the transition into ${join(list(removed.map(label)))}`);
+  // clips removed, then the ones that were there before and changed (final place / length)
+  const gone = of("clip", "removed").map((c) => clipBefore(c.id)!).filter(Boolean);
+  if (gone.length) phrases.push(`removed ${join(list(gone.map(label)))}`);
+  const kept = (action: string) => of("clip", action).map((c) => clipAfter(c.id)!).filter(Boolean);
+  for (const action of ["trimmed", "extended"] as const) {
+    const xs = kept(action);
+    if (xs.length) phrases.push(`${action} ${join(list(xs.map((c) => `${label(c)} to ${durLabel(clipDuration(c), fps)}`)))}`);
+  }
+  const moved = kept("moved");
+  if (moved.length) phrases.push(moved.length === 1 ? `moved ${label(moved[0])} to ${atLabel(moved[0].start, fps)}` : `moved ${join(list(moved.map(label)))}`);
+  const sped = kept("retimed");
+  if (sped.length) phrases.push(`changed the speed of ${join(list(sped.map((c) => `${label(c)} to ${c.speed}×`)))}`);
+  // other fields (fades, volume, title text, placement, …) of clips that were there before (a new clip's are part of adding it)
+  const fieldsOf = (c: { fields?: { field: string }[] }) => [...new Set((c.fields ?? []).map((f) => f.field.split(".")[0]).filter((f) => f !== "transition_in" && f !== "speed"))];
+  const set = of("clip").filter((c) => c.action !== "created" && c.action !== "removed" && fieldsOf(c).length);
+  if (set.length) phrases.push(set.length > 3 ? `changed ${set.length} clips (${join(list([...new Set(set.flatMap(fieldsOf))], 4))})` : `changed ${join(set.map((c) => `${label(clipAfter(c.id) ?? clipBefore(c.id)!)} (${fieldsOf(c).join(", ")})`))}`);
+  // scenes, chapters, markers
+  const story = (kind: "scene" | "chapter" | "marker", one: string, many: string) => {
+    const add = of(kind, "created");
+    if (add.length) phrases.push(add.length > 3 ? `added ${add.length} ${many}` : `added ${add.length === 1 ? one : many} ${join(add.map((c) => `“${c.name}”${kind === "marker" && c.after ? ` at ${atLabel(c.after.start, fps)}` : ""}`))}`);
+    const rm = of(kind, "removed");
+    if (rm.length) phrases.push(rm.length > 3 ? `removed ${rm.length} ${many}` : `removed ${rm.length === 1 ? one : many} ${join(rm.map((c) => `“${c.name}”`))}`);
+    const ch = of(kind).filter((c) => c.action !== "created" && c.action !== "removed");
+    if (ch.length) phrases.push(ch.length > 3 ? `changed ${ch.length} ${many}` : `changed ${ch.length === 1 ? one : many} ${join(ch.map((c) => `“${c.name}”`))}`);
+  };
+  story("scene", "scene", "scenes");
+  story("chapter", "chapter", "chapters");
+  story("marker", "marker", "markers");
+  const MAX = 8;
+  const shown = phrases.length > MAX ? [...phrases.slice(0, MAX - 1), `${phrases.length - (MAX - 1)} more changes (see changes)`] : phrases;
+  return join(shown);
 }
 
 /** "Added title “Hello” at 0:00 for 2 s; added a 1 s dip to black between “A” and “B”" */

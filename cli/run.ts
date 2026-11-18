@@ -29,7 +29,8 @@ import { bytes, table } from "./output";
 import { assignPositionals, looksLikeId, type PositionalSlot } from "./positionals";
 import { loudness, mediaLine, present } from "./present";
 import { checkTarget, downloadTo, putFile } from "./transfer";
-import { flagValue, jsonValue, setField } from "./values";
+import { settleCommaHolds } from "./commas";
+import { flagValue, jsonValue, setField, type CommaHold } from "./values";
 
 type Obj = Record<string, unknown>;
 
@@ -75,21 +76,30 @@ export interface Prepared {
   parsed: Parsed;
   input: Obj;
   local: Obj;
+  /** name-like comma lists split for now (settled once the cut is known: cli/commas.ts) */
+  holds?: CommaHold[];
 }
 
 export function commandName(spec: { path: string[] }): string {
   return `ocl ${spec.path.join(" ")}`;
 }
 
-/** build the input from the parsed command line (flags, positionals, presets) */
-export async function buildInput(ctx: Ctx, flags: readonly FlagSpec[], positionals: readonly { field: string; label: string; optional?: boolean; variadic?: boolean; local?: boolean }[], parsed: Parsed, opts: { name: string; stdinField?: string | null; presets?: Obj; required?: readonly string[] }): Promise<{ input: Obj; local: Obj }> {
+/**
+ * Build the input from the parsed command line (flags, positionals, presets). A list value (a
+ * flag or a positional word) splits at commas by its field's rule (`--tracks A1,V1`, `ocl edit
+ * delete c_ab12,c_cd34`). `holds`: name-like comma lists to settle once the cut is known
+ * (cli/commas.ts: "Hello, world" stays one clip when the cut has a clip of that exact name).
+ */
+export async function buildInput(ctx: Ctx, flags: readonly FlagSpec[], positionals: readonly { field: string; label: string; optional?: boolean; variadic?: boolean; local?: boolean }[], parsed: Parsed, opts: { name: string; stdinField?: string | null; presets?: Obj; required?: readonly string[] }): Promise<{ input: Obj; local: Obj; holds: CommaHold[] }> {
   const input: Obj = {};
   const local: Obj = {};
+  const holds: CommaHold[] = [];
   const given = new Set<string>();
   for (const f of flags) {
     const raws = parsed.values.get(f.name);
     if (!raws?.length) continue;
-    const v = await flagValue(f, raws, ctx.inputs);
+    const field = f.field;
+    const v = await flagValue(f, raws, ctx.inputs, `--${f.name}`, field ? { onHold: (h) => holds.push({ ...h, field }) } : {});
     if (f.field === null) local[f.name] = v;
     else {
       setField(input, f.field, v);
@@ -126,17 +136,18 @@ export async function buildInput(ctx: Ctx, flags: readonly FlagSpec[], positiona
       continue;
     }
     const raws = f.type === "list" ? words : [words.join(" ")];
-    input[slot.field] = await flagValue(slot.stdin && f.type !== "json" ? { ...f, fromFile: true } : f, raws, ctx.inputs, slot.label);
+    const field = slot.field;
+    input[field] = await flagValue(slot.stdin && f.type !== "json" ? { ...f, fromFile: true } : f, raws, ctx.inputs, slot.label, { onHold: (h) => holds.push({ ...h, field }) });
   }
   Object.assign(input, opts.presets ?? {});
-  return { input, local };
+  return { input, local, holds };
 }
 
 export async function prepare(ctx: Ctx, entry: Entry, parsed: Parsed): Promise<Prepared> {
   const { spec } = entry;
   const name = commandName(spec);
-  const { input, local } = await buildInput(ctx, spec.flags, spec.positionals, parsed, { name, stdinField: spec.stdin, presets: spec.presets, required: schemaOf(entry.cap).required });
-  return { entry, name, parsed, input, local };
+  const { input, local, holds } = await buildInput(ctx, spec.flags, spec.positionals, parsed, { name, stdinField: spec.stdin, presets: spec.presets, required: schemaOf(entry.cap).required });
+  return { entry, name, parsed, input, local, ...(holds.length ? { holds } : {}) };
 }
 
 /** parse argv for a generated command (globals included) */
@@ -211,6 +222,7 @@ export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
   if (p.local.out === "-" && ctx.flags.json) throw new UsageError(`${p.name}: --json and -o - both write to stdout; pick one.`, "With --json, -o FILE saves it and the JSON says {file}.");
   if (cap.name === "media_upload") return runUpload(ctx, p);
   complete(ctx, p);
+  if (p.holds?.length) await settleCommaHolds(ctx, p.input.cut, p.input, p.holds);
   if (spec.confirm && p.input.dry_run !== true) await ctx.confirm(confirmQuestion(p), p.name);
   ctx.noticeFromConfig();
   switch (cap.name) {
@@ -248,7 +260,7 @@ export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
   if (cap.name === "media_get" && p.input.poster === true && r.content.some((c) => c.type === "image")) return runImage(ctx, p, r);
   if (cap.name === "cut_create") await afterCreate(ctx, p, r);
   if (ctx.flags.json) emit(ctx, r);
-  else present(ctx, cap.name, r, { capability: cap.name }, { full: p.local.full === true });
+  else present(ctx, cap.name, r, { capability: cap.name }, { full: p.local.full === true, paged: p.input.cursor !== undefined });
   return 0;
 }
 

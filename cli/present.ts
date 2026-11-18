@@ -105,7 +105,7 @@ function printTable(out: Out, key: string, rows: Obj[], view: Columns, empty: st
 }
 
 /** print a capability's result for people */
-export function present(ctx: Ctx, capability: string, r: ToolResult, scope: HintScope = { capability }, opts: { full?: boolean } = {}): void {
+export function present(ctx: Ctx, capability: string, r: ToolResult, scope: HintScope = { capability }, opts: { full?: boolean; paged?: boolean } = {}): void {
   const out = ctx.out;
   const sc = (r.structuredContent ?? {}) as Obj;
   const text = cliText(resultText(r).trim(), scope);
@@ -132,6 +132,8 @@ export function present(ctx: Ctx, capability: string, r: ToolResult, scope: Hint
       printTable(out, key, rows, view, message || `No ${key}.`, opts.full);
       if (key === "entries" && rows.some((e) => e.batch_id || e.run_id)) out.info(out.ec.dim("Undo a row: ocl undo --batch BATCH (MCP/CLI edits) · ocl agent revert RUN (agent edits)"));
       if (typeof sc.next_cursor === "string" && sc.next_cursor) out.info(out.ec.dim(`More: add --cursor ${sc.next_cursor}`));
+      // POLISH 13: say when everything fit (the server's text says the same)
+      else if (sc.next_cursor === null && rows.length) out.info(out.ec.dim(opts.paged ? `Last page: ${rows.length} ${pageNoun(key, rows.length)} (no more pages)` : rows.length === 1 ? `1 ${pageNoun(key, 1)} (no more pages)` : `All ${rows.length} ${pageNoun(key, rows.length)} (no more pages)`));
       return;
     }
     if (key === "keys" && Array.isArray(sc.keys)) {
@@ -154,6 +156,9 @@ export function present(ctx: Ctx, capability: string, r: ToolResult, scope: Hint
   if (text) out.line(text);
   else if (Object.keys(sc).length) out.line(JSON.stringify(sc, null, 2));
 }
+
+const PAGE_NOUNS: Record<string, [string, string]> = { cuts: ["cut", "cuts"], media: ["media item", "media items"], renders: ["render", "renders"], versions: ["version", "versions"], entries: ["entry", "entries"], messages: ["message", "messages"], runs: ["agent run", "agent runs"] };
+const pageNoun = (key: string, n: number) => (PAGE_NOUNS[key] ?? ["item", "items"])[n === 1 ? 0 : 1];
 
 /** the media line of an upload: name, size, status, id */
 export function mediaLine(m: Obj): string[] {

@@ -10,7 +10,9 @@
  * - booleans: `--x` / `--no-x`; nullable fields: `--no-x` sends null ("clear it"); numbers:
  *   parsed; time-like unions (frames | string): digits are sent as integers, anything else as the
  *   string; enums: one of the choices (`-` may stand for `_`: `--preset lower-third`);
- * - arrays of scalars: a repeatable flag (`--clip a --clip b`, or one JSON array); objects and
+ * - arrays of scalars: a repeatable flag (`--clip a --clip b`, or one JSON array), and a comma list
+ *   where the values cannot hold a comma (`--tracks A1,V1`, `--at 1s,3s`; `CommaRule`, decided per
+ *   field from its item schema); objects and
  *   arrays of objects: JSON (`--style '{"color":"#fff"}'`), and `@file` / `@-` (stdin) work for
  *   every JSON flag and for string fields listed in `cli.files`; an object field's scalar
  *   properties are flags of their own too (`--style-color '#fff'`, `--no-style-bg`);
@@ -24,6 +26,7 @@
 import { z } from "zod";
 import { cliShapes } from "./index";
 import { OP_CLI_ALIASES, OP_INFO, OP_SCHEMAS, type OpName } from "./ops";
+import { ChapterRef, ClipRef, MarkerRef, SceneRef, TrackRef } from "./refs";
 import type { CapabilityDef, CliShape, Group, Positional } from "./types";
 
 export type FlagType = "string" | "boolean" | "number" | "time" | "enum" | "list" | "json";
@@ -48,7 +51,23 @@ export interface FlagSpec {
   fromFile: boolean;
   /** the field takes null: `--no-<name>` sends null (clears it) */
   nullable?: boolean;
+  /** list flags: how a comma in a value reads (`--tracks A1,V1`); none = one value per flag */
+  comma?: CommaRule;
 }
+
+/**
+ * How a list flag reads a comma, decided per field from its item schema (`commaRule`):
+ * - "split": the values cannot hold a comma (numbers, choices, emails, ids, track refs): every
+ *   comma separates (`--tracks A1,V1`, `--emails a@x.com,b@x.com`);
+ * - "times": times and positions: every comma separates (`--at 1s,3s`), except that a piece that is
+ *   not a time stays with the one before it, so an anchor's name may hold one ("clip:Hello, world");
+ * - "clip" | "scene" | "chapter" | "marker": refs that may be names (names and title texts can hold
+ *   commas): a comma separates, unless the whole value is the exact name of one in the cut (the CLI
+ *   reads the cut once to tell, and only when a piece is not an id or a pattern like V1@2s or #2);
+ * - no rule (free text): never split.
+ * The JSON form (`--clips '["Hello, world", "c_ab12"]'`) and repeating the flag always work.
+ */
+export type CommaRule = "split" | "times" | "clip" | "scene" | "chapter" | "marker";
 
 export interface CommandSpec {
   capability: string;
@@ -90,6 +109,7 @@ type JsonSchema = {
   required?: string[];
   description?: string;
   format?: string;
+  pattern?: string;
 };
 
 interface Kind {
@@ -99,6 +119,8 @@ interface Kind {
   nullable?: boolean;
   /** constant strings a number|string union also takes ("latest") */
   consts?: string[];
+  /** lists: how a comma reads */
+  comma?: CommaRule;
 }
 
 function classify(s: JsonSchema): Kind {
@@ -124,10 +146,54 @@ function classify(s: JsonSchema): Kind {
       return { type: "string" };
     case "array": {
       const it = s.items ? classify(s.items) : { type: "json" as FlagType };
-      return it.type === "json" || it.type === "list" ? { type: "json" } : { type: "list", item: it.type, ...(it.choices ? { choices: it.choices } : {}) };
+      if (it.type === "json" || it.type === "list") return { type: "json" };
+      const comma = commaRule(s.items);
+      return { type: "list", item: it.type, ...(it.choices ? { choices: it.choices } : {}), ...(comma ? { comma } : {}) };
     }
     default:
       return { type: "json" };
+  }
+}
+
+/** a regex `pattern` (JSON Schema) that could match a comma: ".", "[^…]", \W \S \D or a literal comma */
+export function patternMayHoldComma(pattern: string): boolean {
+  // escaped punctuation (\. \-) and quantifiers ({1,40}) are not commas
+  const bare = pattern.replace(/\\[^A-Za-z0-9]/g, "").replace(/\{\d*,\d*\}/g, "");
+  return /[.,]|\[\^|\\[WSD]/.test(bare);
+}
+
+/** the comma rule of a list's item schema (see CommaRule) */
+export function commaRule(item: JsonSchema | undefined): CommaRule | undefined {
+  if (!item) return undefined;
+  const k = classify(item);
+  if (k.type === "time") return "times";
+  if (k.type === "number" || k.type === "boolean") return "split";
+  if (k.type === "enum") return k.choices?.some((c) => c.includes(",")) ? undefined : "split";
+  if (k.type !== "string") return undefined;
+  const s = (item.anyOf ?? item.oneOf ?? [item]).find((p) => p.type === "string") ?? item;
+  const d = s.description ?? item.description;
+  if (d && d === TrackRef.description) return "split";
+  if (d && d === ClipRef.description) return "clip";
+  if (d && d === SceneRef.description) return "scene";
+  if (d && d === ChapterRef.description) return "chapter";
+  if (d && d === MarkerRef.description) return "marker";
+  if (s.format === "email" || s.format === "uuid") return "split";
+  if (typeof s.pattern === "string" && !patternMayHoldComma(s.pattern)) return "split";
+  return undefined;
+}
+
+/** how `--help` (and the CLI reference) states a list flag's comma rule; "" for other flags */
+export function commaNote(f: Pick<FlagSpec, "type" | "comma">): string {
+  if (f.type !== "list") return "";
+  switch (f.comma) {
+    case undefined:
+      return "repeatable; one value each, commas included";
+    case "split":
+      return "repeatable, or comma-separated: a,b";
+    case "times":
+      return "repeatable, or comma-separated: 1s,3s";
+    default:
+      return `repeatable, or comma-separated: a,b; the exact name of a ${f.comma} in the cut stays whole: "Hello, world"`;
   }
 }
 
@@ -199,6 +265,7 @@ function fieldFlags(schema: JsonSchema, shape: Pick<CliShape, "flags" | "files" 
       hidden: !!o.hidden,
       fromFile: k.type === "json" || !!shape.files?.includes(field),
       ...(k.nullable ? { nullable: true } : {}),
+      ...(k.comma ? { comma: k.comma } : {}),
     });
   }
   // an object field's scalar properties as flags of their own: --style-color, --style-size
@@ -315,6 +382,56 @@ export function commandSpecs(c: CapabilityDef): CommandSpec[] {
   });
 }
 
+/** one field of a capability's JSON answer (`--json prints …` in the CLI's help) */
+export interface OutputField {
+  name: string;
+  /** the keys of the object it holds (`audio_levels` -> lufs, peak_db, mean_db), else [] */
+  keys: string[];
+  /** it holds a list of those objects */
+  list: boolean;
+  /** its description in the registry ("" when it has none) */
+  help: string;
+}
+
+/** the output as JSON Schema (what `--json` prints and MCP structuredContent carries) */
+export function outputJsonSchema(c: CapabilityDef): JsonSchema {
+  return z.toJSONSchema(c.output, { io: "output", unrepresentable: "any" }) as JsonSchema;
+}
+
+/** the object inside a schema (unwrapping null and arrays), or undefined */
+function objectOf(s: JsonSchema | undefined): { obj: JsonSchema; list: boolean } | undefined {
+  for (const p of s ? (s.anyOf ?? s.oneOf ?? [s]) : []) {
+    if (p.type === "object" && p.properties) return { obj: p, list: false };
+    if (p.type === "array" && p.items) {
+      const inner = objectOf(p.items);
+      if (inner) return { obj: inner.obj, list: true };
+    }
+  }
+  return undefined;
+}
+
+const describeOf = (s: JsonSchema): string => s.description ?? (s.anyOf ?? s.oneOf ?? []).map((p) => p.description).find((d): d is string => !!d) ?? "";
+
+/**
+ * The fields of a capability's answer, from its output schema (so help never drifts from what the
+ * server sends): the top level, or the object under `key` ("render"; for a list, its items).
+ */
+export function outputFields(c: CapabilityDef, key?: string): OutputField[] {
+  const root = outputJsonSchema(c);
+  const obj = key ? objectOf(root.properties?.[key])?.obj : root;
+  return Object.entries(obj?.properties ?? {}).map(([name, s]) => {
+    const inner = objectOf(s);
+    return { name, keys: inner ? Object.keys(inner.obj.properties ?? {}) : [], list: !!inner?.list, help: describeOf(s) };
+  });
+}
+
+/** `audio_levels {lufs, peak_db, mean_db}`, `steps [{n, tool}]`, `id` */
+export function outputFieldLabel(f: OutputField): string {
+  if (!f.keys.length) return f.name;
+  const o = `{${f.keys.join(", ")}}`;
+  return `${f.name} ${f.list ? `[${o}]` : o}`;
+}
+
 /** `ocl edit [CUT] <op> …`: one sub-command per op (and per CLI op alias) */
 export interface OpCommandSpec {
   /** "add-clip", "ripple-delete" */
@@ -324,7 +441,12 @@ export interface OpCommandSpec {
   positionals: { field: string; label: string; variadic?: boolean; optional?: boolean }[];
   flags: FlagSpec[];
   usage: string;
+  /** one line: the op's description; for an alias (OP_CLI_ALIASES) its own "= delete ripple:true: …" */
   summary: string;
+  /** the op's description (the same as summary for an op; the target op's for an alias) */
+  opSummary: string;
+  /** an OP_CLI_ALIASES name (an op with preset fields), not an op of its own */
+  alias: boolean;
   examples: string[];
 }
 
@@ -397,7 +519,7 @@ export const OP_CLI_EXAMPLES: Record<string, string[]> = {
 };
 
 export function opCommandSpecs(): OpCommandSpec[] {
-  const one = (name: string, op: OpName, presets: Record<string, unknown>): OpCommandSpec => {
+  const one = (name: string, op: OpName, presets: Record<string, unknown>, aliasSummary?: string): OpCommandSpec => {
     const info = OP_INFO[op];
     const schema = z.toJSONSchema(OP_SCHEMAS[op], { io: "input", unrepresentable: "any" }) as JsonSchema;
     const props = { ...(schema.properties ?? {}) };
@@ -415,11 +537,13 @@ export function opCommandSpecs(): OpCommandSpec[] {
       positionals: info.positionals,
       flags,
       usage: ["ocl", "edit", "[CUT]", name, ...pos, ...req, "[options]"].join(" "),
-      summary: OP_SCHEMAS[op].description ?? "",
+      summary: aliasSummary ? aliasSummary.trim().replace(/\.?$/, ".") : (OP_SCHEMAS[op].description ?? ""),
+      opSummary: OP_SCHEMAS[op].description ?? "",
+      alias: aliasSummary !== undefined,
       examples: OP_CLI_EXAMPLES[name] ?? [],
     };
   };
   const out = (Object.keys(OP_SCHEMAS) as OpName[]).map((op) => one(kebab(op), op, {}));
-  for (const [name, a] of Object.entries(OP_CLI_ALIASES)) out.push(one(name, a.op, a.presets));
+  for (const [name, a] of Object.entries(OP_CLI_ALIASES)) out.push(one(name, a.op, a.presets, a.summary || `= ${a.op} ${JSON.stringify(a.presets)}`));
   return out;
 }

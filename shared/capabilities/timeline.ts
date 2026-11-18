@@ -14,7 +14,7 @@ export const cut_edit = capability({
   description: [
     `Change a cut's live timeline (editor role): a batch of 1-${AGENT_LIMITS.maxOpsPerEdit} ops applied in order and atomically (all or nothing), shown live to everyone as ONE change under your name. Each op sees what the earlier ones did; give new clips an \`id\` to refer to them. The answer's \`changes\` lists every clip, track, scene, chapter and marker touched, before -> after. On failure nothing is written and details.errors says which op and what to fix; one cause = that code (bad_time, not_found, ambiguous_ref, not_in_cut), else invalid_edit. Read the timeline with cut_get first.`,
     "",
-    "`dry_run: true` describes the result without writing; `idempotency_key` makes a retry safe; `sync_lock: true` makes ripple edits also shift scenes, markers and other unlocked tracks. cut_undo reverts the answer's `batch_id`, keeping other people's edits.",
+    "`dry_run: true` describes the result without writing; a write with the same ops makes the same ids (or pass its `plan_id`). `idempotency_key` makes a retry safe; `sync_lock: true` makes ripple edits also shift scenes, markers and other unlocked tracks. cut_undo reverts the answer's `batch_id`, keeping other people's edits.",
     "",
     'Example: `{"cut": "Launch teaser", "ops": [{"op": "add_clip", "media": "intro.mp4", "start": 0, "id": "c_intro"}, {"op": "title", "text": "Hello", "start": "0.5s", "duration": "2s", "preset": "lower_third", "subtitle": "Exowatt"}, {"op": "trim", "clip": "c_intro", "duration": "8s"}, {"op": "set_clip", "clips": ["c_intro"], "fade_out": "0.5s"}]}`',
   ].join("\n"),
@@ -23,6 +23,7 @@ export const cut_edit = capability({
     ops: EditOpsSchema,
     dry_run: dryRun,
     sync_lock: z.boolean().optional().describe("ripple edits also shift scenes, markers and other unlocked tracks (default false)"),
+    plan_id: z.string().max(80).optional().describe("a dry run's plan_id: keep its new ids"),
     idempotency_key: idempotencyKey,
   }),
   output: EditResultOut,

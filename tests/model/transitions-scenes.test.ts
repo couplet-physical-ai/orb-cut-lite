@@ -61,7 +61,7 @@ describe("transition modes (D2)", () => {
     expect(span(a, "c_a")).toEqual([0, 60, 30, 90]);
     expect(span(a, "c_b")).toEqual([40, 100, 120, 180]);
     expect(span(a, "c_c")).toEqual([100, 160, 0, 60]);
-    expect(byId(a, "c_b").transition_in).toEqual({ kind: "crossfade", frames: 20 });
+    expect(byId(a, "c_b").transition_in).toEqual({ kind: "crossfade", frames: 20, made: { head: 0, tail: 0, slide: 20 } });
     // shrinking in overlap mode moves them back later
     const b = roundTrip(a, setTransition(a, "c_b", { kind: "crossfade", frames: 10 }, { media: M, mode: "overlap" }));
     expect(span(b, "c_b")).toEqual([50, 110, 120, 180]);

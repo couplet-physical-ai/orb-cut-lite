@@ -14,7 +14,7 @@ export const RoleOut = z.enum(["owner", "editor", "viewer"]);
 export const AccessOut = z.enum(["edit", "view", "none"]);
 
 /** pagination: pass `next_cursor` back as `cursor` until it is null */
-export const PageOut = { next_cursor: z.string().nullable().describe("pass back as cursor for the next page; null at the end") };
+export const PageOut = { next_cursor: z.string().nullable().describe("pass back as cursor for the next page; null when this page is the last (everything fit: no more pages)") };
 
 export const CutSummaryOut = z.looseObject({
   id: z.string().describe("the cut's id (UUID)"),
@@ -64,12 +64,19 @@ export const ClipOut = z.looseObject({
   in: z.number().int().describe("source in (frames at the cut's fps)"),
   out: z.number().int().describe("source out, exclusive"),
   speed: z.number().describe("playback speed: 1 normal, 2 twice as fast, 0.5 half"),
-  volume: z.number().describe("audio gain: 1 unchanged, 0 silent, up to 4"),
+  volume: z.number().describe("audio gain: 1 unchanged, 0 silent, up to 16"),
   opacity: z.number().describe("0 (invisible) to 1 (opaque)"),
   fit: z.enum(["contain", "cover", "fill"]).describe("how the picture fills the frame: contain (letterbox), cover (crop) or fill (stretch)"),
   fade_in: z.number().int().describe("fade from black / silence at its start, in frames"),
   fade_out: z.number().int().describe("fade to black / silence at its end, in frames"),
-  transition_in: z.looseObject({ kind: z.enum(["crossfade", "dip_black"]), frames: z.number().int() }).nullable().describe("the transition from the clip before it on the track, or null"),
+  transition_in: z
+    .looseObject({
+      kind: z.enum(["crossfade", "dip_black"]),
+      frames: z.number().int(),
+      made: z.looseObject({ head: z.number().int(), tail: z.number().int(), slide: z.number().int() }).optional().describe("how the overlap was made (frames): head/tail handles used, slide = clips moved earlier; removing gives that back"),
+    })
+    .nullable()
+    .describe("the transition from the clip before it on the track, or null"),
   name: z.string().nullable().describe("its own name, if someone named it"),
   color: z.string().nullable().describe("label color"),
   title: z
@@ -223,7 +230,8 @@ export const EditResultOut = z.looseObject({
   written: z.boolean().describe("false for dry runs and batches that changed nothing"),
   dry_run: z.boolean(),
   batch_id: z.string().nullable().describe("pass to cut_undo to revert this batch; null when nothing was written"),
-  summary: z.string().describe("the whole batch in words, as the activity feed shows it"),
+  summary: z.string().describe("the whole batch in words (where things ended up), as the activity feed shows it"),
+  plan_id: z.string().optional().describe("seed of the ids this batch makes: a dry run's ids are the write's; pass it to the write to keep them even if the cut changed"),
   results: z.array(OpResultOut).describe("one line per op"),
   changes: ChangesOut,
   clips: z.array(z.string()).describe("clips created or changed"),

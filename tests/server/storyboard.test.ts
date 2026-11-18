@@ -324,10 +324,10 @@ describe.skipIf(!DB || !tools)("renderStoryboard (ffmpeg + the renderer, Postgre
     expect(board.image.subarray(-2).toString("hex")).toBe("ffd9");
     expect(board.bytes).toBe(board.image.length);
     expect([board.columns, board.rows]).toEqual([3, 2]);
-    // each frame has its label strip below it (28 px for a 320 px cell)
-    expect(sb.labelStrip(320)).toEqual({ size: 14.4, height: 28 });
-    expect({ width: board.width, height: board.height }).toEqual(sb.boardSize(3, 2, { w: 320, h: 180 }, 28));
-    expect(probe(tools!, board.image, "jpg")).toEqual({ width: 984, height: 434, codec: "mjpeg" });
+    // each frame has its label strip below it (44 px for a 320 px cell: room for two lines)
+    expect(sb.labelStrip(320)).toEqual({ size: 14.4, height: 44, lines: 2 });
+    expect({ width: board.width, height: board.height }).toEqual(sb.boardSize(3, 2, { w: 320, h: 180 }, 44));
+    expect(probe(tools!, board.image, "jpg")).toEqual({ width: 984, height: 466, codec: "mjpeg" });
     expect(attempts).toHaveLength(1); // small enough at the first quality
 
     // every cell is reported; only the last failed, with a readable reason
@@ -339,16 +339,16 @@ describe.skipIf(!DB || !tools)("renderStoryboard (ffmpeg + the renderer, Postgre
 
     // the cells show what is there: blue under the label in cell 0, green in cell 4, dark placeholder in cell 5
     const { padding, margin } = sb.STORYBOARD_GRID;
-    const at = (i: number) => ({ x: margin + (i % 3) * (320 + padding), y: margin + Math.floor(i / 3) * (180 + 28 + padding) });
+    const at = (i: number) => ({ x: margin + (i % 3) * (320 + padding), y: margin + Math.floor(i / 3) * (180 + 44 + padding) });
     const strip = (i: number) => ({ x: at(i).x + 8, y: at(i).y + 150, w: 300, h: 24 });
     expect(near(regionColor(tools!, board.image, strip(0)), [0x2b, 0x5f, 0xd9], 12)).toBe(true);
     expect(near(regionColor(tools!, board.image, { ...strip(4), x: strip(4).x + 140, w: 160 }), [0x2f, 0x9e, 0x5b], 12)).toBe(true);
     expect(near(regionColor(tools!, board.image, strip(5)), [0x15, 0x17, 0x1c], 8)).toBe(true);
     // the picture is bare (the top centre of the blue cell stays blue: a label never hides a top title) ...
     expect(near(regionColor(tools!, board.image, { x: at(0).x + 140, y: at(0).y + 8, w: 40, h: 12 }), [0x2b, 0x5f, 0xd9], 12)).toBe(true);
-    // ... and the label is in the strip below it: the band's colour with light text on its left
-    expect(near(regionColor(tools!, board.image, { x: at(0).x + 280, y: at(0).y + 184, w: 30, h: 20 }), [0x1b, 0x1e, 0x24], 10)).toBe(true);
-    const text = regionColor(tools!, board.image, { x: at(0).x + 6, y: at(0).y + 186, w: 50, h: 16 });
+    // ... and the label is in the strip below it: the band's colour with light text on its left (one line, centred)
+    expect(near(regionColor(tools!, board.image, { x: at(0).x + 280, y: at(0).y + 184, w: 30, h: 36 }), [0x1b, 0x1e, 0x24], 10)).toBe(true);
+    const text = regionColor(tools!, board.image, { x: at(0).x + 6, y: at(0).y + 194, w: 50, h: 16 });
     expect(text[0]).toBeGreaterThan(0x1b + 25);
     // the padding between cells is the grid colour, not orange or anything else
     expect(near(regionColor(tools!, board.image, { x: at(1).x - padding + 1, y: margin + 20, w: padding - 2, h: 140 }), [0x0f, 0x11, 0x15], 8)).toBe(true);

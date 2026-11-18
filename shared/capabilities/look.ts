@@ -83,7 +83,7 @@ export const cut_storyboard = capability({
         index: z.number().int().describe("0-based, left to right, top to bottom"),
         frame: z.number().int(),
         tc: z.string(),
-        label: z.string(),
+        label: z.string().describe("the full label (the image wraps it to two lines and may drop file extensions)"),
         clips: z.array(z.string()).describe("clips visible there, bottom to top"),
         layers: z
           .array(

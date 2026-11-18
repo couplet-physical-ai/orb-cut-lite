@@ -174,7 +174,9 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
 
 - Give a new clip an `id` (`"c_intro"`) to refer to it later in the same batch.
 - `dry_run: true` (`--dry-run`) validates the batch on the live timeline and describes the
-  result without writing. Use it for anything big.
+  result without writing. Use it for anything big. The write with the same ops makes the same
+  new ids as the dry run (tracks, clips, scenes, chapters, markers); if the cut may change in
+  between, pass the dry run's `plan_id` to the write to keep them.
 - `idempotency_key` makes a retry safe: the same key with the same arguments answers the first
   result instead of editing twice. Use a new UUID per intended change.
 - Every write answers `changes`: each clip, track, scene, chapter and marker it touched, with
@@ -519,11 +521,20 @@ ocl edit scenes-from-clips --track V1 --replace
 ocl show --json | jq '[.scenes[] | {op: "group_chapter", scenes: [.id], name: .name}]' | ocl edit -
 ```
 
+Where clips meet in a crossfade, a scene boundary sits where the incoming clip starts, so the
+chapter before it ends on the blend. `"boundary": "end"` puts it where the outgoing clip ends
+instead, so a chapter export opens on its own shot; `"middle"` splits the blend.
+
+```sh
+ocl edit scenes-from-clips --track V1 --replace --boundary end
+```
+
 ### Replace a clip's media
 
 `set_clip` with `media` swaps the file under a clip and keeps its place, length, in point,
 speed, fades and transition; when the new file is shorter the clip is clamped and the answer
-says so.
+says so (`is now 1.5 s (was 7 s)`). A clip shown by its file name keeps that name, so refs by
+it still work; give `name` to rename it.
 
 ```json
 {
@@ -593,7 +604,17 @@ and later clips earlier. Say which you want:
 ocl edit crossfade "V1#2" --duration 1s --mode extend
 ```
 
-The answer's `changes` lists every clip that moved or got longer, with before -> after.
+The answer's `changes` lists every clip that moved or got longer, with before -> after, and
+the summary names every clip whose length changed: `“sunrise.mp4” (c_sun) is now 7.5 s (was
+7 s)`. Use `"mode": "overlap"` when clip lengths must stay exactly as you set them.
+
+`remove_transition` undoes the transition the way it was made: an overlap slides the incoming
+and later clips back later (every clip keeps its length), a borrowed handle goes back to its
+clip. `"mode": "overlap"` or `"extend"` overrides that.
+
+```sh
+ocl edit remove-transition c_robot --dry-run
+```
 
 ### Export the Intro chapter and download it
 

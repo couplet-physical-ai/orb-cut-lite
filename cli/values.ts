@@ -1,7 +1,8 @@
 /**
  * From typed text to input values, per flag type (shared/capabilities/cli.ts FlagType):
  * numbers parsed, times as integers when they are digits (else the string, read by the server's
- * time grammar), enums checked (`-` may stand for `_`), lists repeatable (or one JSON array), JSON
+ * time grammar), enums checked (`-` may stand for `_`), lists repeatable (or one JSON array, or a
+ * comma list by the field's CommaRule: `--tracks A1,V1`, `--at 1s,3s`), JSON
  * inline / `@file` / `@-` / a file path, and `@file` / `@-` for string fields that allow it
  * (`--prompt @brief.md`; `@@x` is a literal "@x"). Stdin is read at most once per command.
  */
@@ -182,10 +183,50 @@ async function scalar(type: FlagType, raw: string, f: FlagSpec, label: string, i
 const BOOL = new Set(["true", "false", "1", "0", "yes", "no"]);
 
 /**
- * The input value of a flag from its raw values (repeated: lists collect, others take the last).
+ * A name-like ref list value that has a comma (`--clips "Hello, world"`): split for now; the caller
+ * puts the whole value back when the cut has a thing of that exact name (cli/commas.ts).
+ */
+export interface CommaHold {
+  /** the input field ("clips") */
+  field: string;
+  kind: "clip" | "scene" | "chapter" | "marker";
+  /** the value as typed */
+  whole: string;
+  /** where its pieces start in the list, and how many there are */
+  at: number;
+  count: number;
+}
+
+/** ids and ref patterns: never a name (c_ab12, #2, @selection, @0:12, V1@2s, V1#3) */
+const STRUCTURED_REF = /^(?:(?:c|t|s|ch|k)_[a-z0-9_]+|#\d+|@\S+|[^\s@#,]+@\S+|[^\s@#,]+#\d+)$/i;
+
+/**
+ * A list flag's value split at its commas by the flag's rule (shared/capabilities/cli.ts CommaRule):
+ * the trimmed, non-empty pieces. "times": a piece that is not a time stays with the one before it
+ * ("clip:Hello, world:end" is one anchor).
+ */
+export function splitCommas(raw: string, rule: NonNullable<FlagSpec["comma"]>): string[] {
+  if (!raw.includes(",")) return [raw];
+  const parts = raw.split(",");
+  const out: string[] = [];
+  for (const p of parts) {
+    if (rule === "times" && out.length && p.trim() && !looksLikeTime(p)) out[out.length - 1] += `,${p}`;
+    else out.push(p);
+  }
+  return out.map((p) => p.trim()).filter((p) => p.length > 0);
+}
+
+export interface FlagValueOptions {
+  /** a name-like ref list value with a comma was split: the caller may put it back whole */
+  onHold?: (hold: Omit<CommaHold, "field">) => void;
+}
+
+/**
+ * The input value of a flag from its raw values (repeated: lists collect, others take the last;
+ * a list flag with a comma rule also splits each value at its commas).
  * `label` names it in errors ("--fade-in", "CLIP").
  */
-export async function flagValue(f: FlagSpec, raws: readonly RawValue[], inputs: Inputs, label = `--${f.name}`): Promise<unknown> {
+export async function flagValue(f: FlagSpec, raws: readonly RawValue[], inputs: Inputs, label = `--${f.name}`, opts: FlagValueOptions = {}): Promise<unknown> {
   if (!raws.length) return undefined;
   if (f.type === "list") {
     const out: unknown[] = [];
@@ -205,7 +246,12 @@ export async function flagValue(f: FlagSpec, raws: readonly RawValue[], inputs: 
           continue;
         }
       }
-      out.push(await scalar(f.item ?? "string", r, { ...f, type: f.item ?? "string", fromFile: false }, label, inputs));
+      const pieces = f.comma ? splitCommas(r, f.comma) : [r];
+      if (!pieces.length) throw new UsageError(`${label} needs a value; got “${r}”.`);
+      if (pieces.length > 1 && (f.comma === "clip" || f.comma === "scene" || f.comma === "chapter" || f.comma === "marker") && !pieces.every((p) => STRUCTURED_REF.test(p))) {
+        opts.onHold?.({ kind: f.comma, whole: t, at: out.length, count: pieces.length });
+      }
+      for (const p of pieces) out.push(await scalar(f.item ?? "string", p, { ...f, type: f.item ?? "string", fromFile: false }, label, inputs));
     }
     return out;
   }

@@ -249,10 +249,10 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     expect(run.usage).toEqual({ input_tokens: 5000, output_tokens: 250 });
     const live = normalizeDoc(ydocToCutDoc(w.doc));
     expect(clipById(live, "c_hello")).toMatchObject({ track: "t_o1", start: 0, out: 60, generator: { kind: "title", text: "Hello" } });
-    expect(clipById(live, "c_b")!.transition_in).toEqual({ kind: "dip_black", frames: 30 });
+    expect(clipById(live, "c_b")!.transition_in).toMatchObject({ kind: "dip_black", frames: 30 });
     const agentLogs = readLog(w.doc).filter((e) => e.kind === "agent" && e.run_id === r.body.id);
     expect(agentLogs).toHaveLength(1); // the refused batch wrote nothing
-    expect(agentLogs[0]).toMatchObject({ by: AGENT_PERSON.email, name: AGENT_PERSON.name, on_behalf_of: bob, summary: expect.stringMatching(/^added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/) });
+    expect(agentLogs[0]).toMatchObject({ by: AGENT_PERSON.email, name: AGENT_PERSON.name, on_behalf_of: bob, summary: expect.stringMatching(/^added title “Hello” at 0:00 \(2 s\) on Titles, added a 1 s dip to black into “Broll”/) });
 
     // chat: bob's message, one agent reply (streamed), compact tool rows
     const chat = readChat(w.doc).filter((m) => m.run_id === r.body.id);
@@ -268,7 +268,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
       ["get_timeline", "done", "Read the timeline"],
       ["look_at_timeline", "done", "Looked at 0:00, 0:03"],
       ["edit", "error", expect.stringMatching(/^Edit not applied: No clip “c_zzz”/)],
-      ["edit", "done", expect.stringMatching(/^Added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/)],
+      ["edit", "done", expect.stringMatching(/^Added title “Hello” at 0:00 \(2 s\) on Titles, added a 1 s dip to black into “Broll”/)],
     ]);
 
     // presence: the agent appeared (looking at frames 0 and 90, then the edit) and left

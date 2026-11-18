@@ -4,7 +4,7 @@
  * with its type and choices, aliases, examples, the JSON it prints), `ocl edit --help` (the ops),
  * `ocl edit <op> --help`. Local commands come from LOCAL_COMMANDS.
  */
-import { GLOBAL_FLAGS, type CommandSpec, type FlagSpec, type OpCommandSpec } from "../shared/capabilities/cli";
+import { commaNote, GLOBAL_FLAGS, outputFieldLabel, outputFields, type CommandSpec, type FlagSpec, type OpCommandSpec, type OutputField } from "../shared/capabilities/cli";
 import { EXIT_CODES } from "../shared/capabilities/errors";
 import { GROUP_TITLES, GROUPS, type Group } from "../shared/capabilities/types";
 import { OP_SCHEMAS } from "../shared/capabilities/ops";
@@ -32,7 +32,7 @@ function flagHelp(f: FlagSpec): string {
   else if (f.help) bits.push(f.help.replace(/\s+/g, " ").trim());
   if (f.choices && f.arg === "<choice>") bits.push(`(one of: ${f.choices.map((c) => c.replace(/_/g, "-")).join(", ")})`);
   if (f.nullable && f.type !== "boolean") bits.push(`(--no-${f.name} clears it)`);
-  if (f.type === "list") bits.push("(repeatable)");
+  if (f.type === "list") bits.push(`(${commaNote(f)})`);
   if (f.type === "json") bits.push("(JSON, @file or - for stdin)");
   else if (f.fromFile) bits.push("(@file or @- reads it)");
   if (f.type === "time" && !/time|frame/i.test(f.help)) bits.push("(a time: 90, 3s, 0:02;15, …)");
@@ -75,6 +75,54 @@ function globalLines(): string[] {
 const firstSentence = (s: string) => s.replace(/\s+/g, " ").trim();
 const SWITCHES = "Switches turn off with --no-<name>; flags may come in any order, before or after arguments.";
 
+/** a field table: `  audio_levels {lufs, peak_db, mean_db}   the mix's measured loudness, once ready` */
+function fieldRows(fields: readonly OutputField[]): string[] {
+  // long labels ("progress {step, …}") don't widen the column; their text follows after two spaces
+  const w = Math.max(...fields.map((f) => outputFieldLabel(f).length).filter((n) => n <= 40), 8) + 2;
+  return fields.map((f) => `  ${pad(outputFieldLabel(f), w)}${firstSentence(f.help)}`.trimEnd());
+}
+
+/** a key the CLI adds to an answer (`file`) */
+const cliField = (name: string, help: string): OutputField => ({ name, keys: [], list: false, help });
+
+/** `{id, cut_id, …, audio_levels {lufs, peak_db, mean_db}, …}` */
+const compactFields = (fields: readonly OutputField[]): string => `{${fields.map(outputFieldLabel).join(", ")}}`;
+
+/** the render object's fields, from the registry (RenderOut, as render_get answers it) */
+function renderFields(): OutputField[] {
+  const cap = commandTable().find((x) => x.cap.name === "render_get")?.cap;
+  return cap ? outputFields(cap, "render") : [];
+}
+
+/**
+ * Lines under `--json prints …` that spell out an answer's object, generated from the output
+ * schema so they never drift: the render's fields (status, range, duration_frames, size,
+ * audio_levels {lufs, peak_db, mean_db}, watch_url, …) on every render command.
+ */
+function jsonDetail(e: Entry): string[] {
+  switch (e.cap.name) {
+    case "render_create":
+      return [
+        ...fieldRows([cliField("file", "where the MP4 was saved"), cliField("name", "the server's file name for it (the cut's name .mp4)"), cliField("size", "its bytes")]),
+        "render (the same as `ocl render show RENDER --json`):",
+        ...fieldRows(renderFields()),
+      ];
+    case "render_get":
+      return ["render:", ...fieldRows(renderFields())];
+    case "render_cancel":
+      return [`render: ${compactFields(renderFields())} (\`ocl render show --help\` describes each).`];
+    case "render_list":
+      return [`renders: [render, …], each ${compactFields(renderFields())} (\`ocl render show --help\` describes each).`];
+    case "render_download":
+      return [
+        ...fieldRows([...outputFields(e.cap), cliField("file", "where it was saved (not with --url-only)")]),
+        `The render itself (status, duration_frames, size, audio_levels {lufs, peak_db, mean_db}): \`ocl render show RENDER --json\` prints {render: ${compactFields(renderFields())}}.`,
+      ];
+    default:
+      return [];
+  }
+}
+
 /** the JSON keys a capability prints with --json */
 function outputKeys(e: Entry): string {
   const shape = (e.cap.output as unknown as { shape?: Record<string, unknown> }).shape;
@@ -112,6 +160,7 @@ export function commandHelp(e: Entry): string {
   const ex = cap.examples.filter((x) => x.cli);
   if (ex.length) L.push("", "Examples:", ...ex.map((x) => `  ${x.cli}${x.title ? `    # ${x.title}` : ""}`));
   L.push("", `--json prints ${outputKeys(e)}; errors {"error": {code, message, hint, …}}.`);
+  L.push(...jsonDetail(e));
   L.push(`MCP tool: ${cap.name} (ocl call ${cap.name} '{…}' sends raw arguments).`);
   const siblings = commandTable().filter((x) => x !== e && x.spec.path[0] === spec.path[0] && x.spec.path.length > 1);
   if (siblings.length && spec.path.length > 1) L.push(`Related: ${siblings.map((x) => `ocl ${x.spec.path.join(" ")}`).join(", ")}`);
@@ -119,9 +168,14 @@ export function commandHelp(e: Entry): string {
   return L.join("\n");
 }
 
+/** an op's line in `ocl edit --help`: the first sentence of the op, or the alias's own line */
+const opLine = (o: OpCommandSpec): string => (o.alias ? firstSentence(o.summary) : firstSentence(o.summary).split(/(?<=\.)\s/)[0]);
+
 export function editHelp(e: Entry): string {
-  const ops = [...opTable().values()];
-  const w = Math.max(...ops.map((o) => o.name.length)) + 2;
+  const all = [...opTable().values()];
+  const ops = all.filter((o) => !o.alias);
+  const shortcuts = all.filter((o) => o.alias);
+  const w = Math.max(...all.map((o) => o.name.length)) + 2;
   const L = [
     "Edit the timeline as you: one op from flags, or a batch of ops (atomic: all or nothing).",
     "",
@@ -132,13 +186,17 @@ export function editHelp(e: Entry): string {
     "reverts your last batch (--batch ID for another), `ocl redo` brings it back. Times: frames (90),",
     "3s, 1.5s, 45f, 0:02 (M:SS), 0:02;15 (M:SS;FF), clip:Intro:end+0.5s, scene:#2, marker:Beat, end.",
     "Refs: ids (c_…, t_…), exact names, V1@2s (the clip on V1 at 2 s), V1#3 (3rd clip on V1), #2 (2nd",
-    "scene/marker), @selection.",
+    "scene/marker), @selection. Lists: repeat the flag or use commas (ocl edit ripple-delete c_ab12,c_cd34,",
+    '--tracks V1,A1); the exact name of a clip, scene, chapter or marker stays whole ("Hello, world").',
     "",
     "Flags and JSON ops are the same fields: --fade-in is fade_in, --at is start, --style-color is",
     "style.color, --x is transform.x (each op's --help shows the [JSON name] and one JSON op).",
     "",
     "Ops (`ocl edit <op> --help` for each):",
-    ...ops.map((o) => `  ${pad(o.name, w)}${firstSentence(o.summary).split(/(?<=\.)\s/)[0]}`),
+    ...ops.map((o) => `  ${pad(o.name, w)}${opLine(o)}`),
+    "",
+    "Shortcuts (an op with some fields set; same flags as that op):",
+    ...shortcuts.map((o) => `  ${pad(o.name, w)}${opLine(o)}`),
     "",
     "Options (with every op):",
     ...flagLines(e.spec.flags.filter((f) => f.field !== null)),
@@ -163,7 +221,8 @@ export function editHelp(e: Entry): string {
 }
 
 export async function opHelp(o: OpCommandSpec, editFlags: readonly FlagSpec[]): Promise<string> {
-  const L = [`${firstSentence(o.summary)}`, "", `Usage: ${o.usage}`];
+  // a shortcut: its own line first ("ocl edit insert = add_clip mode:insert: …"), then the op's
+  const L = o.alias ? [`ocl edit ${o.name} ${firstSentence(o.summary)}`, "", `${o.op}: ${firstSentence(o.opSummary)}`, "", `Usage: ${o.usage}`] : [`${firstSentence(o.summary)}`, "", `Usage: ${o.usage}`];
   if (Object.keys(o.presets).length) L.push(`Is: ${o.op} with ${JSON.stringify(o.presets)}`);
   else L.push(`Op: {"op": "${o.op}", …} in a batch`);
   const example = o.examples.length ? await exampleOp(o.examples[0]).catch(() => null) : null;

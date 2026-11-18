@@ -13,7 +13,7 @@
 import type { FlagSpec } from "../shared/capabilities/cli";
 import type { Positional } from "../shared/capabilities/types";
 import { UsageError } from "./http";
-import { looksLikeEmail, looksLikeTime, type Inputs } from "./values";
+import { looksLikeEmail, looksLikeTime, splitCommas, type Inputs } from "./values";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (s: string): boolean => UUID.test(s.trim());
@@ -39,6 +39,11 @@ export function fit(slot: PositionalSlot, word: string, inputs: Inputs): number 
   const w = word.trim();
   const f = slot.flag;
   if (w === "-") return slot.stdin ? 3 : -5;
+  // a comma list for a list field fits as well as its worst piece (`ada@exowatt.com,bo@exowatt.com`)
+  if (f?.type === "list" && f.comma && w.includes(",")) {
+    const pieces = splitCommas(w, f.comma);
+    if (pieces.length > 1) return Math.min(...pieces.map((p) => fit(slot, p, inputs)));
+  }
   if (slot.local && slot.field === "files") return inputs.isFile(w) ? 2 : looksLikeTime(w) || looksLikeEmail(w) ? -5 : -3;
   switch (slot.field) {
     case "cut":

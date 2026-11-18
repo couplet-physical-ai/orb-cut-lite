@@ -30,6 +30,24 @@ export interface Transition {
   kind: TransitionKind;
   /** the incoming clip starts `frames` before the previous clip on the track ends */
   frames: number;
+  /** how the overlap was made (cut-lite; absent on transitions made before or by other apps) */
+  made?: TransitionMade;
+}
+
+/**
+ * How a transition's overlap was made (cut-lite, optional), in timeline frames: `head` = the
+ * incoming clip's head handle it used (the clip starts earlier: it got longer), `tail` = the
+ * outgoing clip's tail handle (it runs longer), `slide` = how far the incoming clip and every later
+ * clip on its track moved earlier (lengths kept; `sync`: the other tracks, scenes and markers moved
+ * too). Removing or shortening the transition gives exactly that back (shared/model/edits.ts
+ * setTransition). The parts may add up to less than `frames` (a transition made before this
+ * existed, or by another app): the rest comes off the incoming clip's head, the old rule.
+ */
+export interface TransitionMade {
+  head: number;
+  tail: number;
+  slide: number;
+  sync?: boolean;
 }
 
 export interface TitleStyle {
