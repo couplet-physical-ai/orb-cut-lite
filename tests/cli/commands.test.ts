@@ -449,6 +449,17 @@ describe("export, renders and frames", () => {
     expect(get.headers.authorization).toBeUndefined();
   });
 
+  it("--preview mirrors --final, and the two together are refused", async () => {
+    const a = await sb.run(["export", CUT_ID, "--preview", "--no-wait", "--json"]);
+    expect(a.code).toBe(0);
+    expect(lastCall("render_create").args).toMatchObject({ cut: CUT_ID, preset: "preview" });
+    const n = mock.calls.length;
+    const b = await sb.run(["export", CUT_ID, "--preview", "--final"]);
+    expect(b.code).toBe(2);
+    expect(b.stderr).toContain("contradict");
+    expect(mock.calls.length).toBe(n);
+  });
+
   it("names the file after the cut, won't overwrite it, and sends times as typed", async () => {
     const a = await sb.run(["export", CUT_ID, "--start", "1s", "--end", "60"]);
     expect(a.code).toBe(0);

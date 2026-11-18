@@ -41,6 +41,7 @@ export const render_create = capability({
         ...OUT_FLAG,
         ...FORCE_FLAG,
         final: { type: "boolean", help: "same as --preset final" },
+        preview: { type: "boolean", help: "same as --preset preview (the default)" },
         "no-wait": { type: "boolean", help: "queue it and print the render id; do not wait or download" },
       },
   },

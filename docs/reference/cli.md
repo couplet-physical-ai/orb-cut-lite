@@ -1189,6 +1189,7 @@ Tool: [`render_create`](mcp.md#render_create) (needs editor).
 | `-o`, `--out <file>` | string | where to save it (default: a name in the current directory; - writes to stdout). Local: not sent to the server. |
 | `-f`, `--force` | boolean | overwrite --out when it exists. Local: not sent to the server. |
 | `--final` | boolean | same as --preset final. Local: not sent to the server. |
+| `--preview` | boolean | same as --preset preview (the default). Local: not sent to the server. |
 | `--no-wait` | boolean | queue it and print the render id; do not wait or download. Local: not sent to the server. |
 | `--timeout <seconds>` | string | with --wait: stop waiting after this many seconds (exit 8; the job goes on). Default: no limit. Local: not sent to the server. |
 
