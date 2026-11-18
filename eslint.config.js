@@ -9,7 +9,7 @@ import svelteConfig from "./svelte.config.js";
 
 export default ts.config(
   {
-    ignores: ["dist/**", "node_modules/**", "coverage/**", "site/**", "renderer/**", "docs/**", "**/*.d.ts"],
+    ignores: ["dist/**", "node_modules/**", "coverage/**", "site/**", "renderer/**", "docs/**", "desktop/target/**", "desktop/gen/**", "**/*.d.ts"],
   },
   js.configs.recommended,
   ...ts.configs.recommended,
