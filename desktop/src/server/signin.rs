@@ -171,7 +171,7 @@ pub async fn callback(st: &Arc<State>, req: Request<Incoming>) -> Response<Body>
                 g.error = None;
             }
             st.host.signed_in();
-            html(StatusCode::OK, pages::callback_page(true, &format!("Signed in as {name}"), "Orb Cut Lite is ready. You can close this tab and go back to the app."))
+            html(StatusCode::OK, pages::callback_page(true, &format!("Signed in as {name}"), "Orb Cut Lite is ready: go back to the app."))
         }
         Err(msg) => {
             crate::log(&format!("sign-in: the exchange failed: {msg}"));

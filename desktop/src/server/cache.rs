@@ -494,7 +494,11 @@ pub async fn serve(st: &Arc<State>, req: Request<Incoming>, creds: Credentials) 
             Verdict::Serve => {
                 let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
                 match st.cache.serve_file(&key, &meta, range.as_deref(), false).await {
-                    Ok(r) => return r,
+                    Ok(r) => {
+                        #[cfg(debug_assertions)]
+                        crate::log(&format!("cache: hit {path} {}", range.as_deref().unwrap_or("(whole file)")));
+                        return r;
+                    }
                     Err(e) => {
                         crate::log(&format!("cache: could not read {}: {e}", key.get(..12).unwrap_or(key.as_str())));
                         st.cache.evict(&key);
@@ -510,9 +514,11 @@ pub async fn serve(st: &Arc<State>, req: Request<Incoming>, creds: Credentials) 
     let mut resp = super::proxy::forward(st, req, &creds).await;
     let immutable = resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).map(|v| v.contains("immutable")).unwrap_or(false);
     if (resp.status() == StatusCode::OK || resp.status() == StatusCode::PARTIAL_CONTENT) && immutable {
-        st.cache.schedule_fill(st, key, path, creds);
+        st.cache.schedule_fill(st, key, path.clone(), creds);
     }
     resp.headers_mut().insert("x-ocl-cache", HeaderValue::from_static("miss"));
+    #[cfg(debug_assertions)]
+    crate::log(&format!("cache: miss {path} -> {}", resp.status()));
     resp
 }
 

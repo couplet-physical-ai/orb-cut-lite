@@ -391,6 +391,9 @@ pub fn run() {
             }
             let home = app.path().home_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
             let downloads_dir = app.path().download_dir().unwrap_or_else(|_| home.join("Downloads"));
+            // debug builds: a test can keep downloads out of ~/Downloads (and its privacy prompt)
+            #[cfg(debug_assertions)]
+            let downloads_dir = std::env::var_os("OCL_DESKTOP_DOWNLOADS_DIR").map(PathBuf::from).unwrap_or(downloads_dir);
             let s = settings::read_settings(&data_dir);
             let server_url = settings::server_from(std::env::var("OCL_DESKTOP_SERVER").ok(), &s);
             let creds = settings::debug_credentials(&server_url).or_else(|| settings::load_credentials(&data_dir, &server_url));
