@@ -8,13 +8,68 @@
  *   the same ramps the CLI renderer's ffmpeg `fade` filters apply.
  * - Media: a pool of `<video>`/`<img>`/`<audio>` elements keyed by clip id (elements with the same
  *   media are reused, so a split or a moved clip doesn't reload). Clips that start within the
- *   pre-roll horizon are loaded and parked on their first frame, so cuts play without a stall.
+ *   pre-roll horizon (3 s while playing) are loaded and parked on their first frame, so cuts play
+ *   without a stall. 3 s, not less: on a link barely faster than the media the clip on screen soon
+ *   has its data through its end and then only downloads past it (every element streams its own
+ *   copy, and one on screen can't be stopped); the earlier the next clip starts loading, the more of
+ *   the link goes to frames that will be shown. Much longer and a short pre-rolled clip loads past
+ *   its own end while it waits. An element pre-rolling for one clip is never taken for another (two
+ *   upcoming clips of one file would hand it back and forth, re-seeking it every frame).
  * - Paused: every visible video seeks to (source frame + 0.5) / fps (the half-frame nudge lands
  *   inside the frame regardless of pts rounding); `requestVideoFrameCallback` says when the frame
  *   is on screen (`presented`). Seeks coalesce while scrubbing.
  * - Playing: a wall clock (frames = anchor + elapsed x fps x rate) drives everything; videos play
- *   natively at speed x rate and are re-seeked when they drift > 3 frames. A buffering video holds
- *   the clock (no running ahead of the picture). Reverse (J) and > 8x step by seeking.
+ *   natively at speed x rate and are re-seeked when they drift > 3 frames. Reverse (J) and > 8x
+ *   step by seeking (paused frames).
+ * - A playing media that doesn't play is one of two things. "Doesn't play": its time stands still
+ *   (2 frames, at any readyState), or (rVFC) its picture has stood still for 300 ms (250 ms within
+ *   a second of a try at native play) while its currentTime ran on (WebKit runs currentTime on for
+ *   a player that waits for data, then snaps it back to the picture when it is paused).
+ *   - Starving: its place isn't buffered. Playback holds (below) to rebuffer and it is never
+ *     seeked into the missing data: such a seek throws away the request bringing it and asks the
+ *     network again, which is how a slow network became a seek storm (and, holding for each seek, a
+ *     stutter).
+ *   - Waiting with data: its next frames are buffered but the browser won't play them (WebKit holds
+ *     a player, time frozen, until it expects to play through, which on a link barely faster than
+ *     the media, or with a second element streaming the same file, takes many seconds of buffer).
+ *     It is paused (so its currentTime is its picture) and stepped through its own buffer with the
+ *     clock running: a seek half the drift tolerance ahead whenever it falls the tolerance behind
+ *     (<= 6.7 seeks/s at 30 fps; a seek inside the buffer lands in a few ms and doesn't touch the
+ *     network). It is tried at native play again once 2 s are buffered ahead (at most every 0.5 s,
+ *     backing off to 4 s while tries fail).
+ *   2 frames is under the drift tolerance, so either is decided before drift correction would seek.
+ * - Hold (forward play): when a media that is seen or heard is starving, seeking (other than a step
+ *   through its buffer, for 150 ms) or below HAVE_CURRENT_DATA, playback HOLDS: the clock freezes,
+ *   EVERY media element is paused where it is (picture and sound freeze; no element plays on past
+ *   its clip while the clock waits) and `waiting` is true. The held frame is the picture: a video
+ *   whose picture had stopped while its currentTime ran on is put back on its picture (seeked there
+ *   at once, not left to snap back by itself later), and the frozen clock follows the media furthest
+ *   back when it is more than a frame off its place (back to one behind it, on to one a step ahead;
+ *   up to 1 s, never into frames with other clips), so a hold never seeks a media forward and its
+ *   picture never moves while the clock stands still. While held, an element more than the drift
+ *   tolerance away from its place at the held frame is seeked only if that place is buffered (or it
+ *   is more than a second away). The hold lifts once every active media can play: not seeking,
+ *   HAVE_CURRENT_DATA, and >= 1 s buffered ahead, or within 1 s of its end, or held for 1 s (then it
+ *   is tried; a try that holds again, then or within a second of running, backs off to 2 s, then
+ *   4 s). Not HAVE_ENOUGH_DATA alone: WebKit reports it for a player that waits with its time frozen.
+ *   WebKit also freezes a paused media's `buffered` (it keeps loading; the ranges move on only when it
+ *   plays): a held or stepped media short of data has them brought up to date by a play() + pause()
+ *   in one task (moves nothing) at most every 250 ms, so a hold ends on the data that arrived.
+ * - Start (play, and the end of a hold): every active media plays from where it is (no seek) while
+ *   the clock stays on the frame until each of them has moved; one that moves first is paused until
+ *   the rest do, so nothing runs ahead of the others or of the clock. Then the clock runs from the
+ *   place of the one furthest back (back with it, if WebKit shows it further back once it plays: the
+ *   picture never catches up while the clock stands still). After 120 ms one that hasn't moved but has
+ *   data is left to the steps (the clock runs); one without data holds again. A media the browser
+ *   refuses to play (autoplay policy) isn't waited for. A start shows `waiting` too (the viewer's
+ *   spinner appears after 200 ms).
+ * - Hidden tab: no rAF, so nothing would keep native playback on its clips: it pauses when the
+ *   document is hidden (visibilitychange).
+ * - Idle elements (not on screen, not pre-rolling) are paused with preload="metadata", and while
+ *   playing they are parked at their media's end: a browser keeps downloading a paused element's
+ *   whole file whatever `preload` says (WebKit), and every element streams its own copy, so an idle
+ *   one would take bandwidth from the one on screen (cuts often take several clips from one file).
+ *   Each element carries its clip id (`data-clip`) once drawn.
  * - Audio: each audible clip's own media element, volume = gain (clamped to 1 in preview), muted
  *   when its track is muted/hidden or the gain is 0. Above 2x the preview is silent.
  * - Media not on this computer yet (no URL): a flat "pending" slate that says where its download
@@ -46,7 +101,7 @@ export interface EngineOptions {
   onFrame?(frame: number): void;
   /** play state changed */
   onState?(s: EngineState): void;
-  /** seconds of pre-roll for upcoming clips */
+  /** seconds of pre-roll for upcoming clips (default PREROLL_S) */
   preroll?: number;
   /** max pooled media elements */
   poolSize?: number;
@@ -56,7 +111,7 @@ export interface EngineState {
   playing: boolean;
   /** signed play rate (J/K/L): -8..8 */
   rate: number;
-  /** some visible video hasn't produced its frame yet */
+  /** some visible video hasn't produced its frame yet, or playback is held for a stalled media */
   waiting: boolean;
   /** the frame the picture shows is presented (all visible videos have painted it) */
   presented: boolean;
@@ -88,10 +143,67 @@ interface Slot {
   /** the media time last seen moving, and when (a stream that plays at readyState 2 is not buffering) */
   lastCt?: number;
   movedAt?: number;
+  /** starting: its time when it was told to play (it has started once its time moves on from here) */
+  startCt?: number;
+  /** when it was last stepped through its buffer (a seek that lands at once: no hold for it) */
+  stepAt?: number;
+  /** idle while playing: parked at this time near its end, so it stops downloading */
+  parkAt?: number;
+  /** forward play: paused and stepped through its buffer (it doesn't play natively) */
+  stepping?: boolean;
+  /** stepped: tried at native play again no sooner than this; failed tries in a row; the last try */
+  retryAt?: number;
+  tries?: number;
+  triedAt?: number;
+  /** rVFC watches its frames: the last frame presented (when, its media time) since it was marked */
+  frames?: boolean;
+  frameAt?: number;
+  frameMt?: number;
+  /** told to play, or seeked while playing: when, and its time then */
+  markAt?: number;
+  markCt?: number;
+  /** disposed (its frame watch stops) */
+  gone?: boolean;
+  /** paused: when its `buffered` was last brought up to date (`refresh`) */
+  nudgeAt?: number;
 }
 
-/** how long a playing video may sit still below HAVE_FUTURE_DATA before it counts as buffering */
-const STILL_MS = 250;
+/** upcoming clips load this far ahead while playing (s; see the header) */
+const PREROLL_S = 3;
+/** a playing media whose time hasn't moved for this many frames (and at least STUCK_MIN_MS) is stalled */
+const STUCK_FRAMES = 2;
+const STUCK_MIN_MS = 34;
+/** a held media can resume with this much buffered ahead, or this close to its end (s) */
+const AHEAD_S = 1;
+/** ...or once the hold is this old (ms): it is tried (the start waits for it to move); a try that holds again (or within RETRY_HOLD_MS) doubles it, up to 4x */
+const PROBE_MS = 1000;
+const RETRY_HOLD_MS = 1000;
+/** an idle element parks this far before its media's end (s) */
+const PARK_S = 0.1;
+/** a step through a media's own buffer that hasn't landed after this long (ms) holds after all */
+const STEP_GRACE_MS = 150;
+/** starting: how long a media with data may take to move before it is left to the steps (ms) */
+const START_MS = 120;
+/** a stepped media is tried at native play again with this much buffered ahead of its place (s)... */
+const RETRY_AHEAD_S = 2;
+/** ...no sooner than RETRY_MS after it began stepping, doubling with each failed try up to RETRY_MAX_MS */
+const RETRY_MS = 500;
+const RETRY_MAX_MS = 4000;
+/** playing on its own this long after a try: its next stepping starts the tries afresh (ms) */
+const TRIED_MS = 2000;
+/** held or starting: the clock follows a media back that is more than FOLLOW_FRAMES behind its place, up to FOLLOW_S */
+const FOLLOW_FRAMES = 1;
+const FOLLOW_S = 1;
+/** rVFC: a playing video whose picture hasn't changed for LIE_MS while its currentTime ran LIE_S past it doesn't play */
+const LIE_MS = 300;
+const LIE_S = 0.25;
+/** ...within a second of a native try of a stepped media (it lied before: caught sooner) */
+const TRY_LIE_MS = 250;
+const TRY_LIE_S = 0.2;
+/** a playing video held with its last picture older than this (ms) and its currentTime past it goes back to the picture */
+const STALE_MS = 100;
+/** a paused media short of data has its `buffered` brought up to date at most this often (ms; `refresh`) */
+const NUDGE_MS = 250;
 
 const RATES = [1, 2, 4, 8];
 const DRIFT = 3; // frames
@@ -115,6 +227,20 @@ export class PreviewEngine {
   private stepBusyUntil = 0;
   private destroyed = false;
   private lastState = "";
+  /**
+   * forward play: "run" (the clock runs), "hold" (clock frozen, every media paused until all can
+   * play), "start" (clock frozen, the media told to play, until each has moved)
+   */
+  private phase: "run" | "hold" | "start" = "run";
+  private heldAt = 0;
+  private startedAt = 0;
+  /** starts tried in a row that held again (the probe backs off: 1 s, 2 s, then every 4 s) */
+  private retries = 0;
+  /** clip ids that come on within the pre-roll horizon (as of the last draw while playing) */
+  private prerolling = new Set<string>();
+  private onVisibility = (): void => {
+    if (document.visibilityState === "hidden" && this.playing) this.pause();
+  };
 
   frame = 0;
   playing = false;
@@ -135,6 +261,7 @@ export class PreviewEngine {
     this.bg = document.createElement("div");
     Object.assign(this.bg.style, { position: "absolute", inset: "0", zIndex: "0" } as CSSStyleDeclaration);
     this.stage.append(this.bg);
+    document.addEventListener("visibilitychange", this.onVisibility);
   }
 
   attach(host: HTMLElement): void {
@@ -150,6 +277,7 @@ export class PreviewEngine {
     if (this.slateTimer) clearTimeout(this.slateTimer);
     this.slateTimer = null;
     cancelAnimationFrame(this.raf);
+    document.removeEventListener("visibilitychange", this.onVisibility);
     this.ro?.disconnect();
     for (const s of this.slots.values()) this.dispose(s);
     this.slots.clear();
@@ -242,9 +370,9 @@ export class PreviewEngine {
     const end = Math.max(0, this.duration);
     const f = Math.max(0, Math.min(Math.round(frame), Math.max(0, end - 1)));
     if (this.playing && this.rate > 0 && this.rate <= 8) {
-      this.anchorFrame = f;
-      this.anchorTime = performance.now();
+      // a jump while playing: hold on the new frame, move the media there, start together
       this.frameExact = f;
+      this.hold(performance.now(), false, true);
       this.render(f, false, true);
     } else {
       this.frameExact = f;
@@ -266,10 +394,14 @@ export class PreviewEngine {
     if (rate < 0 && this.frame <= lo) this.frame = hi - 1;
     this.rate = rate;
     this.playing = true;
+    const native = rate > 0 && rate <= 8;
+    // forward play starts like the end of a hold: the clock waits for the media to move
+    this.phase = native ? "start" : "run";
     this.anchorFrame = this.frame;
     this.frameExact = this.frame;
     this.anchorTime = performance.now();
     this.render(this.frame, false, true);
+    if (native) this.start(performance.now());
     cancelAnimationFrame(this.raf);
     this.raf = requestAnimationFrame((t) => this.tick(t));
     this.emit();
@@ -278,8 +410,12 @@ export class PreviewEngine {
   pause(): void {
     if (!this.playing) return;
     this.playing = false;
+    this.phase = "run";
     cancelAnimationFrame(this.raf);
-    for (const s of this.slots.values()) s.media?.pause();
+    for (const s of this.slots.values()) {
+      s.media?.pause();
+      s.stepping = false;
+    }
     this.rate = 1;
     this.render(this.frame, true);
     this.emit();
@@ -326,12 +462,22 @@ export class PreviewEngine {
     const fps = this.doc!.fps;
     const [lo, hi] = this.bounds();
     const native = this.rate > 0 && this.rate <= 8;
-    if (native && this.anyBuffering()) {
-      // hold the clock while a visible video buffers
-      this.anchorFrame = this.frameExact;
-      this.anchorTime = now;
-      this.emit();
-      return;
+    if (native) {
+      if (this.phase !== "run") {
+        // held or starting: the clock stays on the frame
+        this.anchorFrame = this.frameExact;
+        this.anchorTime = now;
+        if (this.phase === "hold") {
+          if (this.settleHeld(now)) this.start(now);
+        } else {
+          const next = this.started(now);
+          if (typeof next === "number") this.run(now, next);
+          else if (next === "hold") this.hold(now, true);
+        }
+        this.emit();
+        return;
+      }
+      if (this.stalled(now, this.frameExact)) return this.hold(now);
     }
     if (!native && now < this.stepBusyUntil) return;
     let fx = this.anchorFrame + ((now - this.anchorTime) / 1000) * fps * this.rate;
@@ -341,6 +487,8 @@ export class PreviewEngine {
         this.anchorFrame = fx;
         this.anchorTime = now;
         this.frameExact = fx;
+        // (a loop jump: hold there, the media move, then start together)
+        if (native) this.hold(now, false, true);
         this.render(Math.floor(fx), !native, true);
         this.opts.onFrame?.(this.frame);
         return;
@@ -361,45 +509,391 @@ export class PreviewEngine {
       }
       this.opts.onFrame?.(f);
     }
-    if (native) this.correctDrift(fx);
+    if (native) {
+      this.correctDrift(fx, now);
+      // a clip that just came on can't play yet: hold now, before anything plays on
+      if (this.stalled(now, fx)) this.hold(now);
+    }
   }
 
-  private anyBuffering(): boolean {
-    const now = performance.now();
+  /** forward play is held or starting (the clock waits) */
+  private get held(): boolean {
+    return this.playing && this.phase !== "run";
+  }
+
+  /** a playing media whose time hasn't moved for this long (ms) is still: 2 frames, under the drift tolerance */
+  private get stuckMs(): number {
+    return Math.max(STUCK_MIN_MS, (STUCK_FRAMES * 1000) / this.doc!.fps);
+  }
+
+  /**
+   * Some media that is seen or heard can't keep up with forward play at `fx` (see the header): a
+   * seek other than a step through its buffer (or one that hasn't landed in STEP_GRACE_MS), no
+   * current data, or starving (it doesn't play — stepped, still for 2 frames, or its picture still —
+   * and its place isn't buffered). Also notes when each active media's time last moved.
+   */
+  private stalled(now: number, fx: number): boolean {
     let any = false;
-    for (const s of this.slots.values()) {
-      if (!s.active || !s.media || s.kind !== "video") continue;
-      const m = s.media;
+    this.eachActive(fx, (s, m, want, speed) => {
       const ct = m.currentTime;
       if (s.lastCt !== ct) {
         s.lastCt = ct;
         s.movedAt = now;
       }
-      if (m.paused || m.readyState >= 3) continue;
-      // WebKit can play a progressive stream at readyState 2 for its whole length: only a video
-      // whose time stopped moving holds the clock (else the clock stalls while the picture runs on)
-      if (m.readyState < 2 || now - (s.movedAt ?? 0) > STILL_MS) any = true;
-    }
+      // (one that is paused by itself, ended, or broken is not waited for: correctDrift restarts it)
+      if ((m.paused && !s.stepping) || m.error || m.ended) return;
+      if (m.seeking) {
+        if (s.stepAt === undefined || now - s.stepAt > STEP_GRACE_MS) any = true;
+      } else if (m.readyState < 2) any = true;
+      else if ((s.stepping || now - (s.movedAt ?? now) >= this.stuckMs || this.lying(s, m, now, speed)) && !this.hasData(m, Math.max(ct, want) + this.tolerance(speed))) any = true;
+    });
     return any;
   }
 
-  private correctDrift(fx: number): void {
+  /** the drift tolerance in source seconds (3 frames, scaled by the play rate) */
+  private tolerance(speed: number): number {
+    return (DRIFT * Math.max(1, speed * this.rate)) / this.doc!.fps;
+  }
+
+  /** its data from where it is up to `to` (s) is buffered (or it is at its end) */
+  private hasData(m: HTMLMediaElement, to: number, from = m.currentTime): boolean {
+    if (Number.isFinite(m.duration) && to >= m.duration - 1e-3) to = m.duration - 1e-3;
+    const b = m.buffered;
+    for (let i = 0; b && i < b.length; i++) if (b.start(i) <= from + 1e-3 && b.end(i) >= to) return true;
+    return false;
+  }
+
+  /**
+   * The picture a video last showed: the last frame presented since it was last told to play or
+   * seeked while playing (rVFC), else where it was then. null without rVFC (or for audio).
+   */
+  private shown(s: Slot): { at: number; t: number } | null {
+    // (a video drawn fully transparent may present no frames at all)
+    if (!s.frames || !(Number(s.el.style.opacity || "1") > 0)) return null;
+    if (s.frameAt !== undefined && s.frameMt !== undefined) return { at: s.frameAt, t: s.frameMt };
+    if (s.markAt !== undefined && s.markCt !== undefined) return { at: s.markAt, t: s.markCt };
+    return null;
+  }
+
+  /**
+   * rVFC: a playing video whose picture hasn't changed for LIE_MS while its currentTime ran LIE_S
+   * past it isn't playing (WebKit runs currentTime on for a player that waits for data, then snaps it
+   * back to the picture when it is paused or seeked).
+   */
+  private lying(s: Slot, m: HTMLMediaElement, now: number, speed: number): boolean {
+    const p = this.shown(s);
+    if (!p || m.paused || m.seeking) return false;
+    const tried = s.triedAt !== undefined && now - s.triedAt < 1000;
+    return now - p.at > (tried ? TRY_LIE_MS : LIE_MS) && m.currentTime - p.t > (tried ? TRY_LIE_S : LIE_S) * Math.max(1, speed * this.rate);
+  }
+
+  /**
+   * WebKit freezes a paused media's `buffered` (it keeps loading, but the ranges only move on once it
+   * plays again; measured: 9 s at 4.13-4.75 while 4 s more arrived), so a held or stepped media would
+   * look starved until a probe. A play() and pause() in one task brings them up to date without
+   * moving its time or its picture. Muted for it (not a sound, however short, from a held clip). At
+   * most every NUDGE_MS; never while seeking or ended (play() would restart an ended media from the top).
+   */
+  private refresh(s: Slot, m: HTMLMediaElement, now: number): void {
+    if (!m.paused || m.seeking || m.ended || m.error || now - (s.nudgeAt ?? -Infinity) < NUDGE_MS) return;
+    s.nudgeAt = now;
+    const muted = m.muted;
+    m.muted = true;
+    void m.play().catch(() => {});
+    m.pause();
+    m.muted = muted;
+  }
+
+  /** where it is now while it plays (lying is measured from here); the frames since tell where its picture went */
+  private mark(s: Slot, m: HTMLMediaElement, now: number): void {
+    s.markAt = now;
+    s.markCt = m.currentTime;
+    s.frameAt = undefined;
+    s.frameMt = undefined;
+  }
+
+  /** play it (if paused; an ended media stays on its last frame: play() would restart it from the top) */
+  private playMedia(s: Slot, m: HTMLMediaElement, now: number): void {
+    if (!m.paused || m.ended || m.error) return;
+    this.mark(s, m, now);
+    void m.play().catch(() => {});
+  }
+
+  /** seek a media (dropping a scrub seek waiting to apply); one that is playing is marked there */
+  private place(s: Slot, m: HTMLMediaElement, t: number): void {
+    s.pendingSeek = null;
+    m.currentTime = t;
+    if (!m.paused) this.mark(s, m, performance.now());
+  }
+
+  /**
+   * Freeze: the clock on the frame on screen, every media paused where it is. The held frame is the
+   * picture: a video whose picture had stopped while its currentTime ran on (rVFC; WebKit would snap
+   * it back once paused) is put back on its picture, then the clock follows the picture
+   * (`followPicture`). Not on a jump (a seek or loop while playing: the media move to the new frame,
+   * which isn't drawn yet).
+   */
+  private hold(now: number, retry = false, jump = false): void {
+    // (held again within a second of a start: that start failed too, the next try waits longer)
+    const early = !jump && this.phase === "run" && now - this.startedAt < RETRY_HOLD_MS;
+    this.phase = "hold";
+    this.heldAt = now;
+    this.retries = retry || early ? this.retries + 1 : 0;
+    this.anchorFrame = this.frameExact;
+    this.anchorTime = now;
+    if (!jump) {
+      // (a smaller lie snaps back harmlessly: the clock follows it on the next ticks)
+      this.eachActive(this.frameExact, (s, m, _want, speed) => {
+        const p = this.shown(s);
+        if (!p || m.paused || m.seeking || m.error) return;
+        const ahead = m.currentTime - p.t;
+        if (now - p.at > STALE_MS && ahead > this.tolerance(speed) && ahead <= FOLLOW_S * Math.max(1, speed * this.rate)) {
+          m.pause();
+          this.place(s, m, p.t);
+        }
+      });
+    }
+    for (const s of this.slots.values()) if (s.media && !s.media.paused) s.media.pause();
+    if (!jump) this.followPicture(now);
+    this.emit();
+  }
+
+  /**
+   * Held: the frozen clock follows the picture, to the place of the active media furthest back when
+   * that is more than FOLLOW_FRAMES off the held frame (up to FOLLOW_S; not into frames with other
+   * clips on screen). Back: a media behind its place is never seeked forward while the clock stands
+   * still (the picture would jump) and a start doesn't wait while it catches up (the picture would
+   * run); forward: a media a step ahead of its place isn't seeked back to it.
+   */
+  private followPicture(now: number): void {
+    const fps = this.doc!.fps;
+    let off = Infinity;
+    this.eachActive(this.frameExact, (_s, m, want, speed) => {
+      if (m.error || m.ended || m.readyState < 1) return;
+      const d = ((m.currentTime - want) * fps) / Math.max(1e-3, speed);
+      // (further off than FOLLOW_S: not a picture the clock should go to; settleHeld seeks it)
+      if (Math.abs(d) <= FOLLOW_S * fps) off = Math.min(off, d);
+    });
+    if (Number.isFinite(off) && Math.abs(off) > FOLLOW_FRAMES) this.moveFrozen(this.frameExact + off, now);
+  }
+
+  /** the frozen clock to `fx`: within the range, and not into frames with other clips on screen (or heard) */
+  private moveFrozen(fx: number, now: number): void {
+    const [lo, hi] = this.bounds();
+    fx = Math.max(lo, Math.min(fx, hi - 1));
+    const g = this.sameClipsToward(Math.floor(fx));
+    if (g !== Math.floor(fx)) fx = g;
+    if (Math.abs(fx - this.frameExact) < 1e-6) return;
+    this.frameExact = fx;
+    this.anchorFrame = fx;
+    this.anchorTime = now;
+    const f = Math.floor(fx);
+    if (f !== this.frame) {
+      this.render(f, false);
+      this.opts.onFrame?.(f);
+    }
+  }
+
+  /** from the frame on screen toward `f`: the last frame with the same clips on screen (and heard) */
+  private sameClipsToward(f: number): number {
+    if (!this.ix || !this.res) return this.frame;
+    const key = (r: FrameResolution) =>
+      [...r.layers.flatMap((l) => l.draws.map((d) => d.clipId)), ...r.audio.map((a) => a.clipId)].sort().join("|");
+    const cur = key(this.res);
+    const dir = f < this.frame ? -1 : 1;
+    let g = this.frame;
+    while (g !== f && key(resolveFrame(this.ix, g + dir, this.opts.mediaOf)) === cur) g += dir;
+    return g;
+  }
+
+  /**
+   * While held: keep everything paused, follow the picture back, seek a media that is ahead of its
+   * place at the held frame (the clock followed another one back past it) or more than the drift
+   * tolerance off it (behind past where the clock can follow) only into data it has, and say whether
+   * every active media can play now.
+   */
+  private settleHeld(now: number): boolean {
+    let ready = true;
+    const late = now - this.heldAt >= PROBE_MS * 2 ** Math.min(this.retries, 2);
+    for (const s of this.slots.values()) if (s.media && !s.media.paused) s.media.pause();
+    // (WebKit reports a paused media's true time a moment after the pause: the clock follows it)
+    this.followPicture(now);
+    const fps = this.doc!.fps;
+    this.eachActive(this.frameExact, (s, m, want, speed) => {
+      if (m.error) return;
+      const ct = m.currentTime;
+      const ahead = ((ct - want) * fps) / Math.max(1e-3, speed) > FOLLOW_FRAMES;
+      // (only into data it has, or a long way: a seek into missing data restarts the request bringing it)
+      if ((ahead || this.drifted(ct, want, speed)) && !m.seeking && (this.hasData(m, want + 1 / fps, want) || Math.abs(ct - want) > FOLLOW_S)) this.place(s, m, want);
+      // (paused, its buffered ranges don't move on by themselves: see what has arrived)
+      if (!canResume(m, false)) this.refresh(s, m, now);
+      if (!canResume(m, late)) ready = false;
+    });
+    return ready;
+  }
+
+  /**
+   * Start (play, the end of a hold): every active media plays from where it is (no seek; a stepped
+   * one is tried natively again); the clock stays on the frame until each has moved (`started`).
+   */
+  private start(now: number): void {
+    this.phase = "start";
+    this.startedAt = now;
+    this.anchorFrame = this.frameExact;
+    this.anchorTime = now;
+    this.eachActive(this.frameExact, (s, m, _want, speed) => {
+      const pr = playRate(speed * this.rate);
+      if (Math.abs(m.playbackRate - pr) > 1e-3) m.playbackRate = pr;
+      s.stepping = false;
+      s.startCt = m.currentTime;
+      // (a try: WebKit may run its currentTime on with the picture still; `lying` catches that sooner)
+      s.triedAt = now;
+      this.playMedia(s, m, now);
+    });
+  }
+
+  /**
+   * Starting: once every active media has moved from where it was told to play (a currentTime that
+   * runs on without its picture is caught in TRY_LIE_MS once running), the clock runs from
+   * the place of the one furthest back: `lead` seconds (> 0: the clock starts that far along, in step
+   * with it, at most 0.1 s; < 0: WebKit showed it further back once it played, and the clock follows
+   * it back). Those that moved first wait, paused, for the rest. "hold" if one can't play after all
+   * (seeking, no current data); else "wait". After START_MS one that hasn't moved but has data is left
+   * to the steps (run, 0 s); one without data holds. A media the browser refused to play (paused by
+   * itself), ended or broken is not waited for.
+   */
+  private started(now: number): number | "hold" | "wait" {
+    let unready = false;
+    const moved: { s: Slot; m: HTMLMediaElement }[] = [];
+    let waiting = false;
+    let dataless = false;
+    let lead = Infinity;
+    this.eachActive(this.frameExact, (s, m, want, speed) => {
+      if (m.error || m.ended) return;
+      if (m.seeking || m.readyState < 2) {
+        unready = true;
+        return;
+      }
+      const ct = m.currentTime;
+      s.startCt ??= ct;
+      if (Math.abs(ct - s.startCt) > 1e-3) {
+        moved.push({ s, m });
+        lead = Math.min(lead, (ct - want) / Math.max(1e-3, speed * this.rate));
+      } else if (!m.paused) {
+        waiting = true;
+        if (!this.hasData(m, Math.max(ct, want) + this.tolerance(speed))) dataless = true;
+      }
+    });
+    if (unready) return "hold";
+    const late = now - this.startedAt >= START_MS;
+    if (waiting && late && dataless) return "hold";
+    if (waiting && !late) {
+      // nothing runs ahead of the clock or of the others: one that moved waits, paused
+      for (const { m } of moved) if (!m.paused) m.pause();
+      return "wait";
+    }
+    for (const { s, m } of moved) this.playMedia(s, m, now);
+    // (the browser holds back one that has data: the clock runs and correctDrift steps it)
+    if (waiting) return 0;
+    return Number.isFinite(lead) ? Math.max(-FOLLOW_S, Math.min(lead, 0.1)) : 0;
+  }
+
+  /** every active media is playing: the clock runs from the held frame, `lead` seconds ago (< 0: back) */
+  private run(now: number, lead = 0): void {
+    this.phase = "run";
+    if (lead < 0) this.moveFrozen(this.frameExact + lead * this.doc!.fps * this.rate, now);
+    this.anchorFrame = this.frameExact;
+    this.anchorTime = now - Math.max(0, lead) * 1000;
+    this.eachActive(this.frameExact, (s, m) => {
+      s.lastCt = m.currentTime;
+      s.movedAt = now;
+    });
+  }
+
+  /** off its place by more than the drift tolerance (frames, scaled by the play rate) */
+  private drifted(have: number, want: number, speed: number): boolean {
+    return Math.abs(have - want) * this.doc!.fps > DRIFT * Math.max(1, speed * this.rate);
+  }
+
+  /** each active media of the frame on screen (once) and where it should be at `fx` (seconds) */
+  private eachActive(fx: number, fn: (s: Slot, m: HTMLMediaElement, want: number, speed: number) => void): void {
     const res = this.res;
     if (!res || !this.doc) return;
     const fps = this.doc.fps;
     const frac = fx - Math.floor(fx);
-    const check = (clipId: string, sourceTime: number, speed: number) => {
+    const seen = new Set<string>();
+    const one = (clipId: string, sourceTime: number, speed: number) => {
+      if (seen.has(clipId)) return;
+      seen.add(clipId);
       const s = this.slots.get(clipId);
       if (!s?.media || !s.active) return;
-      const want = sourceTime + (frac * speed) / fps;
-      const have = s.media.currentTime;
-      if (Math.abs(have - want) * fps > DRIFT * Math.max(1, speed * this.rate)) s.media.currentTime = want;
-      const pr = speed * this.rate;
-      if (Math.abs(s.media.playbackRate - pr) > 1e-3) s.media.playbackRate = Math.min(16, Math.max(0.0625, pr));
-      if (s.media.paused) void s.media.play().catch(() => {});
+      fn(s, s.media, sourceTime + (frac * speed) / fps, speed);
     };
-    for (const l of res.layers) for (const d of l.draws) if (d.kind === "video") check(d.clipId, d.sourceTime, d.speed);
-    for (const a of res.audio) check(a.clipId, a.sourceTime, a.speed);
+    for (const l of res.layers) for (const d of l.draws) if (d.kind === "video") one(d.clipId, d.sourceTime, d.speed);
+    for (const a of res.audio) one(a.clipId, a.sourceTime, a.speed);
+  }
+
+  /**
+   * Running: each active media keeps to its place.
+   * - Playing: re-seeked when it drifts past the tolerance while it plays (or is ahead, or paused).
+   *   One that doesn't play (still for 2 frames and behind by more than the tolerance, or its picture
+   *   still while its currentTime runs on) is paused and stepped if its next frames are buffered;
+   *   without them it is starving (`stalled` holds).
+   * - Stepped (paused, so its currentTime is its picture): a seek half the tolerance ahead whenever it
+   *   falls the tolerance behind, into its buffer only; tried at native play again once
+   *   RETRY_AHEAD_S is buffered ahead of its place, at most every RETRY_MS (doubling while tries fail).
+   */
+  private correctDrift(fx: number, now: number): void {
+    const fps = this.doc!.fps;
+    this.eachActive(fx, (s, m, want, speed) => {
+      const pr = playRate(speed * this.rate);
+      if (Math.abs(m.playbackRate - pr) > 1e-3) m.playbackRate = pr;
+      if (m.error) return;
+      const ct = m.currentTime;
+      const tol = this.tolerance(speed);
+      if (s.stepping) {
+        if (m.seeking) return;
+        // (paused, its buffered ranges don't move on by themselves: kept up to date while it is short)
+        if (!this.hasData(m, want + RETRY_AHEAD_S * Math.max(1, speed * this.rate))) this.refresh(s, m, now);
+        if (ct > want + tol) this.place(s, m, want);
+        else if (ct < want - tol) {
+          const to = want + tol / 2;
+          if (this.hasData(m, to + 1 / fps)) {
+            s.stepAt = now;
+            this.place(s, m, to);
+          }
+        } else if (now >= (s.retryAt ?? 0) && this.hasData(m, want + RETRY_AHEAD_S * Math.max(1, speed * this.rate))) {
+          // enough buffered to play through: natively again (back to the steps if it doesn't move)
+          s.stepping = false;
+          s.triedAt = now;
+          s.lastCt = ct;
+          s.movedAt = now;
+          this.playMedia(s, m, now);
+        }
+        return;
+      }
+      if (!m.paused && !m.seeking && ((want - ct > tol && now - (s.movedAt ?? now) >= this.stuckMs) || this.lying(s, m, now, speed))) {
+        // it doesn't play: with its next frames buffered (the browser waits to play through), step it
+        const to = want + tol / 2;
+        if (this.hasData(m, to + 1 / fps)) this.toStepping(s, m, now, to);
+        return;
+      }
+      // drift: it plays (or is paused, or ahead) but is off its place
+      if (this.drifted(ct, want, speed) && (m.paused || ct > want || s.movedAt === now)) this.place(s, m, want);
+      // (playing on its own for a while: the next stepping starts its tries afresh)
+      if (s.movedAt === now && now - (s.triedAt ?? -Infinity) > TRIED_MS) s.tries = 0;
+      this.playMedia(s, m, now);
+    });
+  }
+
+  /** it doesn't play: paused (so its currentTime is its picture) and stepped from `to` (`correctDrift`) */
+  private toStepping(s: Slot, m: HTMLMediaElement, now: number, to: number): void {
+    s.stepping = true;
+    s.tries = (s.tries ?? 0) + 1;
+    s.retryAt = now + Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (s.tries - 1));
+    s.stepAt = now;
+    m.pause();
+    this.place(s, m, to);
   }
 
   private emit(): void {
@@ -419,8 +913,8 @@ export class PreviewEngine {
       if (!s.ready) unready = true;
       if (!this.playing && hasRVFC && s.presentedTime === null) presented = false;
     }
-    // playing over a stream that ran dry (readyState 2) holds the clock (anyBuffering): that is waiting too
-    waiting = unready || (this.playing && this.anyBuffering());
+    // playback held for a stalled media, or starting (waiting for the media to move): waiting too
+    waiting = unready || this.held;
     return { playing: this.playing, rate: this.rate, waiting, presented: presented && !unready, frame: this.frame, loop: this.loop };
   }
 
@@ -450,6 +944,7 @@ export class PreviewEngine {
         used.add(s.key);
         s.lastUsed = now;
         s.active = true;
+        if (s.el.dataset.clip !== d.clipId) s.el.dataset.clip = d.clipId;
         if (s.el.parentElement !== host) host.append(s.el);
         const st = s.el.style;
         st.visibility = "visible";
@@ -476,6 +971,7 @@ export class PreviewEngine {
       used.add(s.key);
       s.lastUsed = now;
       s.active = true;
+      if (s.el.dataset.clip !== a.clipId) s.el.dataset.clip = a.clipId;
       if (s.kind === "audio" && s.media) this.drive(s, a.sourceTime, Math.floor(a.sourceTime * fps), a.speed, paused, jump, fps);
     }
     // everything else: hidden, paused
@@ -483,13 +979,26 @@ export class PreviewEngine {
       if (used.has(s.key)) continue;
       if (s.active) {
         s.active = false;
+        s.stepping = false;
+        s.tries = 0;
         s.el.style.visibility = "hidden";
         s.el.style.opacity = "0";
         s.media?.pause();
       }
     }
     this.applyAudio(res);
-    if (!paused) this.preroll(f);
+    const rolling = paused ? null : this.preroll(f);
+    if (!rolling) this.prerolling.clear();
+    // only what is on screen (or heard) and what pre-rolls keeps loading: idle elements stop pulling
+    // the stream the playing ones need (they are paused above)
+    for (const s of this.slots.values()) {
+      if (!s.media) continue;
+      const busy = s.active || !!rolling?.has(s.key);
+      const want = busy ? "auto" : "metadata";
+      if (s.media.preload !== want) s.media.preload = want;
+      // (WebKit ignores preload once loading: while playing, an idle element is parked at its end)
+      if (!busy && !paused) this.park(s);
+    }
     this.evict();
     this.emit();
   }
@@ -500,23 +1009,60 @@ export class PreviewEngine {
       if (!m.paused) m.pause();
       const t = (sourceFrame + 0.5) / fps;
       this.seekSlot(s, t);
-    } else {
-      const pr = Math.min(16, Math.max(0.0625, speed * this.rate));
-      if (Math.abs(m.playbackRate - pr) > 1e-3) m.playbackRate = pr;
-      if (jump || m.paused) {
-        if (jump || Math.abs(m.currentTime - sourceTime) * fps > 1.5) {
-          s.pendingSeek = null;
-          m.currentTime = sourceTime;
-        }
-        void m.play().catch(() => {});
-      }
+      return;
     }
+    const pr = playRate(speed * this.rate);
+    if (Math.abs(m.playbackRate - pr) > 1e-3) m.playbackRate = pr;
+    // a discontinuity (play, seek, loop) or a clip coming on: move it when it isn't on its frame (an
+    // element parked on it plays from there; a coalesced scrub seek still waiting is replaced)
+    const move = s.pendingSeek !== null || Math.abs(m.currentTime - sourceTime) * fps > (jump ? 1 : 1.5);
+    if (this.phase === "hold") {
+      // held: it stays paused; a jump still moves it, and the hold starts it with the rest
+      if (!m.paused) m.pause();
+      if (jump && move) this.place(s, m, sourceTime);
+      return;
+    }
+    // (stepped through its buffer: paused, correctDrift moves it)
+    if (s.stepping && !jump) return;
+    if (jump || m.paused) {
+      s.stepping = false;
+      if (move) this.place(s, m, sourceTime);
+      const now = performance.now();
+      s.lastCt = m.currentTime;
+      s.movedAt = now;
+      // (starting: it has started once its time moves on from here)
+      if (this.phase === "start") s.startCt = m.currentTime;
+      this.playMedia(s, m, now);
+    }
+  }
+
+  /** parked at its media's end (an idle element, so it stops downloading) */
+  private parked(s: Slot): boolean {
+    return s.parkAt !== undefined && !!s.media && Math.abs(s.media.currentTime - s.parkAt) < 0.25;
+  }
+
+  /**
+   * Stop an idle element downloading: park it near its media's end. A paused element keeps pulling
+   * its whole file whatever `preload` says (WebKit), each element its own copy; a seek to the end
+   * ends that request (the last few KB load) and the element keeps its metadata, so reusing it later
+   * costs one seek, as before.
+   */
+  private park(s: Slot): void {
+    const m = s.media!;
+    if (this.parked(s) || m.readyState < 1 || !Number.isFinite(m.duration) || m.duration <= PARK_S) return;
+    const t = m.duration - PARK_S;
+    s.parkAt = t;
+    if (Math.abs(m.currentTime - t) < 0.25) return; // at its end already: nothing more to load
+    s.pendingSeek = null;
+    s.seekTarget = null;
+    m.currentTime = t;
   }
 
   private seekSlot(s: Slot, t: number): void {
     const m = s.media!;
     if (s.seekTarget !== null && Math.abs(s.seekTarget - t) < 1e-4 && (m.seeking || s.ready)) return;
-    if (m.seeking) {
+    // (a parked element's seek to its end isn't waited for: this one replaces it)
+    if (m.seeking && !this.parked(s)) {
       s.pendingSeek = t; // scrubbing: apply when the current seek lands
       return;
     }
@@ -544,40 +1090,55 @@ export class PreviewEngine {
     }
   }
 
-  private preroll(f: number): void {
-    if (!this.ix || !this.doc) return;
-    const horizon = Math.round((this.opts.preroll ?? 1.5) * this.doc.fps * Math.max(1, this.rate));
-    for (const u of upcoming(this.ix, f, horizon)) {
+  /** load and park the clips that come on within the pre-roll horizon; their slot keys */
+  private preroll(f: number): Set<string> {
+    const keys = new Set<string>();
+    if (!this.ix || !this.doc) return keys;
+    const horizon = Math.round((this.opts.preroll ?? PREROLL_S) * this.doc.fps * Math.max(1, this.rate));
+    const ups = upcoming(this.ix, f, horizon);
+    this.prerolling = new Set(ups.map((u) => u.clip.id));
+    for (const u of ups) {
       const c = u.clip;
       if (c.media == null) continue;
       const m = this.opts.mediaOf(c.media);
       if (!m) continue;
       const kind = m.kind === "image" ? "image" : m.kind === "audio" ? "audio" : "video";
-      const s = this.slotFor(c.id, kind, c.media);
+      const s = this.slotFor(c.id, kind, c.media, true);
       s.lastUsed = performance.now();
+      keys.add(s.key);
       if (s.active || !s.media) continue;
       const t = (c.in + (u.at - u.start) * (c.speed || 1)) / this.doc.fps;
-      if (Math.abs(s.media.currentTime - t) > 1e-3 && !s.media.seeking) this.seekSlot(s, t);
+      if (Math.abs(s.media.currentTime - t) > 1e-3 && (!s.media.seeking || this.parked(s))) this.seekSlot(s, t);
     }
+    return keys;
   }
 
-  private slotFor(clipId: string, kind: Draw["kind"] | "audio", mediaId: string | null): Slot {
+  private slotFor(clipId: string, kind: Draw["kind"] | "audio", mediaId: string | null, forPreroll = false): Slot {
     const have = this.slots.get(clipId);
     if (have && have.req === kind && have.mediaId === mediaId) return have;
     if (have) {
       this.dispose(have);
       this.slots.delete(clipId);
     }
-    // reuse an idle element of the same media (split clips, moved clips)
+    // reuse an idle element of the same media (split clips, moved clips), but not one pre-rolling for
+    // another clip: two upcoming clips of one file would take it from each other on every frame,
+    // re-seeking it each time, and neither would load (a clip drawn now may take one if nothing else is idle)
     if (mediaId && (kind === "video" || kind === "audio" || kind === "image")) {
-      for (const [k, s] of this.slots) {
-        if (!s.active && s.mediaId === mediaId && s.req === kind) {
-          this.slots.delete(k);
-          s.key = clipId;
-          s.seekTarget = null;
-          this.slots.set(clipId, s);
-          return s;
+      let pick: Slot | undefined;
+      for (const s of this.slots.values()) {
+        if (s.active || s.mediaId !== mediaId || s.req !== kind) continue;
+        if (!this.prerolling.has(s.key)) {
+          pick = s;
+          break;
         }
+        if (!forPreroll) pick ??= s;
+      }
+      if (pick) {
+        this.slots.delete(pick.key);
+        pick.key = clipId;
+        pick.seekTarget = null;
+        this.slots.set(clipId, pick);
+        return pick;
       }
     }
     const s = this.create(clipId, kind, mediaId);
@@ -651,6 +1212,19 @@ export class PreviewEngine {
       this.emit();
     };
     m.addEventListener("seeked", onSeeked);
+    // rVFC (where the browser has it): the picture's own clock, for a video that "plays" while its
+    // picture stands still (`lying`)
+    const v = m as HTMLVideoElement;
+    if (s.kind === "video" && typeof v.requestVideoFrameCallback === "function") {
+      s.frames = true;
+      const onPicture = (at: number, meta: VideoFrameCallbackMetadata) => {
+        if (this.destroyed || s.gone) return;
+        s.frameAt = Number.isFinite(at) ? at : performance.now();
+        s.frameMt = meta.mediaTime;
+        v.requestVideoFrameCallback(onPicture);
+      };
+      v.requestVideoFrameCallback(onPicture);
+    }
     m.addEventListener("loadedmetadata", () => {
       if (s.pendingSeek !== null) {
         const t = s.pendingSeek;
@@ -778,6 +1352,7 @@ export class PreviewEngine {
   }
 
   private dispose(s: Slot): void {
+    s.gone = true;
     if (s.media) {
       s.media.pause();
       s.media.removeAttribute("src");
@@ -794,6 +1369,30 @@ export class PreviewEngine {
   static durationOf(doc: CutDoc): number {
     return sequenceDuration(doc);
   }
+}
+
+/** a media's playbackRate for a clip speed x play rate (what browsers accept) */
+function playRate(r: number): number {
+  return Math.min(16, Math.max(0.0625, r));
+}
+
+/**
+ * A held media can play again: it isn't seeking and has its current frame, and it has >= AHEAD_S
+ * buffered ahead, or is within AHEAD_S of its end, or the hold is `late` (it is tried: the start
+ * waits for it to move). Not readyState alone: WebKit reports HAVE_FUTURE_DATA and even
+ * HAVE_ENOUGH_DATA for a player that waits for data with its time frozen (HAVE_ENOUGH_DATA counts only
+ * where the browser reports no buffered ranges at all), and a WebKit progressive stream can play at
+ * HAVE_CURRENT_DATA (so readyState is never the only way out).
+ */
+function canResume(m: HTMLMediaElement, late: boolean): boolean {
+  if (m.seeking || m.readyState < 2) return false;
+  if (late) return true;
+  const t = m.currentTime;
+  if (Number.isFinite(m.duration) && m.duration - t <= AHEAD_S) return true;
+  const b = m.buffered;
+  if (!b || b.length === 0) return m.readyState >= 4;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 1e-3 && b.end(i) - t >= AHEAD_S) return true;
+  return false;
 }
 
 /**
