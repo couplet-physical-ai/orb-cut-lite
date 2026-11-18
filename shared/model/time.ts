@@ -42,17 +42,28 @@ export function shortTime(frames: number, fps: number, withFrames = false): stri
   return withFrames ? `${base};${pad(f % r, String(r - 1).length)}` : base;
 }
 
-/** human duration: `4.5 s`, `1 min 12 s`, `1 h 02 min` */
+/** seconds with at most one decimal: "26.5", "7" (a whole number prints without ".0") */
+function secs1(sec: number): string {
+  return (Math.round(sec * 10) / 10).toFixed(1).replace(/\.0$/, "");
+}
+
+/**
+ * human duration, the ONE duration format of every output: seconds with one decimal under a
+ * minute (`4.5 s`, `26.5 s`, `7 s` when exact), `1 min 12 s` / `1 min 26.5 s` under an hour,
+ * `1 h 02 min` past it. Never rounds 26.5 s to "27 s".
+ */
 export function durationLabel(frames: number, fps: number): string {
-  const sec = frames / fps;
-  if (sec < 10) return `${(Math.round(sec * 10) / 10).toFixed(1).replace(/\.0$/, "")} s`;
-  if (sec < 60) return `${Math.round(sec)} s`;
+  const sec = Math.round((frames / fps) * 10) / 10;
+  if (sec < 60) return `${secs1(sec)} s`;
+  if (sec < 3600) {
+    const m = Math.floor(sec / 60);
+    const s = Math.round((sec - m * 60) * 10) / 10;
+    return s ? `${m} min ${secs1(s)} s` : `${m} min`;
+  }
   const totalS = Math.round(sec);
   const h = Math.floor(totalS / 3600);
   const m = Math.floor(totalS / 60) % 60;
-  const s = totalS % 60;
-  if (h > 0) return `${h} h ${pad(m)} min`;
-  return s ? `${m} min ${s} s` : `${m} min`;
+  return `${h} h ${pad(m)} min`;
 }
 
 /**

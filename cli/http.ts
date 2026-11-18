@@ -7,6 +7,7 @@
  */
 import { ERROR_CODES, EXIT_CODES, REST_CODE_MAP, codeForStatus, exitCodeFor, type ErrorCode } from "../shared/capabilities/errors";
 import type { CapabilityErrorBody } from "../shared/capabilities/types";
+import type { HintScope } from "./hints";
 import { isLoopback } from "./config";
 import { VERSION } from "./version";
 
@@ -33,6 +34,10 @@ export class CliError extends Error {
   readonly details?: Record<string, unknown>;
   readonly status: number;
   readonly retryAfter?: number;
+  /** the server said it (an MCP tool error): its wording is rewritten for the command line */
+  fromServer = false;
+  /** what the error is about (the command/op), for that rewording */
+  scope?: HintScope;
 
   constructor(message: string, opts: CliErrorOptions | number = {}) {
     super(message);
@@ -60,16 +65,31 @@ export class CliError extends Error {
   /** from a server's `{error: {...}}` (MCP structuredContent, transfer answers) */
   static fromBody(b: Partial<CapabilityErrorBody> & { message?: string }, fallback = "The server refused the request."): CliError {
     const raw = typeof b.code === "string" ? b.code : "internal";
-    const code = (raw in ERROR_CODES ? raw : (REST_CODE_MAP[raw] ?? (typeof b.status === "number" ? codeForStatus(b.status) : "internal"))) as ErrorCode;
+    const outer = (raw in ERROR_CODES ? raw : (REST_CODE_MAP[raw] ?? (typeof b.status === "number" ? codeForStatus(b.status) : "internal"))) as ErrorCode;
+    const code = innermostCode(outer, b.details);
     return new CliError(typeof b.message === "string" && b.message ? b.message : fallback, {
       code,
       exit: exitCodeFor(code),
       ...(typeof b.hint === "string" && b.hint ? { hint: b.hint } : {}),
       ...(b.details && typeof b.details === "object" ? { details: b.details as Record<string, unknown> } : {}),
-      ...(typeof b.status === "number" ? { status: b.status } : {}),
+      ...(typeof b.status === "number" && code === outer ? { status: b.status } : {}),
       ...(typeof b.retry_after === "number" ? { retry_after: b.retry_after } : {}),
     });
   }
+}
+
+/**
+ * The code that says what really went wrong: a batch refused for one reason (every op error with
+ * the same specific code: bad_time, not_found, ambiguous_ref, …) has that code, so the same
+ * mistake exits the same way from `ocl frame 1.5` and `ocl edit split 1.5`.
+ */
+export function innermostCode(code: ErrorCode, details: unknown): ErrorCode {
+  const errors = (details as { errors?: unknown } | undefined)?.errors;
+  if (!Array.isArray(errors) || !errors.length) return code;
+  const inner = new Set(errors.map((e) => (e && typeof e === "object" ? (e as { code?: unknown }).code : undefined)));
+  if (inner.size !== 1) return code;
+  const only = [...inner][0];
+  return typeof only === "string" && only in ERROR_CODES && only !== code ? (only as ErrorCode) : code;
 }
 
 /** the command line is wrong (exit 2) */

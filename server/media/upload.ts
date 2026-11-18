@@ -19,7 +19,7 @@ import { Readable, Transform } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { mediaKindOf, MAX_UPLOAD_BYTES, type Media } from "../../shared/protocol/media";
 import { config } from "../config";
-import { maybeOne, query } from "../db";
+import { dbConfigured, maybeOne, query } from "../db";
 import { apiError } from "../http";
 import { storage } from "../storage";
 import { publishJob } from "./jobs";
@@ -70,9 +70,14 @@ export interface DeclaredUpload {
   mime: string;
 }
 
+/** a declared file name as it is stored (control characters and slashes become spaces; at most 255) */
+export function cleanUploadName(raw: string): string {
+  return raw.trim().replace(/[\u0000-\u001f\u007f/\\]+/g, " ").trim().slice(0, 255) || "untitled";
+}
+
 /** check a declared upload (415, 413, 507) and insert its row; returns the new row */
 export async function declareUpload(cutId: string, email: string, store: string, d: DeclaredUpload): Promise<MediaRow> {
-  const name = d.name.trim().replace(/[\u0000-\u001f\u007f/\\]+/g, " ").trim().slice(0, 255) || "untitled";
+  const name = cleanUploadName(d.name);
   const kind = mediaKindOf(d.mime || "", name);
   if (!kind) throw apiError(415, `${name} is not a video, audio or image file this editor can use.`, { code: "unsupported_type" });
   if (d.size > mediaLimits.maxUploadBytes) {
@@ -89,6 +94,85 @@ export async function declareUpload(cutId: string, email: string, store: string,
 
 /** uploads streaming now, and the bytes they declared (not yet on disk: counted as used) */
 const inflight = { uploads: 0, bytes: 0 };
+/** media ids whose bytes are streaming in on this server now (one upload per placeholder at a time) */
+const streaming = new Set<string>();
+
+/** the media's bytes are being received right now (on this server) */
+export function isStreaming(mediaId: string): boolean {
+  return streaming.has(mediaId);
+}
+
+/**
+ * Placeholders declared through MCP / the CLI (FIXES item 15) live for the upload URL's lifetime
+ * plus this grace without bytes arriving; then `expirePlaceholders` removes them.
+ */
+export const PLACEHOLDER_GRACE_SECONDS = 3600;
+
+/** the pending placeholder `email` declared in `cutId` for this name + size (newest), or null */
+export async function pendingUpload(cutId: string, email: string, name: string, size: number): Promise<MediaRow | null> {
+  return maybeOne<MediaRow>(
+    `select * from media where cut_id = $1 and lower(created_by) = lower($2) and name = $3 and size = $4 and status = 'uploading'
+      order by created_at desc limit 1`,
+    [cutId, email, cleanUploadName(name), size],
+  );
+}
+
+/** a placeholder declared through MCP / the CLI expires `seconds` (+ the grace) from now (pushed on by a re-declare) */
+export async function setPlaceholderExpiry(mediaId: string, seconds: number): Promise<void> {
+  await query(`update media set upload_expires_at = now() + make_interval(secs => $2), updated_at = now() where id = $1 and status = 'uploading'`, [mediaId, seconds + PLACEHOLDER_GRACE_SECONDS]);
+}
+
+/**
+ * Remove expired placeholders (`uploading`, `upload_expires_at` passed, no bytes for 10 min, not
+ * streaming here, not used by a clip of the live doc). `cutId`: only that cut's. Returns the ids
+ * removed. Never throws (logged).
+ */
+export async function expirePlaceholders(cutId?: string): Promise<string[]> {
+  if (!dbConfigured()) return [];
+  const gone: string[] = [];
+  try {
+    const rows = await query<MediaRow>(
+      `select * from media where status = 'uploading' and upload_expires_at is not null and upload_expires_at < now()
+          and updated_at < now() - interval '10 minutes' ${cutId ? "and cut_id = $1" : ""} order by upload_expires_at limit 200`,
+      cutId ? [cutId] : [],
+    );
+    for (const row of rows) {
+      if (streaming.has(row.id)) continue;
+      const used = await placeholderInUse(row.cut_id, row.id);
+      if (used) continue;
+      const del = await maybeOne<{ id: string }>(`delete from media where id = $1 and status = 'uploading' and upload_expires_at < now() returning id`, [row.id]);
+      if (!del) continue;
+      gone.push(row.id);
+      await storage().delete(row.original_key ?? mediaKeys.original(row.cut_id, row.id)).catch(() => {});
+      void publishJob(row.cut_id, { id: row.id, kind: "media", label: `Expired (never uploaded) · ${row.name}`, done: 0, total: 0, state: "cancelled" }, true);
+    }
+  } catch (err) {
+    console.warn("[media] expiring upload placeholders failed:", (err as Error).message);
+  }
+  return gone;
+}
+
+/** a clip of the cut's live doc uses this media (then its placeholder is kept); collab is loaded lazily (no import cycle) */
+async function clipUsesMedia(cutId: string, mediaId: string): Promise<boolean> {
+  const { readCutDoc } = await import("../collab");
+  const doc = await readCutDoc(cutId);
+  return doc.clips.some((c) => c.media === mediaId);
+}
+let placeholderInUse = clipUsesMedia;
+
+/** tests: replace the "used by a clip" check */
+export function setPlaceholderInUseForTests(fn: ((cutId: string, mediaId: string) => Promise<boolean>) | null): void {
+  placeholderInUse = fn ?? clipUsesMedia;
+}
+
+let sweeper: NodeJS.Timeout | null = null;
+/** expire placeholders now and every 10 minutes (unref'd; idempotent) */
+export function startPlaceholderSweeper(): void {
+  if (sweeper || !dbConfigured()) return;
+  void expirePlaceholders();
+  sweeper = setInterval(() => void expirePlaceholders(), 10 * 60_000);
+  sweeper.unref();
+}
 
 /** tests: uploads streaming now and their declared bytes */
 export function uploadsInFlight(): { uploads: number; bytes: number } {
@@ -136,6 +220,7 @@ export function takeUploadSlot(): () => void {
 /** stream the request body into storage; the row becomes `processing` (or the deduped media is returned) */
 export async function receiveUpload(row: MediaRow, req: Request): Promise<Media> {
   if (row.status !== "uploading") throw apiError(409, "This media is already uploaded.", { code: "already_uploaded" });
+  if (streaming.has(row.id)) throw apiError(409, `“${row.name}” is being uploaded right now; wait for that upload to finish (media_get shows it).`, { code: "conflict" });
   const declared = Number(row.size);
   const len = Number(req.headers.get("content-length") ?? NaN);
   if (Number.isFinite(len) && len > declared) throw apiError(413, `The body is ${len} bytes; ${declared} were declared.`, { code: "too_large" });
@@ -168,6 +253,8 @@ export interface StreamSource {
  */
 export async function receiveStream(row: MediaRow, src: StreamSource): Promise<Media> {
   let counted = 0;
+  if (streaming.has(row.id)) throw apiError(409, `“${row.name}” is being uploaded right now.`, { code: "conflict" });
+  streaming.add(row.id);
   try {
     await requireDisk(src.declared);
     inflight.bytes += src.declared;
@@ -175,6 +262,7 @@ export async function receiveStream(row: MediaRow, src: StreamSource): Promise<M
     return await streamUpload(row, src.open(), src.declared, src.verb ?? "Uploading", src.total ?? src.declared);
   } finally {
     inflight.bytes -= counted;
+    streaming.delete(row.id);
   }
 }
 
@@ -183,6 +271,7 @@ async function streamUpload(row: MediaRow, src: Readable, declared: number, verb
   const hash = createHash("sha256");
   let bytes = 0;
   let lastReport = 0;
+  let lastTouch = Date.now();
   const job = { id: row.id, kind: "media" as const, label: `${verb} · ${row.name}`, total, unit: "bytes" as const, by: row.created_by };
   void publishJob(row.cut_id, { ...job, done: 0, state: "running" }, true);
   const meter = new Transform({
@@ -194,6 +283,11 @@ async function streamUpload(row: MediaRow, src: Readable, declared: number, verb
       if (now - lastReport > 1000) {
         lastReport = now;
         void publishJob(row.cut_id, { ...job, done: bytes, state: "running" });
+      }
+      if (now - lastTouch > 60_000) {
+        // bytes are arriving: the placeholder is not abandoned (expirePlaceholders skips rows touched in the last 10 min)
+        lastTouch = now;
+        void query("update media set updated_at = now() where id = $1 and status = 'uploading'", [row.id]).catch(() => {});
       }
       cb(null, chunk);
     },

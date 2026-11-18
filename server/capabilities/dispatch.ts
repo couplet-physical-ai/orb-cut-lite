@@ -108,7 +108,7 @@ function parseInput(def: CapabilityDef, args: Record<string, unknown>): Record<s
 async function resolveRefs(def: CapabilityDef, input: Record<string, unknown>, ctx: ServerContext): Promise<Resolved> {
   const email = ctx.caller.email;
   const r: Resolved = {};
-  if (def.role === "sso" && ctx.caller.auth === "key") throw new CapabilityError("key_cannot_manage_keys", "A personal key can't create or revoke keys; sign in to Orb Cut Lite in the browser to manage your keys.");
+  if (def.role === "sso" && ctx.caller.auth === "key") throw new CapabilityError("key_cannot_manage_keys", "A personal key can't create or revoke keys; sign in to Orb Cut Lite in the browser to manage your keys.", { hint: `Manage keys in the browser at ${ctx.origin}/settings/keys.` });
   if (typeof input.cut === "string") r.cut = await resolveCut(input.cut, email);
   if (typeof input.media === "string") {
     const m = await resolveMedia(input.media, email, r.cut ?? null);
@@ -146,7 +146,7 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
   const entry = BY_NAME.get(name);
   if (!entry) {
     const near = nearest(rawName, [...BY_NAME.keys()], 3);
-    return { ok: false, name, error: new CapabilityError("not_found", `No tool ${rawName}.`, { hint: near.length ? `Did you mean ${near.join(" or ")}? tools/list lists every tool.` : "tools/list lists every tool.", details: { kind: "tool", ref: rawName, nearest: near } }).body };
+    return { ok: false, name, error: new CapabilityError("not_found", `No tool ${rawName}.${near.length ? ` Did you mean ${near.join(" or ")}?` : ""}`, { hint: "tools/list lists every tool.", details: { kind: "tool", ref: rawName, nearest: near } }).body };
   }
   const def = entry.def;
   const write = !def.annotations.readOnly;
@@ -166,21 +166,53 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
       const claim = await claimKey<CapabilityResult<unknown>>(scope, key, argsHash(input));
       if (claim.kind === "replay") {
         audit(ctx, name, cutId, "replayed");
-        return { ok: true, name, result: claim.result };
+        return { ok: true, name, result: replayed(claim.result) };
       }
     }
-    const result = await entry.fn(input, ctx, resolved);
+    const result = withPaging(tidy(await entry.fn(input, ctx, resolved)));
     checkOutput(def, result);
     if (scope && key) await storeResult(scope, key, { ...result, images: undefined });
     if (write) audit(ctx, name, cutId, dry ? "dry_run" : "ok", batchOf(result));
     return { ok: true, name, result };
   } catch (err) {
     if (scope && key) await releaseKey(scope, key);
-    const e = await toCapabilityError(err, ctx.requestId);
+    const e = withOrigin(await toCapabilityError(err, ctx.requestId), ctx.origin);
     if (e.body.code === "internal") console.error(`[capability] ${name} failed (request ${ctx.requestId}):`, err);
     if (write) audit(ctx, name, cutId, `error:${e.body.code}`);
     return { ok: false, name, error: e.body };
   }
+}
+
+/**
+ * An idempotent replay: the first call's stored result, marked `replayed: true` in data and said
+ * in the text, so a caller never mistakes it for a second change.
+ */
+export function replayed(r: CapabilityResult<unknown>): CapabilityResult<unknown> {
+  const data = r.data && typeof r.data === "object" && !Array.isArray(r.data) ? { ...(r.data as Record<string, unknown>), replayed: true } : r.data;
+  const note = "Replayed: this idempotency_key already did that; the answer is the first call's and nothing changed now.";
+  return { ...r, data, message: r.message.includes("Replayed:") ? r.message : `${r.message} ${note}` };
+}
+
+/** the one-line message ends sentences with one period: a summary that already had one never prints "done.." (text, which may quote people, is left alone) */
+export function tidy(r: CapabilityResult<unknown>): CapabilityResult<unknown> {
+  return { ...r, message: r.message.replace(/(?<!\.)\.\.(?=\s|$|\))/g, ".") };
+}
+
+/** paged answers say the next cursor in their text too ("more: pass cursor …"), not only in data */
+export function withPaging(r: CapabilityResult<unknown>): CapabilityResult<unknown> {
+  const next = (r.data as { next_cursor?: unknown } | null)?.next_cursor;
+  if (typeof next !== "string" || !next) return r;
+  const line = `more: pass cursor ${next}`;
+  if (r.message.includes(line) || r.text?.includes(line)) return r;
+  return { ...r, text: r.text ? `${r.text}\n${line}` : line };
+}
+
+/** hints written before the origin is known say "<server>": the real address instead */
+export function withOrigin(e: CapabilityError, origin: string): CapabilityError {
+  const b = e.body as { message: string; hint?: string };
+  if (b.hint?.includes("<server>")) b.hint = b.hint.replaceAll("<server>", origin);
+  if (b.message.includes("<server>")) b.message = b.message.replaceAll("<server>", origin);
+  return e;
 }
 
 function batchOf(result: CapabilityResult<unknown>): Record<string, unknown> {

@@ -73,6 +73,14 @@ export function sandbox(base: NodeJS.ProcessEnv = {}): Sandbox {
       } else (stdin as unknown as PassThrough).end(opts.stdin ?? "");
       const io: Io = { stdout, stderr, stdin, env: { ...env, ...opts.env }, cwd: dir };
       const code = await main(args, io);
+      // the CLI's promise: with --json, stdout is exactly ONE JSON document, failures included
+      if (args.includes("--json") && !args.includes("--help") && !args.includes("-h")) {
+        try {
+          JSON.parse(stdout.text);
+        } catch {
+          throw new Error(`ocl ${args.join(" ")} --json printed something that is not one JSON document (exit ${code}):\n${stdout.text.slice(0, 2000)}`);
+        }
+      }
       return { code, stdout: stdout.text, stderr: stderr.text, raw: stdout.buf };
     },
     cleanup() {

@@ -107,12 +107,54 @@ const HINTS: Record<RefKind, string> = {
   marker: `Refer to ${MARKER_REF_HELP}.`,
 };
 
-function notFound(kind: RefKind, ref: string, near: string[], ctx: RefContext, message?: string): CapabilityError {
-  return new CapabilityError("not_found", message ?? `No ${kind} ${quote(ref)} in this cut.`, {
+/** a "did you mean" candidate: the id to use and how it reads ("“Intro”") */
+export interface Suggestion {
+  id: string;
+  label: string;
+}
+
+/**
+ * " Did you mean “Intro” (c_intro)?" / "… “A” (c_a), “B” (c_b) or “C” (c_c)?" for the first 3
+ * suggestions ("" when there are none): every not_found says the fix in its MESSAGE, because many
+ * MCP hosts show the model only the text, never structuredContent.
+ */
+export function didYouMean(list: readonly Suggestion[], max = 3): string {
+  const shown = list.slice(0, max).map((c) => (c.label && c.label !== c.id ? `${c.label} (${c.id})` : c.id));
+  if (!shown.length) return "";
+  const joined = shown.length === 1 ? shown[0] : `${shown.slice(0, -1).join(", ")} or ${shown[shown.length - 1]}`;
+  return ` Did you mean ${joined}?`;
+}
+
+/** the entities a list of nearest names/ids point at (in that order, de-duplicated) */
+function suggestionsFor<T extends { id: string }>(near: readonly string[], list: readonly T[], names: (x: T) => (string | null | undefined)[], label: (x: T) => string): Suggestion[] {
+  const out: Suggestion[] = [];
+  const seen = new Set<string>();
+  for (const n of near) {
+    const k = norm(n);
+    for (const x of list) {
+      if (seen.has(x.id)) continue;
+      if (norm(x.id) === k || names(x).some((v) => !!v && norm(v) === k)) {
+        seen.add(x.id);
+        out.push({ id: x.id, label: label(x) });
+      }
+    }
+  }
+  return out.slice(0, 5);
+}
+
+function notFound(kind: RefKind, ref: string, near: string[], ctx: RefContext, message?: string, candidates: Suggestion[] = []): CapabilityError {
+  return new CapabilityError("not_found", `${message ?? `No ${kind} ${quote(ref)} in this cut.`}${didYouMean(candidates)}`, {
     hint: HINTS[kind],
-    details: { kind, ref, nearest: near.slice(0, 5), ...(ctx.what ? { field: ctx.what } : {}) },
+    details: { kind, ref, nearest: near.slice(0, 5), ...(candidates.length ? { candidates } : {}), ...(ctx.what ? { field: ctx.what } : {}) },
   });
 }
+
+/** suggestions among clips (names, title texts, media names, ids) */
+function clipSuggestions(doc: CutDoc, near: readonly string[], media?: ReadonlyMap<string, CutMedia>): Suggestion[] {
+  return suggestionsFor(near, doc.clips, (c) => [c.name, titleText(c), c.media ? media?.get(c.media)?.name : null], (c) => quote(clipDisplayName(c, media)));
+}
+
+const byName = <T extends { id: string; name: string }>(near: readonly string[], list: readonly T[]) => suggestionsFor(near, list, (x) => [x.name], (x) => quote(x.name));
 
 function ambiguous(kind: RefKind, ref: string, list: { id: string; label: string }[], ctx: RefContext, why?: string): CapabilityError {
   const shown = list.slice(0, 10);
@@ -172,7 +214,8 @@ export function resolveTrack(doc: CutDoc, ref: string, ctx: RefContext = {}): Tr
   if (named.length > 1) throw ambiguous("track", r, named.map((t) => ({ id: t.id, label: `${t.kind} track ${t.name}` })), ctx);
   const ix = REF_PATTERNS.index.exec(r);
   if (ix) return nth("track", r, trackOrder(doc), Number(ix.groups!.n), ctx);
-  throw notFound("track", r, nearest(r, doc.tracks.flatMap((t) => [t.name, t.id])), ctx);
+  const near = nearest(r, doc.tracks.flatMap((t) => [t.name, t.id]));
+  throw notFound("track", r, near, ctx, undefined, byName(near, doc.tracks));
 }
 
 // ---------------------------------------------------------------- clips
@@ -221,7 +264,10 @@ function clipByPattern(doc: CutDoc, r: string, ctx: RefContext): Clip | null {
     if (!any) return null;
     const f = timeIn(doc, any.groups!.time, ctx, r);
     const hits = clipsAt(doc, f);
-    if (!hits.length) throw notFound("clip", r, closestClips(doc, f), ctx, `No clip at ${timeLabel(f, doc.fps)}.`);
+    if (!hits.length) {
+      const near = closestClips(doc, f);
+      throw notFound("clip", r, near, ctx, `No clip at ${timeLabel(f, doc.fps)}.`, clipSuggestions(doc, near, ctx.media));
+    }
     return oneClip(doc, r, hits, ctx, `clips on several tracks run at ${timeLabel(f, doc.fps)}; name the track: "V1@${timeLabel(f, doc.fps)}"`);
   }
   let t: Track;
@@ -229,14 +275,18 @@ function clipByPattern(doc: CutDoc, r: string, ctx: RefContext): Clip | null {
     t = resolveTrack(doc, trackRef, ctx);
   } catch (err) {
     if (err instanceof CapabilityError && err.body.code === "not_found") {
-      throw notFound("clip", r, nearest(r, clipNames(doc, ctx.media)), ctx, `No clip ${quote(r)} in this cut (and no track ${quote(trackRef)}).`);
+      const near = nearest(r, clipNames(doc, ctx.media));
+      throw notFound("clip", r, near, ctx, `No clip ${quote(r)} in this cut (and no track ${quote(trackRef)}).`, clipSuggestions(doc, near, ctx.media));
     }
     throw err;
   }
   if (at) {
     const f = timeIn(doc, at.groups!.time, ctx, r);
     const hits = clipsAt(doc, f, t.id);
-    if (!hits.length) throw notFound("clip", r, closestClips(doc, f, t.id), ctx, `No clip on ${t.name} at ${timeLabel(f, doc.fps)}.`);
+    if (!hits.length) {
+      const near = closestClips(doc, f, t.id);
+      throw notFound("clip", r, near, ctx, `No clip on ${t.name} at ${timeLabel(f, doc.fps)}.`, clipSuggestions(doc, near, ctx.media));
+    }
     return oneClip(doc, r, hits, ctx, `a transition: both run at ${timeLabel(f, doc.fps)}`);
   }
   return nth("clip", r, trackClips(doc, t.id), Number(ix!.groups!.n), ctx, `track ${t.name}`);
@@ -262,7 +312,8 @@ export function resolveClip(doc: CutDoc, ref: string, ctx: RefContext = {}): Cli
   }
   const p = clipByPattern(doc, r, ctx);
   if (p) return p;
-  throw notFound("clip", r, nearest(r, clipNames(doc, ctx.media)), ctx);
+  const near = nearest(r, clipNames(doc, ctx.media));
+  throw notFound("clip", r, near, ctx, undefined, clipSuggestions(doc, near, ctx.media));
 }
 
 function many<T extends { id: string }>(refs: readonly string[], ctx: RefContext, sel: () => T[], one: (ref: string, c: RefContext) => T): T[] {
@@ -309,13 +360,13 @@ export function resolveScene(doc: CutDoc, ref: string, ctx: RefContext = {}): Sc
     const f = timeIn(doc, at.groups!.time, ctx, r);
     const s = sceneOrder(doc).find((x) => x.start <= f && f < x.end);
     if (s) return s;
-    const near = sceneOrder(doc)
-      .map((x) => ({ n: x.name, d: f < x.start ? x.start - f : f - x.end + 1 }))
-      .sort((a, b) => a.d - b.d)
-      .map((x) => x.n);
-    throw notFound("scene", r, near, ctx, `No scene covers ${timeLabel(f, doc.fps)}.`);
+    const byDist = sceneOrder(doc)
+      .map((x) => ({ x, d: f < x.start ? x.start - f : f - x.end + 1 }))
+      .sort((a, b) => a.d - b.d);
+    throw notFound("scene", r, byDist.map((y) => y.x.name), ctx, `No scene covers ${timeLabel(f, doc.fps)}.`, byDist.slice(0, 3).map((y) => ({ id: y.x.id, label: `${quote(y.x.name)} ${timeLabel(y.x.start, doc.fps)}–${timeLabel(y.x.end, doc.fps)}` })));
   }
-  throw notFound("scene", r, nearest(r, doc.scenes.flatMap((s) => [s.name, s.id])), ctx);
+  const near = nearest(r, doc.scenes.flatMap((s) => [s.name, s.id]));
+  throw notFound("scene", r, near, ctx, undefined, byName(near, doc.scenes));
 }
 
 export function resolveScenes(doc: CutDoc, refs: readonly string[], ctx: RefContext = {}): Scene[] {
@@ -355,9 +406,10 @@ export function resolveChapter(doc: CutDoc, ref: string, ctx: RefContext = {}): 
       return !!rg && rg.start <= f && f < rg.end && x.scenes.some((id) => doc.scenes.some((s) => s.id === id && s.start <= f && f < s.end));
     });
     if (c) return c;
-    throw notFound("chapter", r, chapterOrder(doc).map((x) => x.name), ctx, `No chapter covers ${timeLabel(f, doc.fps)}.`);
+    throw notFound("chapter", r, chapterOrder(doc).map((x) => x.name), ctx, `No chapter covers ${timeLabel(f, doc.fps)}.`, chapterOrder(doc).slice(0, 3).map((x) => chapterLabel(doc, x)));
   }
-  throw notFound("chapter", r, nearest(r, doc.chapters.flatMap((c) => [c.name, c.id])), ctx);
+  const near = nearest(r, doc.chapters.flatMap((c) => [c.name, c.id]));
+  throw notFound("chapter", r, near, ctx, undefined, byName(near, doc.chapters));
 }
 
 export function resolveChapters(doc: CutDoc, refs: readonly string[], ctx: RefContext = {}): Chapter[] {
@@ -392,13 +444,13 @@ export function resolveMarker(doc: CutDoc, ref: string, ctx: RefContext = {}): M
     const hits = doc.markers.filter((m) => m.frame === f);
     if (hits.length === 1) return hits[0];
     if (hits.length > 1) throw ambiguous("marker", r, hits.map((m) => markerLabel(doc, m)), ctx);
-    const near = markerOrder(doc)
-      .map((m) => ({ n: `${m.name} (${timeLabel(m.frame, doc.fps)})`, d: Math.abs(m.frame - f) }))
-      .sort((a, b) => a.d - b.d)
-      .map((x) => x.n);
-    throw notFound("marker", r, near, ctx, `No marker at ${timeLabel(f, doc.fps)}.`);
+    const byDist = markerOrder(doc)
+      .map((m) => ({ m, d: Math.abs(m.frame - f) }))
+      .sort((a, b) => a.d - b.d);
+    throw notFound("marker", r, byDist.map((x) => `${x.m.name} (${timeLabel(x.m.frame, doc.fps)})`), ctx, `No marker at ${timeLabel(f, doc.fps)}.`, byDist.slice(0, 3).map((x) => ({ id: x.m.id, label: `${quote(x.m.name)} at ${timeLabel(x.m.frame, doc.fps)}` })));
   }
-  throw notFound("marker", r, nearest(r, doc.markers.flatMap((m) => [m.name, m.id])), ctx);
+  const near = nearest(r, doc.markers.flatMap((m) => [m.name, m.id]));
+  throw notFound("marker", r, near, ctx, undefined, byName(near, doc.markers));
 }
 
 export function resolveMarkers(doc: CutDoc, refs: readonly string[], ctx: RefContext = {}): Marker[] {

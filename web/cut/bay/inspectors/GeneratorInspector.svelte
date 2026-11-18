@@ -58,8 +58,8 @@
         <span>Subtitle</span>
         <input class="input" bind:value={sub} placeholder="Optional" disabled={ro} oninput={() => patch({ subtitle: sub })} onkeydown={(e) => e.stopPropagation()} />
       </label>
-      <Row label="Position">
-        <div class="seg" role="group" aria-label="Title position">
+      <Row label="Layout" hint="The title's look: centred, a caption at the top, or a lower third (move it with Position in the Clip panel)">
+        <div class="seg" role="group" aria-label="Title layout">
           {#each ALIGNS as a (a.id)}
             <button aria-pressed={(t.align ?? "center") === a.id} disabled={ro} onclick={() => patch({ align: a.id }, "align")}>{a.label}</button>
           {/each}

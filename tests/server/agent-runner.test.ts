@@ -228,7 +228,9 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
         return reply([use("edit", { ops: [{ op: "title", text: "Hello", duration: "2s" }, { op: "transition", clip: "c_zzz", kind: "dip_black" }] })]);
       }
       if (turn === 3) {
-        expect(lastToolResult(p)).toMatch(/Nothing was written[\s\S]*op 1 \(transition\): No clip “c_zzz” in this cut\. Did you mean "c_a" or "c_b"\? \(Refer to a clip/);
+        // the message itself names the closest clips with their ids (item 9)
+        expect(lastToolResult(p)).toMatch(/Nothing was written[\s\S]*op (?:1 \(|#2 \(index 1, )transition\): No clip “c_zzz” in this cut\. Did you mean “Intro” \(c_a\) or “Broll” \(c_b\)\?[^\n]*\(Refer to a clip/);
+        expect(lastToolResult(p).match(/Did you mean/g)).toHaveLength(1);
         return reply([use("edit", { ops: [{ op: "title", text: "Hello", duration: "2s", id: "c_hello" }, { op: "transition", after: "c_a", kind: "dip_black", duration: "1s" }] })]);
       }
       expect(lastToolResult(p)).toContain("Added title “Hello” at 0:00 for 2 s");
@@ -250,7 +252,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     expect(clipById(live, "c_b")!.transition_in).toEqual({ kind: "dip_black", frames: 30 });
     const agentLogs = readLog(w.doc).filter((e) => e.kind === "agent" && e.run_id === r.body.id);
     expect(agentLogs).toHaveLength(1); // the refused batch wrote nothing
-    expect(agentLogs[0]).toMatchObject({ by: AGENT_PERSON.email, name: AGENT_PERSON.name, on_behalf_of: bob, summary: "added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”" });
+    expect(agentLogs[0]).toMatchObject({ by: AGENT_PERSON.email, name: AGENT_PERSON.name, on_behalf_of: bob, summary: expect.stringMatching(/^added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/) });
 
     // chat: bob's message, one agent reply (streamed), compact tool rows
     const chat = readChat(w.doc).filter((m) => m.run_id === r.body.id);
@@ -266,7 +268,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
       ["get_timeline", "done", "Read the timeline"],
       ["look_at_timeline", "done", "Looked at 0:00, 0:03"],
       ["edit", "error", expect.stringMatching(/^Edit not applied: No clip “c_zzz”/)],
-      ["edit", "done", "Added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”"],
+      ["edit", "done", expect.stringMatching(/^Added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/)],
     ]);
 
     // presence: the agent appeared (looking at frames 0 and 90, then the edit) and left

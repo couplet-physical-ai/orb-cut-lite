@@ -14,6 +14,7 @@
  */
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { timeLabel } from "../../shared/capabilities/time";
 import { chapterRange, normalizeDoc, sequenceDuration } from "../../shared/model/doc";
 import { clipEnd, type CutDoc } from "../../shared/model/types";
 import { RENDER_DONE, type CreateRenderRequest, type Render, type RenderProgress, type RenderStatus } from "../../shared/protocol/renders";
@@ -91,16 +92,29 @@ export function planRender(raw: unknown, req: Pick<CreateRenderRequest, "chapter
   return { doc, start, end, media: [...media] };
 }
 
-/** the media rows a render needs; 409/422 when some are missing or not ready */
-async function requireMediaReady(cutId: string, ids: string[]): Promise<MediaRow[]> {
+/** “name” (id) of the clips of `plan` that use media `mid` (at most 3 named) */
+function clipsUsing(plan: Pick<RenderPlan, "doc" | "start" | "end">, mid: string): string {
+  const hidden = new Set(plan.doc.tracks.filter((t) => t.hidden).map((t) => t.id));
+  const used = plan.doc.clips.filter((c) => c.media === mid && !hidden.has(c.track) && c.start < plan.end && clipEnd(c) > plan.start);
+  const names = used.slice(0, 3).map((c) => (c.name?.trim() ? `“${c.name.trim()}” (${c.id})` : c.id));
+  return `clip${used.length === 1 ? "" : "s"} ${names.join(", ")}${used.length > 3 ? ` and ${used.length - 3} more` : ""}`;
+}
+
+/** the media rows a render needs; 409/422 when some are missing or not ready (naming the clips that use them) */
+async function requireMediaReady(cutId: string, ids: string[], plan?: Pick<RenderPlan, "doc" | "start" | "end">): Promise<MediaRow[]> {
   if (!ids.length) return [];
   const rows = await query<MediaRow>("select * from media where cut_id = $1 and id::text = any($2::text[])", [cutId, ids]);
   const byId = new Map(rows.map((r) => [r.id, r]));
   const missing = ids.filter((id) => !byId.has(id));
-  if (missing.length) throw apiError(422, `The timeline uses media that is not in this cut (${missing.join(", ")}).`, { code: "media_missing", media: missing });
+  const range = plan && (plan.start > 0 || plan.end < sequenceDuration(plan.doc)) ? ` between ${timeLabel(plan.start, plan.doc.fps)} and ${timeLabel(plan.end, plan.doc.fps)}` : "";
+  if (missing.length) {
+    const what = missing.map((id) => `media ${id}${plan ? ` (used by ${clipsUsing(plan, id)})` : ""}`).join("; ");
+    throw apiError(422, `The timeline${range} uses media that is no longer in this cut's bin (deleted): ${what}. Delete those clips or point them at other media (set_clip media).`, { code: "media_missing", media: missing });
+  }
   const notReady = rows.filter((r) => r.status !== "ready");
   if (notReady.length) {
-    throw apiError(409, `Some media is not ready yet: ${notReady.map((r) => `${r.name} (${r.status})`).join(", ")}.`, { code: "media_not_ready", media: notReady.map((r) => r.id) });
+    const what = notReady.map((r) => `“${r.name}” (${r.id}) is ${r.status}${r.status === "failed" && r.error ? ` (${r.error})` : ""}${plan ? `, used by ${clipsUsing(plan, r.id)}` : ""}`).join("; ");
+    throw apiError(409, `Some media${range} is not ready yet: ${what}.`, { code: "media_not_ready", media: notReady.map((r) => r.id) });
   }
   return rows;
 }
@@ -111,7 +125,7 @@ async function requireMediaReady(cutId: string, ids: string[]): Promise<MediaRow
 export async function startRender(cutId: string, byEmail: string, req: CreateRenderRequest): Promise<Render> {
   const raw = await readCutDoc(cutId);
   const plan = planRender(raw, req);
-  await requireMediaReady(cutId, plan.media);
+  await requireMediaReady(cutId, plan.media, plan);
   const useRange = !req.chapter && (req.start !== undefined || req.end !== undefined);
   const row = await maybeOne<RenderRow>(
     `insert into renders (cut_id, preset, chapter, start_frame, end_frame, doc, created_by, store)
@@ -305,18 +319,18 @@ async function runRender(row: RenderRow): Promise<void> {
   try {
     writeProgress(true);
     const plan = planRender(row.doc, { chapter: row.chapter ?? undefined, start: row.start_frame ?? undefined, end: row.end_frame ?? undefined });
-    const media = await requireMediaReady(row.cut_id, plan.media);
+    const media = await requireMediaReady(row.cut_id, plan.media, plan);
     dir = await scratchDir(`render-${row.id}`);
 
     // the originals the range uses, local (pinned)
-    const table: Record<string, { path: string; kind: string; has_audio: boolean | null }> = {};
+    const table: Record<string, { path: string; kind: string; has_audio: boolean | null; name: string }> = {};
     progress = { step: 1, steps: 2, label: "Fetching media", done: 0, total: media.length, unit: "files" };
     writeProgress(true);
     for (const m of media) {
       if (controller.signal.aborted) throw new CliError("cancelled", { cancelled: true });
       const f = await localObject(m.original_key ?? mediaKeys.original(m.cut_id, m.id), Number(m.size));
       pins.push(f);
-      table[m.id] = { path: f.path, kind: m.kind, has_audio: m.has_audio };
+      table[m.id] = { path: f.path, kind: m.kind, has_audio: m.has_audio, name: m.name };
       progress = { ...progress, done: progress.done + 1 };
       writeProgress();
     }
@@ -364,9 +378,9 @@ async function runRender(row: RenderRow): Promise<void> {
     progress = { ...progress, done: put.size, total: put.size };
     const ok = await maybeOne<{ id: string }>(
       `update renders set status = 'ready', storage_key = $2, manifest_key = $3, manifest = $4, size = $5, duration_frames = $6,
-              fps = $7, width = $8, height = $9, progress = $10, finished_at = now(), updated_at = now(), owner = null, pid = null
+              fps = $7, width = $8, height = $9, progress = $10, audio_levels = $12, finished_at = now(), updated_at = now(), owner = null, pid = null
         where id = $1 and owner = $11 returning id`,
-      [row.id, mp4Key, manifest ? manifestKey : null, manifest ? JSON.stringify(manifest) : null, put.size, res.frames, res.fps, res.width, res.height, JSON.stringify(progress), WORKER_ID],
+      [row.id, mp4Key, manifest ? manifestKey : null, manifest ? JSON.stringify(manifest) : null, put.size, res.frames, res.fps, res.width, res.height, JSON.stringify(progress), WORKER_ID, res.audio_levels ? JSON.stringify(res.audio_levels) : null],
     );
     if (!ok) {
       // the row went away (the cut was deleted)

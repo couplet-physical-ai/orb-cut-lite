@@ -176,6 +176,39 @@ class CliRender(unittest.TestCase):
         self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
         self.assertIn("not both", lines[-1]["message"])
 
+    def test_partial_export_needs_only_the_media_inside_its_range(self):
+        """cut-lite (FIXES item 1): a chapter / range export is given only the media of the clips inside its
+        range (the server fetches no more); every other clip still shapes durations and transitions."""
+        src = S.sources()
+        act2 = write_json(self.tmp / "act2.json", {"m_blue": {"path": str(src["blue"]), "name": "blue.mp4"},
+                                                   "m_pal": str(self.tmp / "pal.mp4")})
+        for preset in ("preview", "final"):
+            out = self.tmp / f"act2-{preset}.mp4"
+            rc, lines, err = cli("render", "--doc", self.doc, "--media", act2, "--out", out, "--chapter", "Act 2",
+                                 "--preset", preset)
+            self.assertEqual(rc, 0, (err, lines[-1]))
+            self.assertEqual((lines[-1]["frames"], lines[-1]["range"]), (25, [60, 85]))
+            self.assertEqual(set(lines[-1]["audio_levels"]), {"lufs", "peak_db", "mean_db"})  # the mix, measured
+            fr = S.frames(out)
+            for n in (0, 20, 22, 24):  # timeline 60, 80, 82, 84
+                self.assertTrue(near(px(fr, n), EXPECT[60 + n]), (preset, n, px(fr, n)))
+        out = self.tmp / "tail.mp4"
+        rc, lines, err = cli("render", "--doc", self.doc, "--media", act2, "--out", out, "--start", "55", "--end", "85")
+        self.assertEqual(rc, 0, (err, lines[-1]))
+        self.assertEqual(lines[-1]["range"], [55, 85])
+        fr = S.frames(out)
+        self.assertTrue(near(px(fr, 0), (0x33, 0x66, 0x99)), px(fr, 0))  # 55: the background, nothing drawn
+        self.assertTrue(near(px(fr, 5), PAL[2]), px(fr, 5))
+        # a range that does need missing media: the clips and media are named, with the reason
+        rc, lines, _ = cli("render", "--doc", self.doc, "--media", act2, "--out", self.tmp / "no.mp4", "--start", "25",
+                           "--end", "65")
+        self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
+        msg = lines[-1]["message"]
+        for want in ("in frames 25-65", "m_red", "c1", "m_lime", "c2", "not in the media table"):
+            self.assertIn(want, msg)
+        self.assertNotIn("m_blue", msg)
+        self.assertFalse((self.tmp / "no.mp4").exists())
+
     def test_render_errors(self):
         bad = S.mkdoc(TIMELINE)
         bad["clips"][0]["out"] = 0
@@ -311,6 +344,45 @@ class CliTools(unittest.TestCase):
         junk = self.tmp / "junk.txt"
         junk.write_text("not media")
         rc, lines, _ = cli("probe", junk)
+        self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
+
+    def test_levels(self):
+        """cut-lite (FIXES item 5): integrated LUFS, sample peak and mean dB of a file's audio."""
+        rc, (t,), err = cli("levels", self.src["tone"])
+        self.assertEqual(rc, 0, err)
+        lv = t["audio_levels"]
+        self.assertTrue(t["has_audio"])
+        self.assertAlmostEqual(lv["peak_db"], -18.1, delta=0.5)  # lavfi's sine: amplitude 1/8
+        self.assertAlmostEqual(lv["mean_db"], -21.1, delta=0.5)
+        self.assertTrue(-30 < lv["lufs"] < -15, lv)
+        rc, (s,), _ = cli("levels", self.src["still"])
+        self.assertEqual((rc, s), (0, {"audio_levels": None, "has_audio": False}))
+        silent = self.tmp / "silent.wav"
+        S.ff("-f", "lavfi", "-i", "anullsrc=d=1", str(silent))
+        rc, (q,), _ = cli("levels", silent)
+        self.assertEqual((rc, q["audio_levels"]["lufs"]), (0, None))  # silence has no loudness
+        rc, lines, _ = cli("levels", self.tmp / "missing.wav")
+        self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
+
+    def test_labels(self):
+        """cut-lite (FIXES item 4): the storyboard's label strips, all in one run."""
+        outs = [self.tmp / "lbl" / f"label_{i:03d}.png" for i in range(2)]
+        spec = write_json(self.tmp / "labels.json", {
+            "width": 320, "height": 28, "size": 14, "bg": "#1B1E24", "color": "#E6E8EB",
+            "labels": [{"text": "0:02;15 · “Intro” -> “Body” (crossfade)", "out": str(outs[0])},
+                       {"text": "a label far too long for the strip " * 4, "out": str(outs[1])}]})
+        rc, lines, err = cli("labels", "--spec", spec)
+        self.assertEqual(rc, 0, err)
+        done = lines[-1]
+        self.assertEqual((done["event"], done["labels"], done["width"], done["height"]), ("done", 2, 320, 28))
+        for p in outs:
+            data, w, h = S.frames(p)
+            self.assertEqual((w, h), (320, 28))
+            self.assertTrue(near(px((data, w, h), 0, x=315, y=14), (0x1B, 0x1E, 0x24)))  # the band
+            if done["text"]:  # light text on the left
+                f = data[0]
+                self.assertTrue(any(max(f[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150 for y in range(4, 24) for x in range(6, 60)))
+        rc, lines, _ = cli("labels", "--spec", write_json(self.tmp / "bad.json", {"width": 0, "height": 28, "labels": []}))
         self.assertEqual((rc, lines[-1]["event"]), (1, "error"))
 
     def test_check(self):

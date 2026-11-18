@@ -179,7 +179,7 @@ describe("cuts (v0.1 forms)", () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toMatch(/NAME\s+ROLE\s+LENGTH\s+UPDATED\s+ID/);
     expect(r.stdout).toContain("Launch teaser");
-    expect(r.stdout).toContain("0:03.0");
+    expect(r.stdout).toContain("3.0 s");
     expect(r.stdout).toContain("3 h ago");
     expect(r.stdout).toContain(CUT_ID);
     const j = JSON.parse((await sb.run(["ls", "--json", "--scope", "mine"])).stdout);
@@ -369,7 +369,7 @@ describe("edit", () => {
   it("explains bad batches: invalid op (exit 2 from the server), bad JSON, empty", async () => {
     const r = await sb.run(["edit", CUT_ID, "-"], { stdin: '[{"op":"nope"}]' });
     expect(r.code).toBe(2);
-    expect(r.stderr).toContain("Invalid arguments for cut_edit");
+    expect(r.stderr).toContain("Invalid arguments for `ocl edit`");
     const j = await sb.run(["edit", CUT_ID, "-"], { stdin: "{oops" });
     expect(j.code).toBe(2);
     expect(j.stderr).toContain("not valid JSON");
@@ -514,7 +514,7 @@ describe("export, renders and frames", () => {
 
 /** a minimal RenderOut for overrides */
 function renderLike(base: string) {
-  return { id: RENDER_ID, cut_id: CUT_ID, preset: "preview", status: "queued", done: false, progress: null, chapter: null, start: null, end: null, error: null, size: null, duration_frames: 90, watch_url: `${base}/w/x`, by: { email: "a@b.c", name: "A", picture: null }, created_at: new Date().toISOString(), finished_at: null };
+  return { id: RENDER_ID, cut_id: CUT_ID, preset: "preview", status: "queued", done: false, progress: null, chapter: null, start: null, end: null, error: null, size: null, duration_frames: 90, audio_levels: null, watch_url: `${base}/w/x`, by: { email: "a@b.c", name: "A", picture: null }, created_at: new Date().toISOString(), finished_at: null };
 }
 
 describe("the agent and media", () => {

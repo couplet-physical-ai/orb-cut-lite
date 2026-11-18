@@ -1,7 +1,7 @@
 /**
  * The `renders` table (migrations/0003_media.sql) <-> the API's `Render` (shared/protocol/renders.ts).
  */
-import type { RenderManifest } from "../../shared/model/types";
+import type { AudioLevels, RenderManifest } from "../../shared/model/types";
 import { nameFromEmail } from "../../shared/protocol/common";
 import { renderUrls, type Render, type RenderPreset, type RenderProgress, type RenderStatus } from "../../shared/protocol/renders";
 import { iso, maybeOne, query } from "../db";
@@ -32,6 +32,8 @@ export interface RenderRow {
   fps: number | null;
   width: number | null;
   height: number | null;
+  /** the mix's measured loudness (migrations/0007) */
+  audio_levels: AudioLevels | null;
   store: string;
   owner: string | null;
   pid: number | null;
@@ -48,7 +50,7 @@ export const renderKeys = {
   manifest: (cutId: string, rid: string) => `renders/${cutId}/${rid}.cut.json`,
 };
 
-const COLUMNS = ["id", "cut_id", "preset", "status", "progress", "chapter", "start_frame", "end_frame", "doc_version", "error", "created_by", "created_at", "updated_at", "started_at", "finished_at", "storage_key", "manifest_key", "manifest", "size", "duration_frames", "fps", "width", "height", "store", "owner", "pid", "heartbeat_at", "attempts", "cancel_requested"];
+const COLUMNS = ["id", "cut_id", "preset", "status", "progress", "chapter", "start_frame", "end_frame", "doc_version", "error", "created_by", "created_at", "updated_at", "started_at", "finished_at", "storage_key", "manifest_key", "manifest", "size", "duration_frames", "fps", "width", "height", "audio_levels", "store", "owner", "pid", "heartbeat_at", "attempts", "cancel_requested"];
 /** every column but the doc snapshot (up to 4 MiB each), with the creator's profile */
 const SELECT = `select ${COLUMNS.map((c) => `r.${c}`).join(", ")}, u.name as by_name, u.picture as by_picture from renders r left join users u on u.email = r.created_by`;
 
@@ -74,6 +76,7 @@ export function toRender(r: RenderRow): Render {
     fps: r.fps,
     width: r.width,
     height: r.height,
+    audio_levels: r.audio_levels ?? null,
     content_url: ready ? renderUrls.content(r.id) : null,
     download_url: ready ? renderUrls.download(r.id) : null,
     watch_url: renderUrls.watch(r.id),

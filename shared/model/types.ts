@@ -55,6 +55,20 @@ export interface SolidGenerator {
 /** title and solid are the contract's kinds; other kinds are features registered later */
 export type Generator = TitleGenerator | SolidGenerator | { kind: string; [key: string]: unknown };
 
+/**
+ * Where a visual layer sits and how big it is (cut-lite; optional, absent = today's full-frame
+ * layout). `x`/`y`: where the layer's CENTRE sits, as a fraction of the frame (0..1, default
+ * 0.5/0.5); `scale`: a multiplier of the fitted size (0.05..4, default 1). The layer is the media
+ * fitted by `fit` (contain: the letterboxed picture; cover/fill: the full frame), a solid's full
+ * frame, or a title's text block (with a transform the block is centred at x/y and scaled; `align`
+ * still picks its look). Renderers: shared/model/resolve.ts (preview) and renderer/cutrender.
+ */
+export interface ClipTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
+
 export interface Clip {
   id: string;
   track: string;
@@ -74,6 +88,8 @@ export interface Clip {
   fade_in: number;
   fade_out: number;
   generator: Generator | null;
+  /** position + scale of the layer (cut-lite); absent/null = full frame as before */
+  transform?: ClipTransform | null;
   name?: string;
   color?: string | null;
   ext?: Record<string, unknown>;
@@ -151,12 +167,25 @@ export interface CutMedia {
   width?: number | null;
   height?: number | null;
   has_audio?: boolean | null;
+  /** measured loudness of the media's audio (cut-lite; null: no audio or not measured yet) */
+  audio_levels?: AudioLevels | null;
   source?: MediaSource | Record<string, unknown> | null;
   created_by?: string | null;
   created_at?: string | null;
   content_url?: string | null;
   poster_url?: string | null;
   [k: string]: unknown;
+}
+
+/**
+ * Measured loudness (cut-lite): `lufs` integrated loudness (EBU R128, LUFS), `peak_db` sample
+ * peak in dBFS, `mean_db` mean volume in dB (ffmpeg volumedetect). null = could not be measured
+ * (silence gives lufs null / -inf).
+ */
+export interface AudioLevels {
+  lufs: number | null;
+  peak_db: number | null;
+  mean_db: number | null;
 }
 
 export interface ManifestScene {

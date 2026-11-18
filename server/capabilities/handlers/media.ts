@@ -3,11 +3,14 @@ import { randomUUID } from "node:crypto";
 import * as media from "../../../shared/capabilities/media";
 import { CapabilityError } from "../../../shared/capabilities/errors";
 import { parseTime } from "../../../shared/capabilities/time";
-import type { CreateMediaResponse, Media } from "../../../shared/protocol/media";
+import { MAX_UPLOAD_BYTES, mediaKindOf, type CreateMediaResponse, type Media } from "../../../shared/protocol/media";
 import { commitOps } from "../../agent/edit";
 import { capitalize, durLabel } from "../../agent/format";
 import { query } from "../../db";
+import { levelsLabel } from "../../../shared/model/loudness";
 import { importInline, startUrlImport, waitImport } from "../../media/import";
+import { backfillLevels } from "../../media/levels";
+import { expirePlaceholders, isStreaming, pendingUpload, PLACEHOLDER_GRACE_SECONDS, setPlaceholderExpiry } from "../../media/upload";
 import { publishJob } from "../../media/jobs";
 import { getMediaRow, toMedia, type MediaRow } from "../../media/rows";
 import { services } from "../../services";
@@ -46,6 +49,17 @@ export async function waitMedia(id: string, seconds: number, signal?: AbortSigna
   return row;
 }
 
+/** ready media with sound whose loudness is not measured yet: measure them in the background */
+function kickLevels(rows: readonly { status: string; has_audio?: boolean | null; kind?: string; audio_levels?: unknown }[]): void {
+  if (rows.some((m) => m.status === "ready" && m.has_audio && m.kind !== "image" && (m.audio_levels ?? null) === null)) void backfillLevels();
+}
+
+function levelsNote(m: { has_audio?: boolean | null; kind?: string; status: string; audio_levels?: Parameters<typeof levelsLabel>[0] }): string {
+  if (!m.has_audio || m.kind === "image" || m.status !== "ready") return "";
+  const l = levelsLabel(m.audio_levels);
+  return l ? ` Sound: ${l}.` : " Its loudness is being measured.";
+}
+
 function statusLine(m: { name: string; status: string; error: string | null }): string {
   if (m.status === "ready") return `“${m.name}” is ready.`;
   if (m.status === "failed") return `“${m.name}” failed: ${m.error ?? "unknown error"}.`;
@@ -62,6 +76,28 @@ async function readAll(key: string): Promise<Buffer | null> {
   return Buffer.concat(chunks);
 }
 
+/** media_upload's files: `files`, or the one name/size/mime (exactly one form); bad types / sizes refused before any is declared */
+function uploadFiles(input: { name?: string; size?: number; mime?: string; files?: { name: string; size: number; mime?: string }[] }): { name: string; size: number; mime?: string }[] {
+  const single = input.name !== undefined || input.size !== undefined || input.mime !== undefined;
+  if (input.files && single) throw new CapabilityError("invalid_input", "Give files, or name + size (+ mime), not both.", { details: { errors: [{ path: "files", message: "files or name/size, not both" }] } });
+  if (!input.files) {
+    const missing = [...(input.name === undefined ? ["name"] : []), ...(input.size === undefined ? ["size"] : [])];
+    if (missing.length) throw new CapabilityError("invalid_input", `media_upload needs ${missing.join(" and ")} (or files: [{name, size, mime?}]).`, { details: { errors: missing.map((p) => ({ path: p, message: "required" })) } });
+  }
+  const files = input.files ?? [{ name: input.name!, size: input.size!, ...(input.mime ? { mime: input.mime } : {}) }];
+  const errors: { path: string; message: string }[] = [];
+  files.forEach((f, i) => {
+    const at = input.files ? `files[${i}]` : "name";
+    if (!mediaKindOf(f.mime ?? "", f.name)) errors.push({ path: at, message: `“${f.name}” is not a video, audio or image file` });
+    else if (f.size > MAX_UPLOAD_BYTES) errors.push({ path: input.files ? `files[${i}].size` : "size", message: `“${f.name}” is larger than ${MAX_UPLOAD_BYTES / 1024 ** 3} GiB` });
+  });
+  if (errors.length) {
+    const code = errors.every((e) => e.path.endsWith("size")) ? "too_large" : "unsupported_media_type";
+    throw new CapabilityError(code, errors.length === 1 ? `${errors[0].message}.` : `${errors.length} files can't be uploaded: ${errors.map((e) => e.message).join("; ")}. Nothing was declared.`, { details: { errors } });
+  }
+  return files;
+}
+
 function transferClaims(ctx: ServerContext) {
   return { sub: ctx.caller.email.toLowerCase(), ak: ctx.caller.auth === "key" ? (ctx.caller.keyId ?? null) : null };
 }
@@ -69,15 +105,17 @@ function transferClaims(ctx: ServerContext) {
 export const MEDIA_HANDLERS = [
   handler(media.media_list, async (input, _ctx, r) => {
     const cut = needCut(r);
+    await expirePlaceholders(cut.id);
     const m = await mediaContext(cut.id);
     if (!m.mediaKnown) throw new CapabilityError("unavailable", "The media service is not available right now.", { retry_after: 30 });
     const doc = await liveDoc(cut.id);
     const q = input.query?.toLowerCase();
+    kickLevels(m.list as Media[]);
     let rows = (m.list as Media[]).map((x) => mediaOut(x, doc.fps, usedBy(doc, x.id)));
     rows = rows.filter((x) => (!input.kind || x.kind === input.kind) && (!input.status || x.status === input.status) && (!q || x.name.toLowerCase().includes(q)) && (!input.unused || x.used_by.length === 0));
     const page = pageOf(rows, input.cursor, input.limit ?? 100);
     const text = page.items
-      .map((x) => `${x.id}  “${x.name}”  ${x.kind}${x.cut_frames != null ? `  ${durLabel(x.cut_frames, doc.fps)}` : ""}${x.width ? `  ${x.width}×${x.height}` : ""}  ${x.status}${x.used_by.length ? `  used by ${x.used_by.length} clip${x.used_by.length === 1 ? "" : "s"}` : ""}`)
+      .map((x) => `${x.id}  “${x.name}”  ${x.kind}${x.cut_frames != null ? `  ${durLabel(x.cut_frames, doc.fps)}` : ""}${x.width ? `  ${x.width}×${x.height}` : ""}${x.audio_levels ? `  ${levelsLabel(x.audio_levels)}` : ""}  ${x.status}${x.used_by.length ? `  used by ${x.used_by.length} clip${x.used_by.length === 1 ? "" : "s"}` : ""}`)
       .join("\n");
     return { data: { media: page.items, next_cursor: page.next }, message: rows.length ? `${rows.length} media item${rows.length === 1 ? "" : "s"} in “${cut.name}”${page.next ? ` (showing ${page.items.length}; more: cursor ${page.next})` : ""}.` : `No media${q || input.kind || input.status || input.unused ? " matching that" : ""} in “${cut.name}”.`, ...(text ? { text } : {}) };
   }),
@@ -86,21 +124,37 @@ export const MEDIA_HANDLERS = [
     let row = needMedia(r);
     if (input.wait_seconds) row = (await waitMedia(row.id, input.wait_seconds, ctx.signal)) ?? row;
     const out = await mediaFor(row);
+    kickLevels([out]);
     const images = [];
     if (input.poster && row.poster_key) {
       const buf = await readAll(row.poster_key);
       if (buf) images.push({ mimeType: "image/jpeg" as const, data: buf.toString("base64") });
     }
     const done = SETTLED.has(row.status);
-    return { data: { media: out, done }, message: `${statusLine(row)}${input.poster && !images.length ? " (no poster yet)" : ""}`, ...(images.length ? { images } : {}) };
+    return { data: { media: out, done }, message: `${statusLine(row)}${levelsNote(out)}${input.poster && !images.length ? " (no poster yet)" : ""}`, ...(images.length ? { images } : {}) };
   }),
 
   handler(media.media_upload, async (input, ctx, r) => {
     const cut = needCut(r);
-    const res = await ctx.rest<CreateMediaResponse>("POST", `/api/cuts/${cut.id}/media`, { name: input.name, size: input.size, ...(input.mime ? { mime: input.mime } : {}) });
-    const m = res.media;
-    const upload = await mintTransfer({ m: "PUT", o: "media", id: m.id, part: "original", c: cut.id, ...transferClaims(ctx), n: input.size, ct: m.mime }, TRANSFER_TTL.upload, ctx.origin, m.name);
-    return { data: { media: await mediaFor(m), upload }, message: `Declared “${m.name}” (${input.size} bytes) in “${cut.name}”: PUT its bytes to the signed URL within ${Math.round(TRANSFER_TTL.upload / 60)} min (content-type ${m.mime}), then media_get with wait_seconds.` };
+    const files = uploadFiles(input);
+    // expired placeholders of this cut go first (they never make a name ambiguous)
+    await expirePlaceholders(cut.id);
+    const uploads: { media: Awaited<ReturnType<typeof mediaFor>>; upload: Awaited<ReturnType<typeof mintTransfer>>; reused: boolean }[] = [];
+    const lines: string[] = [];
+    for (const f of files) {
+      // the same name + size declared by the same person, bytes not sent yet: that one, with a fresh URL
+      const pending = await pendingUpload(cut.id, ctx.caller.email, f.name, f.size);
+      const busy = pending ? isStreaming(pending.id) : false;
+      const m: MediaRow | Media = pending ?? (await ctx.rest<CreateMediaResponse>("POST", `/api/cuts/${cut.id}/media`, { name: f.name, size: f.size, ...(f.mime ? { mime: f.mime } : {}) })).media;
+      await setPlaceholderExpiry(m.id, TRANSFER_TTL.upload);
+      const upload = await mintTransfer({ m: "PUT", o: "media", id: m.id, part: "original", c: cut.id, ...transferClaims(ctx), n: f.size, ct: m.mime }, TRANSFER_TTL.upload, ctx.origin, m.name);
+      uploads.push({ media: await mediaFor(m), upload, reused: !!pending });
+      const head = pending ? `“${m.name}” (${m.id}) was already declared by you and is still waiting for its bytes: here is a fresh URL for it (no second copy)${busy ? "; its bytes are arriving right now, so a second PUT is refused until that one ends" : ""}` : `Declared “${m.name}” (${m.id}, ${f.size} bytes)`;
+      lines.push(`${head}. PUT its bytes within ${Math.round(TRANSFER_TTL.upload / 60)} min (content-type ${m.mime}).`);
+    }
+    const tail = ` Then media_get with wait_seconds. Placeholders that never get their bytes are removed ${Math.round((TRANSFER_TTL.upload + PLACEHOLDER_GRACE_SECONDS) / 3600)} h after the last declare.`;
+    const message = files.length === 1 ? `${lines[0]}${tail}` : `${files.length} uploads declared in “${cut.name}” (${uploads.filter((u) => u.reused).length} reused):\n${lines.map((l, i) => `${i + 1}. ${l}`).join("\n")}\n${tail.trim()}`;
+    return { data: { media: uploads[0].media, upload: uploads[0].upload, reused: uploads[0].reused, uploads }, message };
   }),
 
   handler(media.media_import, async (input, ctx, r) => {

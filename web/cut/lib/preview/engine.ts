@@ -25,6 +25,7 @@
  *   while paused, and for a clip that is playing from the stream only once it's off screen.
  */
 import { buildIndex, opaqueBackground, resolveFrame, upcoming, type Draw, type FrameResolution, type ResolveIndex } from "../../../../shared/model/resolve";
+import type { ClipTransform } from "../../../../shared/model/types";
 import { sequenceDuration } from "../../../../shared/model/doc";
 import type { CutDoc, CutMedia, Generator } from "../../../../shared/model/types";
 import type { MediaStatus } from "../readiness";
@@ -457,7 +458,11 @@ export class PreviewEngine {
         st.zIndex = String(1 + i);
         st.mixBlendMode = d.blend === "add" ? "plus-lighter" : "normal";
         if (s.kind === "video" || s.kind === "image") (s.el as HTMLVideoElement).style.objectFit = d.fit === "cover" ? "cover" : d.fit === "fill" ? "fill" : "contain";
-        if (s.kind === "generator") this.drawGenerator(s, d.generator);
+        // cut-lite: the clip's transform (elements are pooled: set or cleared on every draw). A title
+        // places itself (generators.ts); slates stay full frame.
+        const placed = s.kind === "video" || s.kind === "image" || (s.kind === "generator" && !generatorDef(d.generator?.kind)?.placesItself);
+        st.transform = placed ? layerTransformCss(d.transform, this.doc!.width, this.doc!.height) : "";
+        if (s.kind === "generator") this.drawGenerator(s, d.generator, d.transform);
         if (s.kind === "missing") this.drawMissing(s, d);
         if (s.kind === "pending") this.drawPending(s);
         if (s.media && s.kind === "video") this.drive(s, d.sourceTime, d.sourceFrame, d.speed, paused, jump, fps);
@@ -671,18 +676,20 @@ export class PreviewEngine {
     });
   }
 
-  private drawGenerator(s: Slot, g: Generator | null): void {
-    const json = JSON.stringify(g);
-    if (s.gen === json || !this.doc) return;
-    s.gen = json;
+  private drawGenerator(s: Slot, g: Generator | null, transform: ClipTransform | null = null): void {
+    if (!this.doc) return;
     const def = generatorDef(g?.kind);
+    const tf = def?.placesItself ? transform : null;
+    const json = JSON.stringify([g, this.doc.width, this.doc.height, tf]);
+    if (s.gen === json) return;
+    s.gen = json;
     s.el.style.background = "";
     if (!def || !g) {
       s.el.replaceChildren();
       s.el.textContent = "";
       return;
     }
-    def.render(s.el, g, { width: this.doc.width, height: this.doc.height });
+    def.render(s.el, g, { width: this.doc.width, height: this.doc.height, transform: tf });
   }
 
   /** the deleted media's clip name, for the missing slate (the media record is gone) */
@@ -833,4 +840,16 @@ function slateBox(title: string, sub: string, reason: string | null, action: { l
     box.append(b);
   }
   return box;
+}
+
+/**
+ * cut-lite: the CSS transform that puts a full-frame layer element (W x H, its picture fitted by
+ * object-fit and centred) where the renderer puts it: scaled by `scale` about its centre, the centre
+ * moved to (x * W, y * H). "" without a transform (the full frame, as before).
+ */
+export function layerTransformCss(t: ClipTransform | null | undefined, W: number, H: number): string {
+  if (!t) return "";
+  const dx = (t.x - 0.5) * W;
+  const dy = (t.y - 0.5) * H;
+  return `translate(${+dx.toFixed(3)}px, ${+dy.toFixed(3)}px) scale(${t.scale})`;
 }

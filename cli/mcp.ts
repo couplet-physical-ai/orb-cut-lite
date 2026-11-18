@@ -84,7 +84,12 @@ export function resultMessage(r: ToolResult): string {
 /** the error of a failed tool result */
 export function toolError(name: string, r: ToolResult): CliError {
   const sc = r.structuredContent as { error?: Record<string, unknown> } | undefined;
-  if (sc?.error && typeof sc.error === "object") return CliError.fromBody(sc.error as never);
+  if (sc?.error && typeof sc.error === "object") {
+    const e = CliError.fromBody(sc.error as never);
+    e.fromServer = true;
+    e.scope ??= { capability: name };
+    return e;
+  }
   const text = resultText(r).trim();
   const [message, ...rest] = text.split(/\nHint: /);
   const hint = rest.join("\nHint: ").trim();
@@ -96,7 +101,10 @@ export function toolError(name: string, r: ToolResult): CliError {
       : /nothing was written|invalid/.test(lower)
         ? "invalid_edit"
         : "internal";
-  return new CliError(message || `${name} failed.`, { code, ...(hint ? { hint } : {}) });
+  const e = new CliError(message || `${name} failed.`, { code, ...(hint ? { hint } : {}) });
+  e.fromServer = true;
+  e.scope = { capability: name };
+  return e;
 }
 
 let rpcSeq = 0;

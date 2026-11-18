@@ -14,6 +14,8 @@
  *   arrays of objects: JSON (`--style '{"color":"#fff"}'`), and `@file` / `@-` (stdin) work for
  *   every JSON flag and for string fields listed in `cli.files`; an object field's scalar
  *   properties are flags of their own too (`--style-color '#fff'`, `--no-style-bg`);
+ * - `--full` (alias `--wide`) is added to every list command (its input has `cursor`): no cell is
+ *   cut short on a terminal;
  * - `--timeout SECONDS` is added to every command whose input has `wait_seconds` (how long the
  *   CLI's `--wait` keeps asking; exit 8 when it gives up while the job goes on); `--out/-o` and
  *   `--force/-f` to commands that can answer an image without a transfer shape (`poster`);
@@ -131,9 +133,12 @@ function classify(s: JsonSchema): Kind {
 
 const ARG: Record<FlagType, string> = { string: "<text>", boolean: "", number: "<n>", time: "<time>", enum: "<choice>", list: "<value>", json: "<json>" };
 
+/** choices as typed on a command line: `top-right` for `top_right` (both are accepted) */
+const kebabChoices = (choices: readonly string[]) => choices.map((c) => c.replace(/_/g, "-")).join("|");
+
 function argOf(field: string, k: Kind): string {
-  if (k.type === "enum" && k.choices) return `<${k.choices.join("|")}>`;
-  if (k.type === "list" && k.choices) return `<${k.choices.join("|")}>`;
+  // short choice lists inline; long ones (positions) as <choice>, listed in the help text
+  if ((k.type === "enum" || k.type === "list") && k.choices) return kebabChoices(k.choices).length > 32 ? "<choice>" : `<${kebabChoices(k.choices)}>`;
   if (k.type === "time" && k.consts?.length) return `<n|${k.consts.join("|")}>`;
   if (field === "cut") return "<cut>";
   if (k.type === "list" && k.item === "time") return "<time>";
@@ -143,6 +148,28 @@ function argOf(field: string, k: Kind): string {
 /** the input schema as JSON Schema (draft 2020-12), as MCP clients see it */
 export function inputJsonSchema(c: CapabilityDef): JsonSchema {
   return z.toJSONSchema(c.input, { io: "input", unrepresentable: "any" }) as JsonSchema;
+}
+
+/**
+ * Short names the command line adds for some flags, when nothing else on the command has them:
+ * `--x`/`--y` for a clip's transform (`--transform-x`), `--access` for general access.
+ */
+export const CLI_FLAG_ALIASES: Record<string, string[]> = {
+  "transform-x": ["x"],
+  "transform-y": ["y"],
+  "general-access": ["access"],
+};
+
+function addAliases(flags: FlagSpec[]): FlagSpec[] {
+  const taken = new Set(flags.flatMap((f) => [f.name, ...f.aliases]));
+  for (const f of flags) {
+    for (const a of CLI_FLAG_ALIASES[f.name] ?? []) {
+      if (taken.has(a) || a in GLOBAL_FLAGS) continue;
+      f.aliases = [...f.aliases, a];
+      taken.add(a);
+    }
+  }
+  return flags;
 }
 
 function fieldFlags(schema: JsonSchema, shape: Pick<CliShape, "flags" | "files" | "derived">, positionals: Positional[], presets: Record<string, unknown>): FlagSpec[] {
@@ -200,7 +227,7 @@ function fieldFlags(schema: JsonSchema, shape: Pick<CliShape, "flags" | "files" 
       });
     }
   }
-  return out;
+  return addAliases(out);
 }
 
 function localFlags(shape: CliShape): FlagSpec[] {
@@ -231,6 +258,19 @@ export const TIMEOUT_FLAG: FlagSpec = {
   fromFile: false,
 };
 
+/** `--full` for list commands (their input is paged): long cells are never cut on a terminal */
+export const FULL_FLAG: FlagSpec = {
+  name: "full",
+  field: null,
+  type: "boolean",
+  aliases: ["wide"],
+  required: false,
+  help: "print every cell in full on a terminal (summaries, prompts, messages); pipes and agents always get it all",
+  arg: "",
+  hidden: false,
+  fromFile: false,
+};
+
 /** `--out` / `--force` for commands that can answer an image without a `transfer` (media_get --poster) */
 export const OUT_FLAGS: FlagSpec[] = [
   { name: "out", field: null, type: "string", short: "o", aliases: [], required: false, help: "where to save the image (default: a name in the current directory; - writes to stdout)", arg: "<file>", hidden: false, fromFile: false },
@@ -255,6 +295,7 @@ export function commandSpecs(c: CapabilityDef): CommandSpec[] {
     const presets = shape.presets ?? {};
     const flags = [...fieldFlags(schema, shape, positionals, presets), ...localFlags(shape)];
     if (canWait && !flags.some((f) => f.name === TIMEOUT_FLAG.name)) flags.push({ ...TIMEOUT_FLAG });
+    if (schema.properties && "cursor" in schema.properties && !flags.some((f) => f.name === FULL_FLAG.name)) flags.push({ ...FULL_FLAG, aliases: [...FULL_FLAG.aliases] });
     if (schema.properties && "poster" in schema.properties) for (const o of OUT_FLAGS) if (!flags.some((f) => f.name === o.name || f.short === o.short)) flags.push({ ...o });
     return {
       capability: c.name,
@@ -292,17 +333,38 @@ export interface OpCommandSpec {
  * The CLI's `ocl edit <op> --help` and the CLI reference show them; every op has at least one.
  */
 export const OP_CLI_EXAMPLES: Record<string, string[]> = {
-  "add-clip": ["ocl edit add-clip intro.mp4 --at 0 --duration 8s", "ocl edit add-clip ./logo.png --at 2s --duration 3s --track V2", "ocl edit add-clip --solid '#14161B' --at end --duration 2s"],
-  title: ['ocl edit title "Hello" --at 0.5s --duration 2s', 'ocl edit title "Ada Lovelace" --subtitle "Engineering" --preset lower-third --at 4s', 'ocl edit title "Chapter one" --style-size 96 --style-color "#FFD000" --backing'],
+  "add-clip": [
+    "ocl edit add-clip intro.mp4 --at 0 --duration 8s",
+    "ocl edit add-clip ./logo.png --position top-right --scale 0.15 --at 2s --duration 3s --track V2",
+    "ocl edit add-clip music.wav --track A1 --at 0 --end end --target-lufs -16",
+    "ocl edit add-clip --solid '#14161B' --at end --duration 2s",
+  ],
+  title: [
+    'ocl edit title "Hello" --at 0.5s --duration 2s',
+    'ocl edit title "Ada Lovelace" --subtitle "Engineering" --preset lower-third --at 4s',
+    'ocl edit title "Week one" --position top-left --scale 0.6 --at 0 --duration 3s',
+    'ocl edit title "Chapter one" --style-size 96 --style-color "#FFD000" --backing --placement overwrite',
+  ],
   trim: ["ocl edit trim Intro --duration 8s --ripple", "ocl edit trim c_ab12 --edge start --by -0.5s", "ocl edit trim V1@0:12 --out 10s"],
   move: ["ocl edit move Intro --at 4s", "ocl edit move c_ab12 c_cd34 --by +1s --track V2", "ocl edit move Logo --track-shift 1"],
   split: ["ocl edit split 4s", "ocl edit split 0:02;15 Intro"],
   delete: ["ocl edit delete c_ab12 --ripple", "ocl edit delete V1@0:12"],
   "delete-range": ["ocl edit delete-range 10s 12s --ripple"],
-  "set-clip": ["ocl edit set-clip Intro --fade-in 0.5s --fade-out 0.5s --volume 0.8", "ocl edit set-clip c_title1 --text 'New text' --align top --style-size 48", "ocl edit set-clip c_title1 --no-style-bg", "ocl edit set-clip Intro --speed 2 --no-ripple"],
+  "set-clip": [
+    "ocl edit set-clip Intro --fade-in 0.5s --fade-out 0.5s --volume 0.8",
+    "ocl edit set-clip Logo --x 0.85 --y 0.15 --scale 0.2",
+    "ocl edit set-clip Logo --position bottom-right --margin 0.06",
+    "ocl edit set-clip Logo --no-transform",
+    "ocl edit set-clip music.wav --target-lufs -16",
+    "ocl edit set-clip Intro --gain-db -6",
+    "ocl edit set-clip Intro --media intro-v2.mp4",
+    "ocl edit set-clip c_title1 --text 'New text' --align top --style-size 48",
+    "ocl edit set-clip c_title1 --no-style-bg",
+    "ocl edit set-clip Intro --speed 2 --no-ripple",
+  ],
   duplicate: ["ocl edit duplicate Intro", "ocl edit duplicate c_ab12 --at 10s --track V2"],
   roll: ["ocl edit roll c_cd34 --by -6f", "ocl edit roll V1#2 --to 4s"],
-  transition: ["ocl edit transition c_cd34 --kind crossfade --duration 0.5s", "ocl edit transition --after Intro --kind dip-black"],
+  transition: ["ocl edit transition c_cd34 --kind crossfade --duration 0.5s", "ocl edit transition c_cd34 --kind crossfade --duration 0.5s --mode extend", "ocl edit transition --after Intro --kind dip-black --mode overlap"],
   "remove-transition": ["ocl edit remove-transition c_cd34"],
   "add-track": ["ocl edit add-track overlay --name Logos", "ocl edit add-track audio"],
   "set-track": ["ocl edit set-track A1 --muted", "ocl edit set-track V2 --name B-roll --locked"],
@@ -330,7 +392,7 @@ export const OP_CLI_EXAMPLES: Record<string, string[]> = {
   append: ["ocl edit append outro.mp4", "ocl edit append ./outro.mp4 --track V1"],
   blade: ["ocl edit blade 4s"],
   nudge: ["ocl edit nudge Intro --by -1f", "ocl edit nudge c_ab12 c_cd34 --by +2f"],
-  crossfade: ["ocl edit crossfade c_cd34 --duration 0.5s"],
+  crossfade: ["ocl edit crossfade c_cd34 --duration 0.5s", "ocl edit crossfade c_cd34 --duration 0.5s --mode extend"],
   "dip-black": ["ocl edit dip-black c_cd34 --duration 1s"],
 };
 

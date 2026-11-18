@@ -13,7 +13,7 @@
  * what they CAN see; several matches are `ambiguous_ref` with `details.candidates`. Role checks come
  * after (`gate`).
  */
-import { nearest } from "../../shared/capabilities/resolve";
+import { didYouMean, nearest, type Suggestion } from "../../shared/capabilities/resolve";
 import { CapabilityError } from "../../shared/capabilities/errors";
 import type { MinRole } from "../../shared/capabilities/types";
 import type { Role } from "../../shared/protocol/cuts";
@@ -47,12 +47,27 @@ async function openableCuts(email: string, limit = 2000): Promise<{ id: string; 
 }
 
 function ambiguous(kind: string, ref: string, list: { id: string; label: string }[]): CapabilityError {
-  return new CapabilityError("ambiguous_ref", `${list.length} ${kind}s match “${ref}”.`, { hint: `Use one of the ids: ${list.slice(0, 8).map((c) => `${c.id} (${c.label})`).join(", ")}.`, details: { kind, ref, candidates: list.slice(0, 20) } });
+  const shown = list.slice(0, 8);
+  return new CapabilityError("ambiguous_ref", `${list.length} ${kind}s match “${ref}”: ${shown.map((c) => `“${c.label}” (${c.id})`).join(", ")}${list.length > shown.length ? ", …" : ""}. Use the id.`, {
+    hint: "Pass one of the ids (details.candidates).",
+    details: { kind, ref, candidates: list.slice(0, 20) },
+  });
 }
 
-function missing(kind: string, ref: string, names: string[], hint?: string): CapabilityError {
-  const near = nearest(ref, names, 5);
-  return new CapabilityError("not_found", `No ${kind} “${ref}” that you can open.`, { hint: hint ?? (near.length ? `Did you mean ${near.map((n) => `“${n}”`).join(", ")}?` : undefined), details: { kind, ref, nearest: near } });
+/** the named things closest to `ref` as suggestions (names -> their ids, closest first) */
+function suggest(ref: string, items: readonly { id: string; name: string }[], n = 5): Suggestion[] {
+  const near = nearest(ref, items.map((x) => x.name), n);
+  const out: Suggestion[] = [];
+  for (const name of near) for (const x of items) if (x.name === name && out.length < n && !out.some((o) => o.id === x.id)) out.push({ id: x.id, label: `“${x.name}”` });
+  return out;
+}
+
+function missing(kind: string, ref: string, items: readonly { id: string; name: string }[], hint?: string, where = " that you can open"): CapabilityError {
+  const candidates = suggest(ref, items);
+  return new CapabilityError("not_found", `No ${kind} “${ref}”${where}.${didYouMean(candidates)}`, {
+    ...(hint ? { hint } : {}),
+    details: { kind, ref, nearest: candidates.map((c) => c.label.replace(/^“|”$/g, "")), ...(candidates.length ? { candidates } : {}) },
+  });
 }
 
 /** a cut ref -> the cut and the caller's role (not_found / ambiguous_ref) */
@@ -70,7 +85,7 @@ export async function resolveCut(ref: string, email: string): Promise<ResolvedCu
   let hits = cuts.filter((c) => c.name.trim().toLowerCase() === lower);
   if (!hits.length && PREFIX.test(raw)) hits = cuts.filter((c) => c.id.startsWith(lower));
   if (hits.length > 1) throw ambiguous("cut", raw, hits.map((c) => ({ id: c.id, label: c.name })));
-  if (!hits.length) throw missing("cut", raw, cuts.map((c) => c.name), undefined);
+  if (!hits.length) throw missing("cut", raw, cuts, "cut_list lists the cuts you can open.");
   const a = await cutAccess(hits[0].id, email);
   if (!a) throw missing("cut", raw, []);
   return { row: a.cut, id: a.cut.id, name: a.cut.name, role: a.role };
@@ -106,13 +121,18 @@ export async function resolveMedia(ref: string, email: string, cut: ResolvedCut 
     }
     throw new CapabilityError("invalid_input", `media “${raw}” is a name: say which cut it is in.`, { hint: 'Pass "cut" too, or use the media id (media_list lists them).', details: { errors: [{ path: "cut", message: "needed when media is a name" }] } });
   }
-  const rows = await query<{ id: string; name: string }>(`select id, name from media where cut_id = $1 order by name, id`, [cut.id]);
+  const rows = await query<{ id: string; name: string; status: string }>(`select id, name, status from media where cut_id = $1 order by name, id`, [cut.id]);
   const lower = raw.toLowerCase();
   let hits = rows.filter((r) => r.name.toLowerCase() === lower);
   if (!hits.length) hits = rows.filter((r) => stripExt(r.name).toLowerCase() === stripExt(raw).toLowerCase());
   if (!hits.length && PREFIX.test(raw)) hits = rows.filter((r) => r.id.startsWith(lower));
+  // a name never becomes ambiguous through upload placeholders (declared, bytes never sent): the uploaded one wins
+  if (hits.length > 1) {
+    const real = hits.filter((r) => r.status !== "uploading");
+    if (real.length === 1) hits = real;
+  }
   if (hits.length > 1) throw ambiguous("media", raw, hits.map((r) => ({ id: r.id, label: r.name })));
-  if (!hits.length) throw new CapabilityError("not_found", `No media “${raw}” in “${cut.name}”.`, { hint: "media_list lists the cut's media.", details: { kind: "media", ref: raw, nearest: nearest(raw, rows.map((r) => r.name), 5) } });
+  if (!hits.length) throw missing("media", raw, rows, "media_list lists the cut's media.", ` in “${cut.name}”`);
   return { media: (await getMediaRow(hits[0].id))!, cut };
 }
 

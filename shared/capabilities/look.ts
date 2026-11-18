@@ -24,7 +24,7 @@ export const cut_frame = capability({
   title: "See a frame",
   summary: "See one frame of the timeline as an image (what the export shows at that time)",
   description: [
-    "Render one composited frame of the cut's live timeline (every visible track, titles, fades and transitions, exactly as an export draws it) and return it as an image. Read-only. Use it to check an edit; for an overview use cut_storyboard; for a source file's frame, media_frame.",
+    "One composited frame of the live timeline as an image, exactly as an export draws it (tracks, titles, transform, fades, transitions). Check edits with it; overview: cut_storyboard; a source file: media_frame.",
     "",
     'Example: `{"cut": "Launch teaser", "at": "0:02;15", "width": 960}`.',
   ].join("\n"),
@@ -53,7 +53,7 @@ export const cut_storyboard = capability({
   title: "See a storyboard",
   summary: "See many frames of the timeline at once: one image with a labelled grid of frames (evenly spaced, at given times, or one per clip / scene / chapter / marker)",
   description: [
-    `One image with a grid of composited timeline frames, each labelled with its timecode and what is there (clip, scene). Pick the frames with ONE of: \`count\` (evenly spaced over the cut or over from/to; default ${STORYBOARD_LIMITS.defaultCount}), \`at\` (explicit times), or \`per\` (one per clip of a track, scene, chapter or marker, at its middle or start). At most ${STORYBOARD_LIMITS.maxCells} frames. Frames whose media is still processing come back as labelled placeholders (cells[].error). Read-only. The cheapest way for an agent to SEE a whole edit.`,
+    `The cheapest way to SEE a whole edit: one image, a grid of composited frames, each labelled in a strip BELOW it (time and clip or scene; in a transition "“A” -> “B” (crossfade)"); \`cells[].layers\` lists every layer in each frame, top first. Frames: ONE of \`count\` (evenly spaced; default ${STORYBOARD_LIMITS.defaultCount}), \`at\` (times) or \`per\` (one per clip, scene, chapter or marker); at most ${STORYBOARD_LIMITS.maxCells}. Media still processing gives a labelled placeholder (cells[].error).`,
     "",
     'Example: `{"cut": "Launch teaser", "per": "scene"}`, or `{"cut": "Launch teaser", "count": 16, "from": "0s", "to": "30s", "columns": 4}`.',
   ].join("\n"),
@@ -68,7 +68,7 @@ export const cut_storyboard = capability({
     to: Time.optional().describe("only this part of the cut: end, exclusive (default the end)"),
     columns: z.number().int().min(1).max(12).optional().describe("grid columns (default: about square, wider for portrait cuts)"),
     cell_width: z.number().int().min(STORYBOARD_LIMITS.cellWidth.min).max(STORYBOARD_LIMITS.cellWidth.max).optional().describe(`each frame's width in px (default ${STORYBOARD_LIMITS.cellWidth.default})`),
-    labels: z.boolean().optional().describe("draw the timecode and clip/scene name on each frame (default true)"),
+    labels: z.boolean().optional().describe("draw each frame's label in a strip below it (default true)"),
     format: z.enum(["jpeg", "png"]).optional().describe("jpeg (default) or png"),
   }),
   output: z.looseObject({
@@ -84,7 +84,20 @@ export const cut_storyboard = capability({
         frame: z.number().int(),
         tc: z.string(),
         label: z.string(),
-        clips: z.array(z.string()).describe("clips visible there"),
+        clips: z.array(z.string()).describe("clips visible there, bottom to top"),
+        layers: z
+          .array(
+            z.object({
+              clip: z.string(),
+              name: z.string().nullable(),
+              track: z.string(),
+              track_name: z.string(),
+              kind: z.enum(["video", "image", "title", "solid", "missing"]),
+              transition: z.object({ kind: z.enum(["crossfade", "dip_black"]), role: z.enum(["outgoing", "incoming"]) }).nullable(),
+            }),
+          )
+          .optional()
+          .describe("every layer drawn there, top first"),
         scene: z.string().nullable(),
         error: z.string().nullable().describe("why the cell is a placeholder (media processing, timed out)"),
       }),
@@ -114,7 +127,7 @@ export const cut_presence = capability({
   title: "Who is in the cut",
   summary: "See who has the cut open right now: their playheads and selections (people and agent runs)",
   description:
-    'Everyone in the cut right now: people (with their playhead as frames and "0:02;15", what they have selected, whether they are playing) and running agents. `me: true` marks your own browser session: its playhead and selection are what "playhead" and "@selection" mean in cut_edit. Read-only.\n\nExample: `{"cut": "Launch teaser"}` -> "Ada is at 0:12;04 with “Intro” selected; the Orb Agent is at 0:30".',
+    'Everyone in the cut now: people (playhead, selection, playing) and running agents. `me: true` marks your browser session: its playhead and selection are what cut_edit means by "playhead" and "@selection".\n\nExample: `{"cut": "Launch teaser"}` -> "Ada is at 0:12;04 with “Intro” selected; the Orb Agent is at 0:30".',
   input: z.strictObject({ cut }),
   output: z.looseObject({ people: z.array(PresenceOut) }),
   annotations: READ,

@@ -19,20 +19,23 @@ export const MEDIA_REF_HELP = "a media item: its id (UUID), a unique id prefix (
 
 const ref = (help: string) => z.string().trim().min(1).max(300).describe(help);
 
-export const CutRef = ref(`Which cut: ${CUT_REF_HELP}. Required by every cut tool (the CLI takes it from \`ocl use\` / OCL_CUT when left out).`);
-export const ClipRef = ref(`Which clip: ${CLIP_REF_HELP}.`);
-export const ClipRefs = z.array(ClipRef).min(1).max(200).describe(`Clips: each is ${CLIP_REF_HELP}.`);
-export const TrackRef = ref(`Which track: ${TRACK_REF_HELP}.`);
-export const SceneRef = ref(`Which scene: ${SCENE_REF_HELP}.`);
-export const ChapterRef = ref(`Which chapter: ${CHAPTER_REF_HELP}.`);
-export const MarkerRef = ref(`Which marker: ${MARKER_REF_HELP}.`);
-export const MediaRef = ref(`Which media: ${MEDIA_REF_HELP}. A name needs \`cut\` too; an id does not.`);
-export const RenderRef = ref("Which render: its id (UUID) or a unique id prefix (8+ characters), from render_create / render_list.");
-export const RunRef = ref("Which agent run: its id (UUID) or a unique id prefix (8+ characters), from agent_ask / agent_run_list.");
-export const BatchRef = ref('Which edit batch: its batch_id (from cut_edit, cut_doc_put, cut_undo or cut_activity), or "last" (your newest batch on this cut that is not undone yet).');
-export const VersionRef = z
-  .union([z.number().int().min(1), z.literal("latest")])
-  .describe('Which version: its number n (from version_list), or "latest".');
+/*
+ * The schema descriptions are SHORT (tools/list is sent to every MCP host on every connect): the
+ * full ref syntax (the *_REF_HELP texts above) is stated once, in REFS_AND_TIMES (time.ts), which
+ * cut_edit's description, the docs and the hints carry.
+ */
+export const CutRef = ref("The cut: id, URL or name.");
+export const ClipRef = ref('Which clip: id ("c_…"), name, title text, media name, "V1@2s", "V1#3" or "@selection".');
+export const ClipRefs = z.array(ClipRef).min(1).max(200).describe('Clips: each an id, name or clip ref ("V1@2s", "V1#3", "@selection").');
+export const TrackRef = ref('Which track: id, name ("V1", "Titles", "A1") or "#n".');
+export const SceneRef = ref('Which scene: id, name, "#n", "@<time>" or "@selection".');
+export const ChapterRef = ref('Which chapter: id, name, "#n", "@<time>" or "@selection".');
+export const MarkerRef = ref('Which marker: id, name, "#n" or "@<time>".');
+export const MediaRef = ref("Which media: id, id prefix or file name (a name needs `cut`).");
+export const RenderRef = ref("Which render: id or id prefix (render_list).");
+export const RunRef = ref("Which agent run: id or id prefix (agent_run_list).");
+export const BatchRef = ref('Which edit batch: its batch_id, "last" (your newest edit not undone) or "redo" (your newest undo).');
+export const VersionRef = z.union([z.number().int().min(1), z.literal("latest")]).describe('Which version: its number n (version_list) or "latest".');
 export const Email = z.string().trim().toLowerCase().email().max(254).describe("an email address at an allowed domain (exowatt.com)");
 
 /** the ref patterns, for resolvers and docs */

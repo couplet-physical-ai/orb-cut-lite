@@ -18,7 +18,17 @@ export const MEDIA_LIMITS = {
   importMaxRedirects: 5,
   uploadUrlSeconds: 3600,
   downloadUrlSeconds: 900,
+  /** an MCP/CLI upload placeholder without bytes is removed this long after its upload URL expires */
+  placeholderGraceSeconds: 3600,
+  /** media_upload `files` */
+  maxFilesPerUpload: 50,
 } as const;
+
+const UploadFile = z.strictObject({
+  name: z.string().trim().min(1).max(255).describe("the file name with its extension"),
+  size: z.number().int().min(1).max(MAX_UPLOAD_BYTES).describe("its size in bytes"),
+  mime: z.string().trim().max(200).optional().describe("its content type; default from the extension"),
+});
 
 const cutForName = cut.optional().describe("the cut (needed when `media` is a name rather than an id)");
 
@@ -28,7 +38,7 @@ export const media_list = capability({
   title: "List a cut's media",
   summary: "List a cut's media bin: files with their kind, length, size, status and the clips that use them",
   description:
-    "The cut's media bin by name: id, file name, kind (video, audio, image), status (uploading, processing, ready, failed), length (seconds, frames at the media's fps and at the cut's fps), size, picture size, audio, and which clips use it. Read-only; paged; filter by kind, status or name.\n\nExample: `{\"cut\": \"Launch teaser\", \"kind\": \"video\"}`.",
+    "The cut's media bin by name: id, file name, kind (video, audio, image), status (uploading, processing, ready, failed), length (seconds, frames at the media's fps and at the cut's fps), size, picture size, audio, and which clips use it. Paged; filter by kind, status or name.\n\nExample: `{\"cut\": \"Launch teaser\", \"kind\": \"video\"}`.",
   input: z.strictObject({
     cut,
     kind: z.enum(["video", "audio", "image"]).optional().describe("only this kind"),
@@ -55,11 +65,11 @@ export const media_get = capability({
   title: "Get one media item",
   summary: "Get one media item's details; optionally wait until it is processed",
   description:
-    "One media item: status, error, length, size, fps, picture size, audio, proxy state, the clips using it. `wait_seconds` waits until it is ready or failed (the usual step after an upload or import). `poster: true` adds its poster frame as an image. Read-only.\n\nExample: `{\"media\": \"8e2f…\", \"wait_seconds\": 120}`.",
+    "One media item: status, error, length, size, fps, picture size, audio and its measured loudness (`audio_levels`: integrated LUFS, peak dBFS, mean dB; add_clip `target_lufs` uses it), proxy state, the clips using it. `wait_seconds` waits until it is ready or failed (the usual step after an upload or import). `poster: true` adds its poster frame as an image.\n\nExample: `{\"media\": \"8e2f…\", \"wait_seconds\": 120}`.",
   input: z.strictObject({
     media: MediaRef,
     cut: cutForName,
-    wait_seconds: waitSeconds(120, "it to be ready or failed"),
+    wait_seconds: waitSeconds(120, "ready or failed"),
     poster: z.boolean().optional().describe("also return its poster frame as an image (default false)"),
   }),
   output: z.looseObject({ media: MediaOut, done: z.boolean().describe("ready or failed") }),
@@ -77,18 +87,24 @@ export const media_upload = capability({
   title: "Upload a file",
   summary: "Start an upload into a cut's bin: get a signed URL to PUT the file's bytes to (no auth header needed)",
   description: [
-    `Declare a file (name, size, type) and get a short-lived signed URL to PUT its raw bytes to: no Authorization header, one object, valid ${MEDIA_LIMITS.uploadUrlSeconds / 60} min, at most the declared size (up to ${MAX_UPLOAD_BYTES / 1024 ** 3} GiB). The result has a ready \`curl\` command. Then the server processes it (probe, poster, waveform, proxy): media_get with wait_seconds waits for \`ready\`. A file already in the cut (same bytes) is not stored twice: the PUT answers the existing media. Editor role. For small files an agent can also send the bytes inline (media_import data), or have the server fetch a URL (media_import url). The CLI does all of it: \`ocl upload FILE…\`.`,
+    `Declare a file (name, size, mime) or several (\`files\`: one \`uploads\` entry each) and get a signed URL per file: PUT the raw bytes to it (no Authorization header, ${MEDIA_LIMITS.uploadUrlSeconds / 60} min, up to ${MAX_UPLOAD_BYTES / 1024 ** 3} GiB) or run its \`curl\`; then media_get with wait_seconds until \`ready\`. Declaring the same name + size again answers the pending item (\`reused: true\`); placeholders without bytes go after ${(MEDIA_LIMITS.uploadUrlSeconds + MEDIA_LIMITS.placeholderGraceSeconds) / 3600} h. Bytes already in the cut: the PUT answers that media. Editor role.`,
     "",
-    'Example: `{"cut": "Launch teaser", "name": "intro.mp4", "size": 48213302, "mime": "video/mp4"}` -> `curl -fT intro.mp4 -H "content-type: video/mp4" "https://…/transfer/upload/…"`.',
+    'Example: `{"cut": "Launch teaser", "name": "intro.mp4", "size": 48213302}` -> `curl -fT intro.mp4 -H "content-type: video/mp4" "https://…/transfer/upload/…"`.',
   ].join("\n"),
   input: z.strictObject({
     cut,
-    name: z.string().trim().min(1).max(255).describe("the file name, with its extension (\"intro.mp4\")"),
-    size: z.number().int().min(1).max(MAX_UPLOAD_BYTES).describe("the file's size in bytes (the PUT must send exactly this many)"),
+    name: z.string().trim().min(1).max(255).optional().describe("the file name, with its extension (\"intro.mp4\"); or use files"),
+    size: z.number().int().min(1).max(MAX_UPLOAD_BYTES).optional().describe("the file's size in bytes (the PUT must send exactly this many)"),
     mime: z.string().trim().max(200).optional().describe("its content type (\"video/mp4\"); default from the extension. video/*, audio/* and image/* only"),
+    files: z.array(UploadFile).min(1).max(MEDIA_LIMITS.maxFilesPerUpload).optional().describe(`several files at once (instead of name/size/mime), at most ${MEDIA_LIMITS.maxFilesPerUpload}`),
     idempotency_key: idempotencyKey,
   }),
-  output: z.looseObject({ media: MediaOut, upload: TransferOut.describe("PUT the bytes here, with exactly these headers and no Authorization header") }),
+  output: z.looseObject({
+    media: MediaOut.describe("the first file's media"),
+    upload: TransferOut.describe("the first file's upload: PUT the bytes here, with exactly these headers and no Authorization header"),
+    reused: z.boolean().optional().describe("the first file was already declared (same name + size, bytes not sent): its pending media"),
+    uploads: z.array(z.looseObject({ media: MediaOut, upload: TransferOut, reused: z.boolean() })).optional().describe("one per file, in order"),
+  }),
   annotations: ADD,
   role: "editor",
   errors: ["too_large", "unsupported_media_type", "insufficient_storage", "busy"],
@@ -100,6 +116,8 @@ export const media_upload = capability({
     positionals: [{ field: "cut", label: "CUT", optional: true }, { field: "files", label: "FILE", variadic: true, local: true }],
     transfer: "upload",
     derived: ["name", "size", "mime"],
+    // `files` (declare several in one call) is the MCP form: the CLI declares each FILE argument itself
+    flags: { files: { hidden: true } },
     local: {
       wait: { type: "boolean", short: "w", help: "wait until each file is processed (ready)" },
       "url-only": { type: "boolean", help: "only print the signed upload URL (needs --name/--size); upload it yourself" },
@@ -118,19 +136,19 @@ export const media_import = capability({
   summary: "Add media to a cut's bin from a public https URL (the server fetches it) or from base64 bytes (small files)",
   description: [
     `Bring a file into the bin without uploading it yourself. Give exactly one of:`,
-    `- \`url\`: a public https URL the server downloads (port 443; private, loopback, link-local and cloud-metadata addresses are refused, every redirect re-checked; at most ${MEDIA_LIMITS.maxImportBytes / 1024 ** 3} GiB and ${MEDIA_LIMITS.importTimeoutMs / 60000} min). It runs in the background: the answer comes at once (status uploading) unless wait_seconds.`,
-    `- \`data\`: the file's bytes as base64 (at most ${MEDIA_LIMITS.maxInlineBytes / 1024 ** 2} MB decoded) with its \`name\`: logos, stills, short sounds an agent made.`,
-    "Then it is processed like an upload. Same bytes already in the cut: the existing media is answered (`deduped: true`). Editor role.",
+    `- \`url\`: a public https URL the server downloads (private and metadata addresses refused; ${MEDIA_LIMITS.maxImportBytes / 1024 ** 3} GiB, ${MEDIA_LIMITS.importTimeoutMs / 60000} min); in the background unless wait_seconds.`,
+    `- \`data\`: base64 bytes with a \`name\`, for small generated files (< ~1 MB; cap ${MEDIA_LIMITS.maxInlineBytes / 1024 ** 2} MB). Prefer media_upload for anything bigger or on disk.`,
+    "Processed like an upload; bytes already in the cut answer that media (`deduped: true`). Editor role.",
     "",
     'Example: `{"cut": "Launch teaser", "url": "https://example.com/b-roll.mp4", "wait_seconds": 120}`, or `{"cut": "Launch teaser", "name": "logo.png", "data": "iVBORw0KGgo…"}`.',
   ].join("\n"),
   input: z.strictObject({
     cut,
     url: z.string().trim().url().max(4000).optional().describe("a public https URL to fetch"),
-    data: z.string().max(Math.ceil((MEDIA_LIMITS.maxInlineBytes * 4) / 3) + 4).optional().describe("the file's bytes, base64 (no data: prefix)"),
+    data: z.string().max(Math.ceil((MEDIA_LIMITS.maxInlineBytes * 4) / 3) + 4).optional().describe("base64 bytes (no data: prefix), small generated files only (< ~1 MB)"),
     name: z.string().trim().min(1).max(255).optional().describe("the file name with extension; required with data; default from the URL"),
     mime: z.string().trim().max(200).optional().describe("its content type; default from the response / the extension"),
-    wait_seconds: waitSeconds(120, "it to be fetched and processed"),
+    wait_seconds: waitSeconds(120, "it to be processed"),
     idempotency_key: idempotencyKey,
   }),
   output: z.looseObject({ media: MediaOut, deduped: z.boolean().describe("the same bytes were already in the cut: this is that media"), done: z.boolean().describe("ready or failed") }),
@@ -156,7 +174,7 @@ export const media_update = capability({
   group: "media",
   title: "Rename media",
   summary: "Rename a media item in the bin",
-  description: "Give a media item a new name (editor role); clips keep using it, open bins update. Names must stay unique in the cut to be usable as refs.\n\nExample: `{\"cut\": \"Launch teaser\", \"media\": \"IMG_2231.MOV\", \"name\": \"drone-wide.mov\"}`.",
+  description: "Rename a media item (editor role); clips keep using it. Names must be unique to work as refs.\n\nExample: `{\"cut\": \"Launch teaser\", \"media\": \"IMG_2231.MOV\", \"name\": \"drone-wide.mov\"}`.",
   input: z.strictObject({ media: MediaRef, cut: cutForName, name: z.string().trim().min(1).max(255).describe("the new name") }),
   output: z.looseObject({ media: MediaOut }),
   annotations: SET,
@@ -188,7 +206,7 @@ export const media_download = capability({
   group: "media",
   title: "Download media",
   summary: "Get a short-lived signed URL to download a media item's original (or its proxy or poster)",
-  description: `A signed GET URL for one media file: the original as uploaded (default), the edit proxy (small, video only) or the poster (JPEG). No Authorization header needed; valid ${MEDIA_LIMITS.downloadUrlSeconds / 60} min; Range requests work. Viewer role. The CLI saves it: \`ocl media download MEDIA -o FILE\`.\n\nExample: \`{"cut": "Launch teaser", "media": "intro.mp4"}\`.`,
+  description: `A signed GET URL (no Authorization; ${MEDIA_LIMITS.downloadUrlSeconds / 60} min; Range works) for a media file: the original (default), the edit proxy or the poster.\n\nExample: \`{"cut": "Launch teaser", "media": "intro.mp4"}\`.`,
   input: z.strictObject({ media: MediaRef, cut: cutForName, part: z.enum(["original", "proxy", "poster"]).optional().describe("which file (default original)") }),
   output: z.looseObject({ download: TransferOut, name: z.string().describe("the file name to save it as"), size: z.number().int().nullable().describe("bytes (the original; null for proxy and poster)"), mime: z.string() }),
   annotations: READ,
@@ -212,7 +230,7 @@ export const media_frame = capability({
   title: "See a media frame",
   summary: "See frames of a source file (not the timeline) as images, at times into the file",
   description:
-    "Frames of one media item at source times (time into the file, e.g. to choose in/out points before add_clip), as images: up to 6 at once. Images return themselves. Video and image media only. Read-only. For the timeline's picture use cut_frame / cut_storyboard.\n\nExample: `{\"cut\": \"Launch teaser\", \"media\": \"drone-wide.mov\", \"at\": [\"0s\", \"5s\", \"10s\"]}`.",
+    "Frames of one media item at source times (time into the file, e.g. to choose in/out points before add_clip), as images: up to 6 at once. Images return themselves. Video and image media only. For the timeline's picture use cut_frame / cut_storyboard.\n\nExample: `{\"cut\": \"Launch teaser\", \"media\": \"drone-wide.mov\", \"at\": [\"0s\", \"5s\", \"10s\"]}`.",
   input: z.strictObject({
     media: MediaRef,
     cut: cutForName,

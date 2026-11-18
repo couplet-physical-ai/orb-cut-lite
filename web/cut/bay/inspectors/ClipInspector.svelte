@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { setClips, setFades, setOpacity, setSpeed, setTransition, setVolume } from "../../../../shared/model";
+  import { Draft, setClips, setFades, setOpacity, setSpeed, setTransition, setVolume } from "../../../../shared/model";
   import { durationLabel, timecode } from "../../../../shared/model/time";
-  import { clipDuration, clipEnd, SPEED_MAX, SPEED_MIN, type Clip, type Fit } from "../../../../shared/model/types";
+  import { clampTransform, layerSize, presetTransform, TRANSFORM_SCALE_MAX, TRANSFORM_SCALE_MIN, type PositionPreset } from "../../../../shared/model/transform";
+  import { clipDuration, clipEnd, SPEED_MAX, SPEED_MIN, type Clip, type ClipTransform, type Fit } from "../../../../shared/model/types";
   import type { BayController } from "../controller.svelte";
   import Num from "./Num.svelte";
   import Row from "./Row.svelte";
@@ -42,6 +43,39 @@
     { id: "fill", label: "Stretch" },
   ];
   const SPEEDS = [0.25, 0.5, 1, 2, 4];
+
+  // cut-lite (FIXES D1): position + scale of the layer. x/y = where its centre sits (a fraction of
+  // the frame, shown as %), scale = a multiple of its fitted size. No transform = full frame.
+  const tfOf = (x: Clip): ClipTransform => clampTransform(x.transform ?? null);
+  const tf = $derived(c ? tfOf(c) : clampTransform(null));
+  const anyTf = $derived(clips.some((x) => x.transform));
+  const PRESETS: { id: PositionPreset; label: string }[] = [
+    { id: "top_left", label: "Top left" },
+    { id: "top", label: "Top" },
+    { id: "top_right", label: "Top right" },
+    { id: "left", label: "Left" },
+    { id: "center", label: "Center" },
+    { id: "right", label: "Right" },
+    { id: "bottom_left", label: "Bottom left" },
+    { id: "bottom", label: "Bottom" },
+    { id: "bottom_right", label: "Bottom right" },
+  ];
+  const sizeOf = (x: Clip) => layerSize(ctl.doc, x, x.media ? ctl.mediaById.get(x.media) : null);
+  const presetFor = (x: Clip, p: PositionPreset) => presetTransform(p, { doc: ctl.doc, size: sizeOf(x), scale: tfOf(x).scale });
+  const near = (a: ClipTransform, b: ClipTransform) => Math.abs(a.x - b.x) < 0.0015 && Math.abs(a.y - b.y) < 0.0015 && Math.abs(a.scale - b.scale) < 0.0015;
+  const activePreset = $derived(c?.transform ? (PRESETS.find((p) => clips.every((x) => x.transform && near(tfOf(x), presetFor(x, p.id))))?.id ?? null) : null);
+  /** one undo step setting each selected clip's transform (undefined: back to full frame) */
+  function setTransforms(next: (x: Clip) => ClipTransform | undefined, label: string, coalesce?: string) {
+    const d = new Draft(ctl.doc);
+    for (const x of clips) d.set("clips", x.id, { transform: next(x) });
+    const noun = clips.length === 1 ? (c.name ? `“${c.name}”` : "a clip") : `${clips.length} clips`;
+    ctl.commit(d.finish("clip.set", label, `${label === "Reset position" ? "reset" : "moved"} ${noun}`, { coalesce: coalesce && `${coalesce}:${ids.join(",")}`, select: { clips: ids } }));
+  }
+  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+  const parsePct = (s: string) => {
+    const v = Number.parseFloat(s.replace("%", ""));
+    return Number.isFinite(v) ? v / 100 : null;
+  };
   let name = $state("");
   $effect(() => {
     name = c?.name ?? "";
@@ -95,6 +129,32 @@
           </div>
         </Row>
       {/if}
+
+      <div class="poshead">
+        <h4 class="eyebrow">Position</h4>
+        {#if anyTf}
+          <button class="btn sm ghost reset" disabled={ro} onclick={() => setTransforms(() => undefined, "Reset position")}>Reset</button>
+        {/if}
+      </div>
+      <div class="posrow">
+        <div class="pads" role="group" aria-label="Position preset">
+          {#each PRESETS as p (p.id)}
+            <button
+              class="pad"
+              aria-label={p.label}
+              title={p.label}
+              aria-pressed={activePreset === p.id}
+              disabled={ro}
+              onclick={() => setTransforms((x) => presetFor(x, p.id), "Move to " + p.label.toLowerCase())}
+            ><span class="dot"></span></button>
+          {/each}
+        </div>
+        <div class="posnums">
+          <Num label="X" value={tf.x} min={0} max={1} step={0.005} format={pct} parse={parsePct} disabled={ro} onchange={(v) => setTransforms((x) => clampTransform({ ...tfOf(x), x: v }), "Move clip", "tf.x")} />
+          <Num label="Y" value={tf.y} min={0} max={1} step={0.005} format={pct} parse={parsePct} disabled={ro} onchange={(v) => setTransforms((x) => clampTransform({ ...tfOf(x), y: v }), "Move clip", "tf.y")} />
+          <Num label="Scale" value={tf.scale} min={TRANSFORM_SCALE_MIN} max={TRANSFORM_SCALE_MAX} step={0.01} format={(v) => `${Math.round(v * 100)}%`} parse={parsePct} disabled={ro} onchange={(v) => setTransforms((x) => clampTransform({ ...tfOf(x), scale: v }), "Scale clip", "tf.scale")} />
+        </div>
+      </div>
     {/if}
 
     {#if hasAudio}
@@ -205,5 +265,67 @@
     font-size: var(--t-sm);
     line-height: 1.45;
     margin: 0;
+  }
+  .poshead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 10px;
+  }
+  .poshead .eyebrow {
+    margin: 0;
+  }
+  .reset {
+    height: 22px;
+  }
+  .posrow {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  .pads {
+    display: grid;
+    grid-template-columns: repeat(3, 26px);
+    grid-template-rows: repeat(3, 20px);
+    gap: 2px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-sunken);
+    border: 1px solid var(--line);
+  }
+  .pad {
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .pad .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-3);
+    transition: background-color 120ms var(--ease);
+  }
+  .pad:hover:not(:disabled) .dot {
+    background: var(--text);
+  }
+  .pad[aria-pressed="true"] {
+    background: var(--raised-3);
+    box-shadow: var(--shadow-1);
+  }
+  .pad[aria-pressed="true"] .dot {
+    background: var(--text);
+  }
+  .pad:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+  .posnums {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
   }
 </style>

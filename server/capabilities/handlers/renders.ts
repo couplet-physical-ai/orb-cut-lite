@@ -4,6 +4,7 @@ import { CapabilityError } from "../../../shared/capabilities/errors";
 import { resolveChapter } from "../../../shared/capabilities/resolve";
 import { sequenceDuration } from "../../../shared/model/doc";
 import type { Render } from "../../../shared/protocol/renders";
+import { levelsLabel } from "../../../shared/model/loudness";
 import { durLabel } from "../../agent/format";
 import { getRenderRow, toRender } from "../../render/rows";
 import { mintTransfer, TRANSFER_TTL } from "../../transfer";
@@ -27,7 +28,11 @@ export async function waitRender(id: string, seconds: number, signal?: AbortSign
 }
 
 function renderLine(r: ReturnType<typeof renderOut>): string {
-  if (r.status === "ready") return `Render ${r.id} is ready${r.size ? ` (${(r.size / 1024 ** 2).toFixed(1)} MB)` : ""}: render_download gives a signed URL.`;
+  if (r.status === "ready") {
+    const mix = levelsLabel(r.audio_levels);
+    const facts = [...(r.size ? [`${(r.size / 1024 ** 2).toFixed(1)} MB`] : []), ...(mix ? [`sound ${mix}`] : [])];
+    return `Render ${r.id} is ready${facts.length ? ` (${facts.join("; ")})` : ""}: render_download gives a signed URL.`;
+  }
   if (r.status === "failed") return `Render ${r.id} failed: ${r.error ?? "unknown error"}.`;
   if (r.status === "cancelled") return `Render ${r.id} was cancelled.`;
   return `Render ${r.id} is ${r.status}${r.progress?.percent != null ? ` (${r.progress.label} ${r.progress.percent}%)` : ""}.`;

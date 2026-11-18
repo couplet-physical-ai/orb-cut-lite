@@ -20,7 +20,8 @@
  * A run that wrote several times is reverted write by write, newest first, so a human edit made
  * between two of the run's writes is never mistaken for part of the run.
  */
-import { invertOps, type Op } from "../../shared/model/ops";
+import { normalizeDoc } from "../../shared/model/doc";
+import { diffDocs, invertOps, type Op } from "../../shared/model/ops";
 import { rebaseOnto } from "../../shared/model/merge";
 import type { Collection, CutDoc } from "../../shared/model/types";
 
@@ -203,4 +204,14 @@ export function revertWrites(current: CutDoc, writes: readonly (readonly Op[])[]
     ok = m.ok;
   }
   return { doc, reverted, kept: keptFields.length, keptFields, ok };
+}
+
+/**
+ * The model ops of each write of a run, oldest first (`edit_ops`; older runs only kept the docs
+ * before and after: one write, their diff). What `revertWrites` takes.
+ */
+export function runWrites(row: { edit_ops?: Op[][] | null; pre_doc?: unknown; post_doc?: unknown }): Op[][] {
+  if (row.edit_ops?.length) return row.edit_ops;
+  if (row.pre_doc && row.post_doc) return [diffDocs(normalizeDoc(row.pre_doc), normalizeDoc(row.post_doc))];
+  return [];
 }

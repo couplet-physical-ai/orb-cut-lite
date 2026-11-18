@@ -220,33 +220,92 @@ def load_media(path):
         if kind not in (None, "video", "image", "audio"):
             raise OrbError(f"media {mid!r}: kind must be video, image or audio")
         out[mid] = {"path": str(p if p.is_absolute() else base / p), "kind": kind,
+                    "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
                     "has_audio": entry.get("has_audio"),
                     "has_video": entry.get("has_video") if entry.get("has_video") is not None
                     else (None if kind is None else kind in ("video", "image"))}
     return out
 
 
-def check_media(doc, media, clips=None):
-    """An OrbError naming every media id a clip needs that is not in the table or not on disk."""
+def _clip_label(c):
+    """`“name” (id)` of a clip: its name, else its title text, else just its id."""
+    name = c.get("name") if isinstance(c.get("name"), str) else ""
+    gen = c.get("generator") if isinstance(c.get("generator"), dict) else {}
+    if not name.strip() and isinstance(gen.get("text"), str):
+        name = gen["text"]
+    name = " ".join(name.split())
+    if len(name) > 40:
+        name = name[:39] + "…"
+    return f"“{name}” ({c.get('id')})" if name else str(c.get("id"))
+
+
+def _media_label(mid, entry):
+    name = (entry or {}).get("name")
+    return f"“{name}” ({mid})" if name else str(mid)
+
+
+def check_media(doc, media, clips=None, where=None):
+    """An OrbError naming every clip (and its media) the renderer needs but was not given: the media id is
+    not in the media table, or its file is not on disk. `clips`: only these (default: every clip on a
+    visible track); `where`: what the clips are, for the message ("in frames 30-90")."""
     hidden = {t.get("id") for t in doc.get("tracks") or [] if t.get("hidden")}
-    not_listed, not_found = [], []
+    problems = {}  # media id -> [reason, [clip labels]]
     for c in doc.get("clips") if clips is None else clips:
         mid = c.get("media")
         if not mid or c.get("track") in hidden:
             continue
         e = media.get(mid)
         if e is None:
-            if mid not in not_listed:
-                not_listed.append(mid)
-        elif not os.path.exists(e["path"]) and e["path"] not in not_found:
-            not_found.append(e["path"])
-    parts = []
-    if not_listed:
-        parts.append(f"not in the media table: {', '.join(not_listed)}")
-    if not_found:
-        parts.append(f"files not found: {', '.join(not_found)}")
-    if parts:
-        raise OrbError("the timeline uses media that is missing (" + "; ".join(parts) + ")")
+            why = "not in the media table"
+        elif not os.path.exists(e["path"]):
+            why = f"file not found: {e['path']}"
+        else:
+            continue
+        problems.setdefault(mid, [why, []])[1].append(_clip_label(c))
+    if problems:
+        parts = []
+        for mid, (why, labels) in problems.items():
+            shown = ", ".join(labels[:5]) + (f" and {len(labels) - 5} more" if len(labels) > 5 else "")
+            parts.append(f"media {_media_label(mid, media.get(mid))} used by clip{'s' if len(labels) > 1 else ''} "
+                         f"{shown}: {why}")
+        n = sum(len(v[1]) for v in problems.values())
+        raise OrbError(f"the renderer was not given the media of {n} clip{'s' if n > 1 else ''} "
+                       f"{where or 'on the timeline'} (" + "; ".join(parts) + ")")
+
+
+def clips_in(doc, r0, r1):
+    """The clips of visible tracks that draw or sound inside timeline frames [r0, r1)."""
+    hidden = {t.get("id") for t in doc.get("tracks") or [] if t.get("hidden")}
+    return [c for c in doc.get("clips") or [] if isinstance(c, dict) and c.get("track") not in hidden
+            and cutdoc.is_int(c.get("start")) and c["start"] < r1 and cutdoc.clip_end(c) > r0]
+
+
+def render_range(d, chapter, start, end):
+    """(r0, r1) a render covers (the whole sequence when the chapter is unknown: render() says why)."""
+    total = cutdoc.duration(d)
+    if chapter is not None:
+        ch = cutdoc.find_chapter(d, chapter)
+        rng = cutdoc.chapter_range(d, ch) if ch else None
+        return (rng[0], min(rng[1], total)) if rng else (0, total)
+    if start is not None or end is not None:
+        return (start or 0, total if end is None else min(end, total))
+    return (0, total)
+
+
+def stub_unused_media(d, media, r0, r1):
+    """cut-lite: a partial export (chapter, start/end) only needs the media of clips inside its range. The
+    media used only OUTSIDE it (the server does not even fetch those) becomes a placeholder entry that
+    draws and sounds nothing (an existing path, kind/has_* filled so nothing probes it): render.plan()
+    still sees every clip, so durations, transitions of neighbours and the manifest stay exactly as
+    in a whole render. Returns a new table."""
+    needed = {c.get("media") for c in clips_in(d, r0, r1) if c.get("media")}
+    out = dict(media)
+    for c in d.get("clips") or []:
+        mid = c.get("media")
+        if mid and mid not in needed:
+            out[mid] = {"path": os.devnull, "kind": "video", "name": (media.get(mid) or {}).get("name"),
+                        "has_audio": False, "has_video": False, "placeholder": True}
+    return out
 
 
 def has_sound(doc, media):
@@ -273,23 +332,22 @@ def cmd_render(a):
     doc = load_json(a.doc, "the document")
     media = load_media(a.media)
     cutdoc.validate(doc)
-    check_media(doc, media)
     d = cutdoc.normalized(doc)
-    total = cutdoc.duration(d)
-    if a.chapter is not None:
-        ch = cutdoc.find_chapter(d, a.chapter)
-        rng = cutdoc.chapter_range(d, ch) if ch else None
-        if rng:
-            total = max(0, min(rng[1], total) - rng[0])
-    elif a.start is not None or a.end is not None:
-        r0 = a.start or 0
-        total = max(0, (total if a.end is None else min(a.end, total)) - r0)
+    r0, r1 = render_range(d, a.chapter, a.start, a.end)
+    partial = (r0, r1) != (0, cutdoc.duration(d))
+    # cut-lite: only the clips inside the range need their media (a chapter / range export used to fail
+    # "media is missing" for every clip outside it); the rest get placeholders
+    check_media(d, media, clips_in(d, r0, r1) if partial else None,
+                where=f"in frames {r0}-{r1}" if partial else None)
+    if partial:
+        media = stub_unused_media(d, media, r0, r1)
+    total = max(0, r1 - r0)
     frame_range = (a.start or 0, a.end) if (a.start is not None or a.end is not None) else None
 
     def job(cancel):
         used = {c.get("media") for c in d["clips"] if c.get("media")}
         for mid in used:
-            if mid in media:
+            if mid in media and not media[mid].get("placeholder"):
                 if cancel.is_set():
                     raise Cancelled("render cancelled")
                 R._complete(media[mid])  # probe once here; plan() reuses the filled entry
@@ -322,13 +380,21 @@ def cmd_render(a):
             os.replace(res["path"], out)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+        # cut-lite (FIXES item 5): the mix's loudness, measured on the file itself
+        from .probe import audio_levels
+
+        try:
+            res["audio_levels"] = audio_levels(out)
+        except OrbError as e:
+            res["audio_levels"] = None
+            emit({"event": "warning", "message": f"could not measure the mix's loudness: {e}"})
         return res
 
     def done(res):
         return {"event": "done", "path": str(out), "manifest": str(man_path), "frames": res["frames"],
                 "width": res["width"], "height": res["height"], "fps": res["fps"], "seconds": res["seconds"],
                 "preset": res["preset"], "range": res["range"], "chapters": len(res["manifest"]["chapters"]),
-                "scenes": len(res["manifest"]["scenes"])}
+                "scenes": len(res["manifest"]["scenes"]), "audio_levels": res.get("audio_levels")}
 
     out.parent.mkdir(parents=True, exist_ok=True)
     return finish(*run_job(job, [lambda: shutil.rmtree(staging, ignore_errors=True)]), done=done)
@@ -343,7 +409,7 @@ def cmd_frame(a):
     cutdoc.validate(doc)
     n = a.frame
     check_media(doc, media, [c for c in doc.get("clips") or [] if isinstance(c, dict) and cutdoc.is_int(
-        c.get("start")) and c["start"] <= n < cutdoc.clip_end(c)])
+        c.get("start")) and c["start"] <= n < cutdoc.clip_end(c)], where=f"at frame {n}")
 
     def job(cancel):
         return render_frame(doc, media, n, out, width=a.width, cancel=cancel, quality=a.quality,
@@ -385,6 +451,30 @@ def cmd_probe(a):
           "has_audio": bool(pr["has_audio"]), "has_video": bool(pr["has_video"]),
           "duration_seconds": 0 if image else pr["duration_s"], "codec": pr["codec"], "format": pr.get("format")})
     return EXIT_OK
+
+
+def cmd_levels(a):
+    """cut-lite: the measured loudness of a file's audio: {"audio_levels": {lufs, peak_db, mean_db} | null}."""
+    from .probe import audio_levels, probe
+
+    path = Path(a.file).expanduser()
+    if not path.is_file():
+        raise OrbError(f"no such file: {path}")
+    pr = probe(path)
+    if not pr["has_audio"] or pr["kind"] == "image":
+        emit({"audio_levels": None, "has_audio": False})
+        return EXIT_OK
+    result, err, cancelled = run_job(lambda _cancel: audio_levels(path))
+    return finish(result, err, cancelled, done=lambda lv: {"audio_levels": lv, "has_audio": True})
+
+
+def cmd_labels(a):
+    """cut-lite: the storyboard's label strips (labels.py), all in one process."""
+    from .labels import draw_labels, load_spec
+
+    spec = load_json(a.spec, "the label spec") if str(a.spec) == "-" else load_spec(a.spec)
+    result, err, cancelled = run_job(lambda _cancel: draw_labels(spec))
+    return finish(result, err, cancelled, done=lambda r: {"event": "done", **r})
 
 
 def cmd_check(a):
@@ -473,6 +563,10 @@ def parser():
                    help="JPEG q (2 best, default 3)")
     pr = sub.add_parser("probe", help="what a media file is (JSON)")
     pr.add_argument("file")
+    lv = sub.add_parser("levels", help="the loudness of a file's audio (integrated LUFS, peak and mean dB; JSON)")
+    lv.add_argument("file")
+    lb = sub.add_parser("labels", help="storyboard label strips: PNGs of text on a band (JSON spec)")
+    lb.add_argument("--spec", required=True, help="{width, height, size, bg?, color?, labels: [{text, out}]} (- for stdin)")
     c = sub.add_parser("check", help="validate a document: problems as a JSON list (exit 1 if any)")
     c.add_argument("--doc", required=True)
     po = sub.add_parser("poster", help="a poster JPEG of a media file")
@@ -486,8 +580,8 @@ def parser():
     return p
 
 
-COMMANDS = {"render": cmd_render, "frame": cmd_frame, "probe": cmd_probe, "check": cmd_check, "poster": cmd_poster,
-            "proxy": cmd_proxy}
+COMMANDS = {"render": cmd_render, "frame": cmd_frame, "probe": cmd_probe, "levels": cmd_levels, "check": cmd_check,
+            "labels": cmd_labels, "poster": cmd_poster, "proxy": cmd_proxy}
 
 
 def main(argv=None):

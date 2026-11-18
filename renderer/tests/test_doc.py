@@ -60,6 +60,13 @@ RULES = [
     (lambda d: d["chapters"][0].update(scenes=[]), "1 or more"),
     (lambda d: d["markers"][0].update(frame=-1), "markers[0].frame"),
     (lambda d: d.update(clips={}), "must be an array"),
+    # cut-lite: clip.transform {x, y, scale}
+    (lambda d: d["clips"][0].update(transform=[0.5, 0.5]), "clips[0].transform: must be an object"),
+    (lambda d: d["clips"][0].update(transform={"x": 1.2}), "clips[0].transform.x"),
+    (lambda d: d["clips"][0].update(transform={"y": -0.1}), "clips[0].transform.y"),
+    (lambda d: d["clips"][2].update(transform={"scale": 0.01}), "clips[2].transform.scale"),
+    (lambda d: d["clips"][2].update(transform={"scale": 5}), "clips[2].transform.scale"),
+    (lambda d: d["clips"][0].update(transform={"x": "0.5"}), "clips[0].transform.x"),
 ]
 
 
@@ -87,6 +94,20 @@ class DocRules(unittest.TestCase):
                 p = D.problems(d)
                 self.assertTrue(p, "expected a problem")
                 self.assertTrue(any(needle in x for x in p), p)
+
+    def test_transform_rule_and_defaults(self):
+        """cut-lite: transform is optional (absent or null = full frame), each key optional, other keys kept."""
+        d = base()
+        d["clips"][0]["transform"] = {"x": 0.9, "y": 0.1, "scale": 0.15, "rotation": 0}
+        d["clips"][1]["transform"] = None
+        d["clips"][2]["transform"] = {"scale": 4}
+        self.assertEqual(D.problems(d), [])
+        self.assertEqual(D.transform_of(d["clips"][0]), (0.9, 0.1, 0.15))
+        self.assertIsNone(D.transform_of(d["clips"][1]))
+        self.assertEqual(D.transform_of(d["clips"][2]), (0.5, 0.5, 4.0))
+        self.assertEqual(D.transform_of({"transform": {}}), (0.5, 0.5, 1.0))
+        self.assertIsNone(D.transform_of({}))
+        self.assertEqual(D.normalized(d)["clips"][0]["transform"]["rotation"], 0)  # kept as written
 
     def test_unknown_keys_and_gaps_are_fine(self):
         d = base()

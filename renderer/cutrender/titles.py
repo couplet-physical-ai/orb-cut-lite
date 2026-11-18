@@ -11,14 +11,21 @@ Inter's display optical size at title sizes; `ORB_TITLE_FONT_DIR` names another 
 those two files), so an export looks the same on every machine; only when they are missing,
 upstream's lookup: Helvetica Neue on a Mac, else Inter / Noto Sans /
 Liberation Sans / DejaVu Sans.
+
+cut-lite (FIXES D1, 2026-11-18): `transform=(x, y, scale)` places the title BLOCK (the box rectangle:
+text + subtitle + padding, drawn or not) centred at (x * width, y * height), laid out at `scale` times
+its size (wrap width too, so it wraps as without the transform); `align` still picks the look (box,
+left-aligned text for lower thirds). The drawtext fallback lays the block out with the bundled fonts'
+metrics (metrics.py) and draws ONE box behind every line, like Pillow (it boxed each line on its own; the box has
+square corners).
 """
 from __future__ import annotations
 
 import os
 import subprocess
-import textwrap
 from pathlib import Path
 
+from . import metrics
 from .doc import parse_color
 from .probe import ffmpeg_exe, has_filter
 
@@ -86,28 +93,35 @@ def style_of(gen, scale):
     return size, color, bg
 
 
-def render_title(gen, width, height, scale, out):
+def render_title(gen, width, height, scale, out, transform=None):
     """Draw a title generator onto a transparent width x height PNG at `out`. `scale`: render pixels per
-    document pixel (style.size is in document pixels). Returns `out`, or None when neither Pillow nor
-    ffmpeg's drawtext is available."""
+    style.size pixel (cut-lite: render.py passes render px per doc px x doc height / 1080, as style.size is px
+    at 1080 lines, the editor's unit). `transform` (cut-lite): None, or (x, y, scale) to centre the block at
+    (x * width, y * height), `scale` times its size. Returns `out`, or None when neither Pillow nor ffmpeg's
+    drawtext is available."""
     out = Path(out)
     if have_pillow():
-        _pillow(gen, width, height, scale, out)
+        _pillow(gen, width, height, scale, out, transform)
         return out
     if has_filter("drawtext"):
-        _drawtext(gen, width, height, scale, out)
+        _drawtext(gen, width, height, scale, out, transform)
         return out
     return None
 
 
-def _font(bold, size):
+def _font(bold, size, exact=False):
     from PIL import ImageFont
 
     path, idx = font_file(bold)
     if path:
         for i in ([idx] if idx is not None else [None]) + ([0] if idx else []):
             try:
-                return ImageFont.truetype(path, round(size), index=i or 0)
+                if exact:  # cut-lite: a scaled title keeps its exact size (float sizes: Pillow >= 10.1)
+                    try:
+                        return ImageFont.truetype(path, max(1.0, size), index=i or 0)
+                    except TypeError:
+                        pass
+                return ImageFont.truetype(path, max(1, round(size)), index=i or 0)
             except OSError:
                 continue
     try:
@@ -116,14 +130,15 @@ def _font(bold, size):
         return ImageFont.load_default()
 
 
-def _wrap(draw, text, font, max_w):
-    """Greedy word wrap to max_w pixels (explicit newlines kept)."""
+def _wrap(width, text, max_w):
+    """Greedy word wrap to max_w pixels (explicit newlines kept). cut-lite: `width(text)` measures a line (upstream
+    passed a draw and a font)."""
     lines = []
     for para in str(text).split("\n"):
         words, cur = para.split(), ""
         for w in words:
             trial = f"{cur} {w}".strip()
-            if not cur or draw.textlength(trial, font=font) <= max_w:
+            if not cur or width(trial) <= max_w:
                 cur = trial
             else:
                 lines.append(cur)
@@ -132,42 +147,87 @@ def _wrap(draw, text, font, max_w):
     return lines or [""]
 
 
-def _pillow(gen, W, H, scale, out):
-    from PIL import Image, ImageDraw
+def _block_origin(align, W, H, bw, bh, transform):
+    """The top-left of a bw x bh title block: by `align` (upstream's rules), or (cut-lite) centred at the
+    transform's (x * W, y * H)."""
+    if transform:
+        return round(transform[0] * W - bw / 2), round(transform[1] * H - bh / 2)
+    if align == "lower_third":
+        return round(W * 0.06), round(H * 0.86) - bh
+    if align == "top":
+        return (W - bw) // 2, round(H * 0.08)
+    return (W - bw) // 2, (H - bh) // 2
 
+
+def layout(gen, W, H, scale, transform=None, measure=None):
+    """cut-lite: where everything of a title goes (upstream's _pillow layout, unchanged without a transform), as a
+    dict: size, sub_size (the font sizes), color, bg, align, box (bx, by, bw, bh), pad (px, py), radius and lines
+    [(text, is_title, font_px, line_top, line_height, width)], or None when there is nothing to draw.
+
+    `measure(text, is_title, font_px)` gives a line's width: Pillow's textlength by default (fonts at whole pixel
+    sizes, exact with a transform), else e.g. metrics.text_width (the drawtext path). shared/model/transform.ts
+    `titleLayout` is the same function (the preview draws with it; tests/model/transform.test.ts checks them
+    against renderer/tests/fixtures/title-layouts.json)."""
     size, color, bg = style_of(gen, scale)
+    k = transform[2] if transform else 1.0  # cut-lite: the block at `scale` times its size
+    sub_size = max(8.0, size * 0.5) * k
+    size *= k
     align = (gen or {}).get("align") or "center"
     text, sub = str((gen or {}).get("text") or ""), str((gen or {}).get("subtitle") or "")
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    tf, sf = _font(True, size), _font(False, max(8.0, size * 0.5))
-    max_w = W * (0.62 if align == "lower_third" else 0.84)
-    t_lines = _wrap(d, text, tf, max_w) if text else []
-    s_lines = _wrap(d, sub, sf, max_w) if sub else []
+    exact = transform is not None
+    t_px = size if exact else max(1, round(size))
+    s_px = sub_size if exact else max(1, round(sub_size))
+    if measure is None:
+        from PIL import Image, ImageDraw
+
+        d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        fonts = {True: _font(True, size, exact), False: _font(False, sub_size, exact)}
+
+        def measure(line, is_title, _px):
+            return d.textlength(line, font=fonts[is_title])
+
+    max_w = W * (0.62 if align == "lower_third" else 0.84) * k
+    t_lines = _wrap(lambda x: measure(x, True, t_px), text, max_w) if text else []
+    s_lines = _wrap(lambda x: measure(x, False, s_px), sub, max_w) if sub else []
     t_lh, s_lh = round(size * 1.18), round(size * 0.5 * 1.3)
     gap = round(size * 0.22) if t_lines and s_lines else 0
-
-    def width_of(lines, f):
-        return max((d.textlength(x, font=f) for x in lines), default=0)
-
-    tw = max(width_of(t_lines, tf), width_of(s_lines, sf))
+    rows = [(x, True, t_px, t_lh) for x in t_lines] + [(x, False, s_px, s_lh) for x in s_lines]
+    widths = [measure(x, b, fp) for x, b, fp, _lh in rows]
+    tw = max(widths, default=0)
     th = len(t_lines) * t_lh + gap + len(s_lines) * s_lh
     if tw <= 0 or th <= 0:
-        img.save(out)
-        return
+        return None
     px, py = round(size * 0.5), round(size * 0.32)
     accent = 0  # cut-lite: no accent bar (upstream: a red-to-orange stripe on lower thirds)
     bw, bh = round(tw) + 2 * px + accent, th + 2 * py
-    if align == "lower_third":
-        bx, by = round(W * 0.06), round(H * 0.86) - bh
-    elif align == "top":
-        bx, by = (W - bw) // 2, round(H * 0.08)
-    else:
-        bx, by = (W - bw) // 2, (H - bh) // 2
-    radius = round(size * 0.16)
+    bx, by = _block_origin(align, W, H, bw, bh, transform)
+    lines, y = [], by + py
+    for i, ((x, b, fp, lh), lw) in enumerate(zip(rows, widths)):
+        if i == len(t_lines):
+            y += gap
+        lines.append((x, b, fp, y, lh, lw))
+        y += lh
+    return {"size": size, "sub_size": sub_size, "color": color, "bg": bg, "align": align, "box": (bx, by, bw, bh),
+            "pad": (px, py), "radius": round(size * 0.16), "lines": lines}
+
+
+def _pillow(gen, W, H, scale, out, transform=None):
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    lay = layout(gen, W, H, scale, transform)
+    if lay is None:
+        img.save(out)
+        return
+    size, color, bg, align = lay["size"], lay["color"], lay["bg"], lay["align"]
+    bx, by, bw, bh = lay["box"]
+    px, _py = lay["pad"]
+    exact = transform is not None
+    fonts = {True: _font(True, size, exact), False: _font(False, lay["sub_size"], exact)}
+    d = ImageDraw.Draw(img)
     if bg[3] > 0:
         box = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(box).rounded_rectangle((bx, by, bx + bw - 1, by + bh - 1), radius=radius,
+        ImageDraw.Draw(box).rounded_rectangle((bx, by, bx + bw - 1, by + bh - 1), radius=lay["radius"],
                                               fill=(bg[0], bg[1], bg[2], round(bg[3] * 255)))
         img = Image.alpha_composite(img, box)
         d = ImageDraw.Draw(img)
@@ -175,15 +235,10 @@ def _pillow(gen, W, H, scale, out):
     sub_fill = (color[0], color[1], color[2], round(color[3] * 255 * 0.85))
 
     def draw_lines(draw, dy=0.0, solid=None):
-        y = by + py + dy
-        for lines, f, lh, fl in ((t_lines, tf, t_lh, fill), (s_lines, sf, s_lh, sub_fill)):
-            for ln in lines:
-                lw = draw.textlength(ln, font=f)
-                x = bx + accent + px if align == "lower_third" else bx + (bw - lw) / 2
-                draw.text((x, y + lh / 2), ln, font=f, fill=solid or fl, anchor="lm")
-                y += lh
-            if lines is t_lines:
-                y += gap
+        for ln, is_title, _fp, top, lh, lw in lay["lines"]:
+            x = bx + px if align == "lower_third" else bx + (bw - lw) / 2
+            draw.text((x, top + dy + lh / 2), ln, font=fonts[is_title], fill=solid or (fill if is_title else sub_fill),
+                      anchor="lm")
 
     if bg[3] <= 0 and align != "lower_third":
         # cut-lite: no box, so a soft shadow keeps the text readable (the preview's text-shadow)
@@ -206,40 +261,45 @@ def _hexa(c):
     return f"0x{c[0]:02x}{c[1]:02x}{c[2]:02x}@{c[3]:.3f}"
 
 
-def _drawtext(gen, W, H, scale, out):
-    size, color, bg = style_of(gen, scale)
-    align = (gen or {}).get("align") or "center"
-    text, sub = str((gen or {}).get("text") or ""), str((gen or {}).get("subtitle") or "")
-    chars = max(8, int(W * (0.62 if align == "lower_third" else 0.84) / (size * 0.55)))
-    t_lines = textwrap.wrap(text, chars) if text else []
-    s_lines = textwrap.wrap(sub, chars * 2) if sub else []
-    ss = max(8.0, size * 0.5)
-    pad = round(size * 0.3)
-    t_lh, s_lh = round(size * 1.25) + pad, round(ss * 1.3) + pad
-    th = len(t_lines) * t_lh + len(s_lines) * s_lh
-    if align == "lower_third":
-        y0, xexpr = round(H * 0.86) - th, str(round(W * 0.06) + pad)
-    elif align == "top":
-        y0, xexpr = round(H * 0.08) + pad, "(w-text_w)/2"
-    else:
-        y0, xexpr = (H - th) // 2 + pad, "(w-text_w)/2"
+def _drawtext(gen, W, H, scale, out, transform=None):
+    """cut-lite: layout()'s block with ffmpeg's drawtext: lines measured with metrics.py (the bundled fonts' advances
+    and kerning) at drawtext's whole-pixel sizes, ONE box behind every line (square corners), each line on its
+    line's centre like Pillow's. Upstream wrapped by a character count and boxed each line on its own."""
+    def measure(text, is_title, px):
+        return metrics.text_width(text, "title" if is_title else "subtitle", round(px))
+
+    lay = layout(gen, W, H, scale, transform, measure)
     parts = [f"color=c=black@0:s={W}x{H}:r=1,format=rgba"]
     tmp = Path(str(out) + ".d")
     tmp.mkdir(exist_ok=True)
-    y = y0
-    for i, (ln, bold, sz, lh) in enumerate([(x, True, size, t_lh) for x in t_lines] + [(x, False, ss, s_lh) for x in s_lines]):
-        tf = tmp / f"line{i}.txt"
-        tf.write_text(ln, encoding="utf-8")
-        font, _idx = font_file(bold)
-        opts = [f"textfile='{_esc(tf)}'", f"fontsize={round(sz)}", f"fontcolor={_hexa(color)}", f"x={xexpr}", f"y={y}"]
-        if bg[3] > 0:
-            opts.append(f"box=1:boxcolor={_hexa(bg)}:boxborderw={pad}")
-        else:  # cut-lite: no box, a shadow (drawtext's is hard-edged, offset like the preview's)
-            opts.append(f"shadowcolor=black@{SHADOW_ALPHA:.2f}:shadowx=0:shadowy={max(1, round(sz * 0.05))}")
-        if font:  # a .ttc gives its first face
-            opts.insert(0, f"fontfile='{_esc(font)}'")
-        parts.append("drawtext=" + ":".join(opts))
-        y += lh
+    if lay is not None:
+        color, bg, align = lay["color"], lay["bg"], lay["align"]
+        bx, by, bw, bh = lay["box"]
+        px, _py = lay["pad"]
+        # the box: a box-sized colour padded out to the frame with transparency (the part inside the frame);
+        # drawbox can't write alpha on rgba (replace=1 crashes ffmpeg 5.1)
+        x0, y0, x1, y1 = max(0, bx), max(0, by), min(W, bx + bw), min(H, by + bh)
+        if bg[3] > 0 and x1 > x0 and y1 > y0:
+            parts[0] = (f"color=c={_hexa(bg)}:s={x1 - x0}x{y1 - y0}:r=1,format=rgba,"
+                        f"pad=w={W}:h={H}:x={x0}:y={y0}:color=black@0")
+        for i, (ln, is_title, fp, top, lh, lw) in enumerate(lay["lines"]):
+            tf = tmp / f"line{i}.txt"
+            tf.write_text(ln, encoding="utf-8")
+            font, _idx = font_file(is_title)
+            fm = metrics.FONTS["title" if is_title else "subtitle"]
+            sz = max(1, round(fp))
+            # Pillow anchors a line at its middle ("lm": halfway between ascender and descender) on the line's
+            # centre; drawtext puts the baseline max_glyph_a below y
+            baseline = top + lh / 2 + (fm["ascender"] - fm["descender"]) / 2 / metrics.UPM * sz
+            x = bx + px if align == "lower_third" else bx + (bw - lw) / 2
+            col = color if is_title else (*color[:3], color[3] * 0.85)
+            opts = [f"textfile='{_esc(tf)}'", f"fontsize={sz}", f"fontcolor={_hexa(col)}", f"x={x:.2f}",
+                    f"y={baseline:.2f}-max_glyph_a"]
+            if bg[3] <= 0 and align != "lower_third":  # no box: a shadow (hard-edged, offset like the preview's)
+                opts.append(f"shadowcolor=black@{SHADOW_ALPHA * color[3]:.2f}:shadowx=0:shadowy={max(1, round(sz * 0.05))}")
+            if font:  # a .ttc gives its first face
+                opts.insert(0, f"fontfile='{_esc(font)}'")
+            parts.append("drawtext=" + ":".join(opts))
     script = tmp / "graph.txt"
     script.write_text(",".join(parts), encoding="utf-8")
     from .probe import script_args

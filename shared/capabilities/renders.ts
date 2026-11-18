@@ -11,7 +11,7 @@ export const render_create = capability({
   title: "Export a cut",
   summary: "Export a cut to MP4 (the whole cut, a range, or a chapter); optionally wait for it",
   description: [
-    "Queue a frame-exact MP4 export of the live timeline as it is now (editor role): `preview` (fast, small) or `final` (full quality); the whole cut, a range (start/end) or one chapter. Renders run one at a time on the server; everyone in the cut sees the progress. `wait_seconds` waits for it; else poll render_get. When ready, render_download gives a signed URL (the CLI saves the file).",
+    "Queue an MP4 export of the live timeline (editor role): `preview` (fast) or `final`; the whole cut, a range (start/end) or one chapter. One render runs at a time; everyone sees the progress. `wait_seconds` waits, else render_get; then render_download.",
     "",
     'Example: `{"cut": "Launch teaser", "preset": "final", "chapter": "Intro", "wait_seconds": 120}`.',
   ].join("\n"),
@@ -21,7 +21,7 @@ export const render_create = capability({
     start: Position.optional().describe("range start (default the beginning)"),
     end: Position.optional().describe("range end, exclusive (default the end)"),
     chapter: ChapterRef.optional().describe("export only this chapter (instead of start/end)"),
-    wait_seconds: waitSeconds(120, "the render to finish"),
+    wait_seconds: waitSeconds(120, "it to finish"),
     idempotency_key: idempotencyKey,
   }),
   output: z.looseObject({ render: RenderOut }),
@@ -57,7 +57,7 @@ export const render_get = capability({
   title: "Check an export",
   summary: "Check an export's status and progress; optionally wait for it to finish",
   description:
-    "One render: status (queued, rendering, uploading, ready, failed, cancelled), progress (step, percent), error, size, the watch page. `wait_seconds` waits until it is done. Read-only.\n\nExample: `{\"render\": \"5c0e…\", \"wait_seconds\": 120}`.",
+    "One render: status (queued, rendering, uploading, ready, failed, cancelled), progress (step, percent), error, size, the mix's measured loudness (`audio_levels`), the watch page. `wait_seconds` waits until it is done.\n\nExample: `{\"render\": \"5c0e…\", \"wait_seconds\": 120}`.",
   input: z.strictObject({ render: RenderRef, wait_seconds: waitSeconds(120, "it to finish") }),
   output: z.looseObject({ render: RenderOut }),
   annotations: READ,
@@ -75,7 +75,7 @@ export const render_list = capability({
   group: "renders",
   title: "List exports",
   summary: "List a cut's exports, newest first",
-  description: "The cut's renders (the Export dialog's list), newest first: id, preset, range or chapter, status, progress, who, when, size. Read-only; paged.\n\nExample: `{\"cut\": \"Launch teaser\", \"status\": \"ready\"}`.",
+  description: "The cut's renders, newest first: id, preset, range or chapter, status, progress, who, when, size. Paged.\n\nExample: `{\"cut\": \"Launch teaser\", \"status\": \"ready\"}`.",
   input: z.strictObject({
     cut,
     status: z.enum(["queued", "rendering", "uploading", "ready", "failed", "cancelled"]).optional().describe("only this status"),

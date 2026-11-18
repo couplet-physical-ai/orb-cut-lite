@@ -44,20 +44,58 @@ export async function recordBatch(p: { cutId: string; by: { email: string; name:
 }
 
 /** batches of a cut by their log entry id (cut_activity) */
-export async function batchesByLog(cutId: string, logIds: string[]): Promise<Map<string, { id: string; undone: boolean }>> {
+export async function batchesByLog(cutId: string, logIds: string[]): Promise<Map<string, { id: string; undone: boolean; undoes: string | null }>> {
   if (!logIds.length) return new Map();
-  const rows = await query<{ id: string; log_id: string; undone_at: Date | null }>(`select id, log_id, undone_at from edit_batches where cut_id = $1 and log_id = any($2::text[])`, [cutId, logIds]);
-  return new Map(rows.map((r) => [r.log_id, { id: r.id, undone: !!r.undone_at }]));
+  const rows = await query<{ id: string; log_id: string; undone_at: Date | null; undoes: string | null }>(`select id, log_id, undone_at, undoes from edit_batches where cut_id = $1 and log_id = any($2::text[])`, [cutId, logIds]);
+  return new Map(rows.map((r) => [r.log_id, { id: r.id, undone: !!r.undone_at, undoes: r.undoes ?? null }]));
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** a batch ref ("last" / an id / a unique prefix) on a cut */
+/**
+ * The caller's batches on a cut, newest first, with their undo depth: 0 = an edit (cut_edit,
+ * cut_doc_put, version_restore, media_delete), 1 = an undo of an edit, 2 = a redo (an undo of an
+ * undo), and so on. Plain SQL in one statement (pooler-safe).
+ */
+async function myBatches(cutId: string, email: string): Promise<(BatchRow & { depth: number })[]> {
+  return query<BatchRow & { depth: number }>(
+    `with recursive d (id, depth) as (
+       select id, 0 from edit_batches where cut_id = $1 and undoes is null
+       union all
+       select b.id, d.depth + 1 from edit_batches b join d on b.undoes = d.id where b.cut_id = $1 and d.depth < 1000
+     )
+     select b.*, d.depth from edit_batches b join d using (id)
+     where b.cut_id = $1 and b.by_email = $2
+     order by b.created_at desc, b.id desc limit 500`,
+    [cutId, email.toLowerCase()],
+  );
+}
+
+/**
+ * A batch ref on a cut: an id, a unique prefix, "last" or "redo".
+ * - "last": your newest batch that is not undone and is not itself an undo (an edit or a redo), so
+ *   undoing "last" twice steps back two edits, like the editor's Undo.
+ * - "redo": your newest undo that is not undone yet, as long as no edit of yours is newer (a new
+ *   edit ends the redo chain); undoing it redoes what it undid.
+ */
 export async function findBatch(cutId: string, ref: string | undefined, email: string): Promise<BatchRow> {
   const r = (ref ?? "last").trim();
-  if (!r || r.toLowerCase() === "last") {
-    const row = await maybeOne<BatchRow>(`select * from edit_batches where cut_id = $1 and by_email = $2 and undone_at is null order by created_at desc, id desc limit 1`, [cutId, email.toLowerCase()]);
-    if (!row) throw new CapabilityError("nothing_to_undo", "You have no edit batch on this cut that can still be undone.", { details: { cut: cutId } });
+  const key = r.toLowerCase();
+  if (!r || key === "last") {
+    const row = (await myBatches(cutId, email)).find((b) => !b.undone_at && b.depth % 2 === 0);
+    if (!row) throw new CapabilityError("nothing_to_undo", "You have no edit batch on this cut that can still be undone.", { hint: 'cut_activity lists batches (batch_id) and whether they are undone; batch "redo" redoes your last undo.', details: { cut: cutId } });
+    return row;
+  }
+  if (key === "redo") {
+    let row: (BatchRow & { depth: number }) | undefined;
+    for (const b of await myBatches(cutId, email)) {
+      if (b.depth === 0) break; // an edit of yours is newer than any undo left: nothing to redo
+      if (!b.undone_at && b.depth % 2 === 1) {
+        row = b;
+        break;
+      }
+    }
+    if (!row) throw new CapabilityError("nothing_to_undo", "Nothing to redo: you have no undo on this cut since your last edit (a new edit ends the redo chain).", { hint: 'batch "last" undoes your newest edit; cut_activity lists every batch.', details: { cut: cutId, ref: "redo" } });
     return row;
   }
   let row: BatchRow | null = null;

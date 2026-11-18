@@ -180,7 +180,10 @@ export function parseArgv(argv: string[], flags: readonly FlagSpec[], command: s
         }
       }
       if (!f) {
-        const near = nearest(name, [...byName.keys(), ...Object.keys(GLOBAL_FLAGS)]);
+        const names = [...byName.keys(), ...Object.keys(GLOBAL_FLAGS)];
+        // `--steps` for `--include-steps`: a whole word of a longer flag counts as close
+        const part = names.filter((n) => n !== name && n.split("-").includes(name.replace(/^no-/, "")));
+        const near = [...new Set([...nearest(name, names), ...part])].slice(0, 3);
         throw new UsageError(`Unknown option --${name} for ${command}.${near.length ? ` Did you mean ${near.map((n) => `--${n}`).join(" or ")}?` : ""}`, `${helpFor.slice(1, -1)}.`, { option: `--${name}`, nearest: near.map((n) => `--${n}`) });
       }
       if (f.type === "boolean") {

@@ -5,10 +5,13 @@
  *   (frame `from + (i + 0.5) × span / count`, floored), `at` (frames already resolved), or one per
  *   clip (of a track; default the bottom video track), scene, chapter (the span of its scenes) or
  *   marker. At most `STORYBOARD_LIMITS.maxCells`, sorted by time, duplicates kept.
+ * - Each cell lists every layer drawn there (`layers`, top first, from shared/model/resolve.ts) and,
+ *   inside a transition, its label names both sides: "0:20 · “A” -> “B” (crossfade)".
  * - `renderStoryboard` draws each cell through `renderFrameJpeg` (the export's own frame path; 2
- *   at once), labels drawn by the renderer's title code (one extra overlay track on a COPY of the
- *   doc holding a top title at that frame: no ffmpeg drawtext needed), turns failing cells into
- *   dark placeholders (`cells[i].error` says why) and tiles everything with ffmpeg's `tile` filter
+ *   at once; the frame bare), draws every label in a strip BELOW its frame (one `cutrender labels`
+ *   run: Pillow, else drawtext; FIXES item 4: labels never hide a top title), turns failing cells into
+ *   dark placeholders (`cells[i].error` says why, drawn by the renderer's title code on a blank COPY of
+ *   the doc) and tiles frames + strips with ffmpeg's `vstack` + `tile` filters
  *   in a scratch directory (own process group, 20 s timeout). Limits: long side ≤ `maxSide` (the
  *   cell width shrinks), encoded ≤ `maxBytes` (JPEG quality steps down, then the cell width), a
  *   60 s wall clock (cells not drawn by then are placeholders), and `signal` cancels.
@@ -18,20 +21,36 @@ import { join } from "node:path";
 import { CapabilityError } from "../../shared/capabilities/errors";
 import { STORYBOARD_LIMITS } from "../../shared/capabilities/look";
 import { chapterRange, cloneDoc, sceneAt, sequenceDuration, trackClips } from "../../shared/model/doc";
+import { resolveFrame } from "../../shared/model/resolve";
 import { clipEnd, isVisualTrack, type Clip, type CutDoc, type CutMedia } from "../../shared/model/types";
 import { atLabel, truncate } from "../agent/format";
 import { killGroup, spawnChild } from "../media/child";
 import { ffmpegBin, scratchDir } from "../media/util";
 import { services } from "../services";
+import { CliError, runCli } from "./cli";
 import { renderFrameJpeg } from "./frame";
 
 // ---------------------------------------------------------------- picking frames
+
+/** one visible layer of a cell (what is drawn there), top layer first */
+export interface StoryboardLayer {
+  clip: string;
+  /** its name, title text or media name (null when it has none) */
+  name: string | null;
+  track: string;
+  track_name: string;
+  kind: "video" | "image" | "title" | "solid" | "missing";
+  /** in a transition at this frame: its kind and this clip's side */
+  transition: { kind: "crossfade" | "dip_black"; role: "outgoing" | "incoming" } | null;
+}
 
 export interface StoryboardCell {
   frame: number;
   label: string;
   /** ids of the clips covering the frame on visible picture tracks, bottom to top */
   clips: string[];
+  /** every layer drawn at the frame (titles, overlays, both sides of a transition), top first */
+  layers?: StoryboardLayer[];
   /** the name of the scene covering the frame, or null */
   scene: string | null;
 }
@@ -66,6 +85,49 @@ function clipName(c: Clip, media?: ReadonlyMap<string, CutMedia>): string | null
 function labelFor(frame: number, fps: number, name: string | null): string {
   const t = atLabel(frame, fps);
   return name ? `${t} · “${truncate(name, NAME_MAX)}”` : t;
+}
+
+/** what is drawn at `frame`, top layer first (shared/model/resolve.ts: the export's own rules) */
+function layersAt(doc: CutDoc, frame: number, media?: ReadonlyMap<string, CutMedia>): StoryboardLayer[] {
+  const kindOf = media ? (id: string) => media.get(id) : undefined;
+  const res = resolveFrame(doc, frame, kindOf);
+  const out: StoryboardLayer[] = [];
+  for (const layer of [...res.layers].reverse()) {
+    const track = doc.tracks.find((t) => t.id === layer.trackId);
+    // drawn outgoing first: the incoming side is on top
+    for (const d of [...layer.draws].reverse()) {
+      const c = doc.clips.find((x) => x.id === d.clipId);
+      if (!c) continue;
+      const g = c.generator as { kind?: string } | null;
+      const kind: StoryboardLayer["kind"] = d.kind === "generator" ? (g?.kind === "title" ? "title" : "solid") : d.kind;
+      out.push({
+        clip: c.id,
+        name: clipName(c, media),
+        track: layer.trackId,
+        track_name: track?.name || layer.trackId,
+        kind,
+        transition: d.transition && d.role !== "main" ? { kind: d.transition.kind, role: d.role as "outgoing" | "incoming" } : null,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * "“A” -> “B” (crossfade)" / "(dip)" when `frame` is inside a transition: on the topmost visible
+ * picture track where two clips overlap there (the later one has the transition_in); else null.
+ */
+function transitionName(doc: CutDoc, frame: number, media?: ReadonlyMap<string, CutMedia>): string | null {
+  const tracks = doc.tracks.filter((t) => isVisualTrack(t) && !t.hidden).reverse();
+  for (const t of tracks) {
+    const on = doc.clips.filter((c) => c.track === t.id && c.start <= frame && frame < clipEnd(c)).sort((x, y) => x.start - y.start);
+    if (on.length < 2) continue;
+    const [a, b] = on.slice(-2);
+    if (!b.transition_in) continue;
+    const name = (c: Clip) => truncate(clipName(c, media) ?? c.id, 24);
+    return `“${name(a)}” -> “${name(b)}” (${b.transition_in.kind === "dip_black" ? "dip" : "crossfade"})`;
+  }
+  return null;
 }
 
 /** clips covering `frame` on visible picture tracks, bottom to top */
@@ -166,13 +228,22 @@ export function pickStoryboardFrames(doc: CutDoc, p: StoryboardPick): Storyboard
     const covering = coveringClips(doc, frame);
     const scene = sceneAt(doc, frame);
     const sceneName = scene?.name?.trim() || null;
-    let shown = name;
-    if (p.per === undefined) {
-      // count / at: the scene there, else the topmost named clip
-      shown = sceneName;
-      for (let i = covering.length - 1; !shown && i >= 0; i--) shown = clipName(covering[i], p.media);
+    const layers = layersAt(doc, frame, p.media);
+    const blend = transitionName(doc, frame, p.media);
+    let label: string;
+    if (p.per === undefined && blend) {
+      // inside a transition: both sides, so the cell never names only the incoming clip
+      label = `${atLabel(frame, fps)} · ${blend}`;
+    } else {
+      let shown = name;
+      if (p.per === undefined) {
+        // count / at: the scene there, else the topmost named clip
+        shown = sceneName;
+        for (let i = covering.length - 1; !shown && i >= 0; i--) shown = clipName(covering[i], p.media);
+      }
+      label = labelFor(frame, fps, shown);
     }
-    return { frame, label: labelFor(frame, fps, shown), clips: covering.map((c) => c.id), scene: sceneName };
+    return { frame, label, clips: covering.map((c) => c.id), layers, scene: sceneName };
   });
 }
 
@@ -205,6 +276,10 @@ const JPEG_QUALITIES = [3, 5, 8, 12, 18, 25, 31];
 const MIN_CELL_WIDTH = 32;
 const DRAW_CONCURRENCY = 2;
 const LABEL_TRACK = "t_storyboard_label";
+/** the label strip: a band a little lighter than the grid, light grey text */
+const LABEL_BG = "#1B1E24";
+const LABEL_COLOR = "#E6E8EB";
+const LABELS_TIMEOUT_MS = 20_000;
 const LABEL_CLIP = "c_storyboard_label";
 
 interface Tuning {
@@ -241,17 +316,26 @@ export function defaultColumns(n: number, doc: Pick<CutDoc, "width" | "height">)
   return Math.max(1, Math.min(12, c, n));
 }
 
-/** the whole board's size for a grid of cells */
-export function boardSize(columns: number, rows: number, cell: { w: number; h: number }): { width: number; height: number } {
+/**
+ * The label strip under each frame (FIXES item 4: labels never cover the picture) for a cell `cellW`
+ * wide: its text size (px, 11..22, ~4.5 % of the cell) and its height (even, ~1.9 lines).
+ */
+export function labelStrip(cellW: number): { height: number; size: number } {
+  const size = Math.max(11, Math.min(22, cellW * 0.045));
+  return { size: Math.round(size * 10) / 10, height: Math.max(2, Math.round((size * 1.9) / 2) * 2) };
+}
+
+/** the whole board's size for a grid of cells (each `strip` px of label below its frame) */
+export function boardSize(columns: number, rows: number, cell: { w: number; h: number }, strip = 0): { width: number; height: number } {
   const { padding, margin } = STORYBOARD_GRID;
-  return { width: columns * cell.w + (columns - 1) * padding + 2 * margin, height: rows * cell.h + (rows - 1) * padding + 2 * margin };
+  return { width: columns * cell.w + (columns - 1) * padding + 2 * margin, height: rows * (cell.h + strip) + (rows - 1) * padding + 2 * margin };
 }
 
 /** the largest even cell width ≤ `want` whose board fits `maxSide` on both sides */
-function fitCellWidth(doc: Pick<CutDoc, "width" | "height">, want: number, columns: number, rows: number, maxSide: number): number {
+function fitCellWidth(doc: Pick<CutDoc, "width" | "height">, want: number, columns: number, rows: number, maxSide: number, labels: boolean): number {
   let w = Math.max(MIN_CELL_WIDTH, Math.floor(want / 2) * 2);
   while (w > MIN_CELL_WIDTH) {
-    const b = boardSize(columns, rows, cellSize(doc, w));
+    const b = boardSize(columns, rows, cellSize(doc, w), labels ? labelStrip(w).height : 0);
     if (b.width <= maxSide && b.height <= maxSide) break;
     w -= 2;
   }
@@ -393,7 +477,7 @@ export async function renderStoryboard(cutId: string, doc: CutDoc, cells: Storyb
   const want = Math.max(cw.min, Math.min(cw.max, Math.round(opts.cellWidth ?? cw.default)));
   const columns = Math.max(1, Math.min(12, n, Math.round(opts.columns ?? defaultColumns(n, doc))));
   const rows = Math.ceil(n / columns);
-  const cellW = fitCellWidth(doc, want, columns, rows, STORYBOARD_LIMITS.maxSide);
+  const cellW = fitCellWidth(doc, want, columns, rows, STORYBOARD_LIMITS.maxSide, labels);
   const deadline = Date.now() + tuning.timeoutMs;
   const fps = doc.fps;
 
@@ -418,7 +502,8 @@ export async function renderStoryboard(cutId: string, doc: CutDoc, cells: Storyb
         const i = next++;
         if (i >= n) return;
         const c = cells[i];
-        const job = drawFrame(cutId, c.frame, { width: drawWidth, doc: labels ? labelledDoc(doc, c.frame, c.label, cellW) : doc });
+        // the frame itself, bare: its label goes in the strip below it
+        const job = drawFrame(cutId, c.frame, { width: drawWidth, doc });
         job.catch(() => {}); // may lose the race below; never an unhandled rejection
         const got = await Promise.race([job.then((buf) => ({ buf }), (err: unknown) => ({ err })), timeUp, aborted]);
         if (got === "timeout") {
@@ -450,7 +535,7 @@ export async function renderStoryboard(cutId: string, doc: CutDoc, cells: Storyb
       if (signal?.aborted) throw abortError(signal);
       if (labels && Date.now() < deadline) {
         try {
-          const buf = await drawFrame(cutId, 0, { width: drawWidth, doc: labelledDoc(doc, 0, cells[i].label, cellW, { blank: true, subtitle: placeholderReason(out[i].error) }) });
+          const buf = await drawFrame(cutId, 0, { width: drawWidth, doc: labelledDoc(doc, 0, placeholderReason(out[i].error), cellW, { blank: true }) });
           await writeFile(path(i), buf);
           files[i] = path(i);
           continue;
@@ -466,6 +551,13 @@ export async function renderStoryboard(cutId: string, doc: CutDoc, cells: Storyb
       files[i] = path(i);
     }
 
+    // ---- the label strips, all in one renderer run (none when it fails: the labels stay in cells[])
+    let strips = false;
+    if (labels) {
+      if (signal?.aborted) throw abortError(signal);
+      strips = await drawStrips(dir, cells.map((c) => c.label), cell.w, labelStrip(cell.w), signal, deadline);
+    }
+
     // ---- tile; step the quality, then the cell width, down until it fits maxBytes
     const qualities: (number | null)[] = format === "png" ? [null] : JPEG_QUALITIES;
     const target = join(dir, format === "png" ? "board.png" : "board.jpg");
@@ -473,14 +565,15 @@ export async function renderStoryboard(cutId: string, doc: CutDoc, cells: Storyb
     let last = 0;
     for (;;) {
       const size = cellSize(doc, w);
+      const strip = strips ? labelStrip(size.w).height : 0;
       for (const q of qualities) {
-        await tile(dir, target, n, columns, rows, size, format, q, signal);
+        await tile(dir, target, n, columns, rows, size, strip, format, q, signal);
         const bytes = (await stat(target)).size;
         last = bytes;
         tuning.onAttempt?.({ cellWidth: size.w, quality: q, bytes });
         if (bytes <= tuning.maxBytes) {
           const image = await readFile(target);
-          const dims = imageSize(image) ?? boardSize(columns, rows, size);
+          const dims = imageSize(image) ?? boardSize(columns, rows, size, strip);
           return { image, mime: format === "png" ? "image/png" : "image/jpeg", width: dims.width, height: dims.height, columns, rows, bytes: image.length, cells: out };
         }
       }
@@ -504,11 +597,33 @@ function placeholderReason(error: string | null): string {
   return "Could not be drawn";
 }
 
-/** cells (cell_000.jpg …) -> one grid image at `target`; every cell scaled to `size` first */
-function tile(dir: string, target: string, n: number, columns: number, rows: number, size: { w: number; h: number }, format: "jpeg" | "png", quality: number | null, signal?: AbortSignal): Promise<void> {
+/**
+ * The label strips (label_000.png …) under the cells: one `python -m cutrender labels` run (Pillow,
+ * else ffmpeg drawtext). false when they could not be drawn (no text renderer, a failure, no time
+ * left): the board then has no strips and the labels are only in cells[].
+ */
+async function drawStrips(dir: string, labels: string[], width: number, strip: { height: number; size: number }, signal: AbortSignal | undefined, deadline: number): Promise<boolean> {
+  const spec = join(dir, "labels.json");
+  await writeFile(spec, JSON.stringify({ width, height: strip.height, size: strip.size, bg: LABEL_BG, color: LABEL_COLOR, labels: labels.map((text, i) => ({ text, out: join(dir, `label_${String(i).padStart(3, "0")}.png`) })) }));
+  try {
+    const res = await runCli<{ text?: boolean }>("labels", [`--spec=${spec}`], { signal, timeoutMs: Math.max(5_000, Math.min(LABELS_TIMEOUT_MS, deadline + 10_000 - Date.now())), tmpDir: dir });
+    if (res.text === false) console.warn("[storyboard] no Pillow and no ffmpeg drawtext: label strips are blank");
+    return true;
+  } catch (err) {
+    if (signal?.aborted) throw abortError(signal);
+    console.warn(`[storyboard] the label strips could not be drawn: ${err instanceof CliError ? err.message : (err as Error)?.message}`);
+    return false;
+  }
+}
+
+/** cells (cell_000.jpg …), each with its label strip (label_000.png …) below when `strip` > 0 -> one grid image at `target` */
+function tile(dir: string, target: string, n: number, columns: number, rows: number, size: { w: number; h: number }, strip: number, format: "jpeg" | "png", quality: number | null, signal?: AbortSignal): Promise<void> {
   const { padding, margin, color } = STORYBOARD_GRID;
-  // -reinit_filter 0: a cell of another size (a fallback frame) is scaled, not a reason to restart the graph (and lose the grid)
-  const vf = `scale=${size.w}:${size.h}:flags=bicubic,tile=${columns}x${rows}:nb_frames=${n}:padding=${padding}:margin=${margin}:color=${color}`;
+  const grid = `tile=${columns}x${rows}:nb_frames=${n}:padding=${padding}:margin=${margin}:color=${color}`;
   const enc = format === "png" ? ["-c:v", "png", "-pix_fmt", "rgb24", "-compression_level", "9"] : ["-c:v", "mjpeg", "-q:v", String(quality ?? 3), "-color_range", "pc"];
-  return ffmpeg(["-reinit_filter", "0", "-framerate", "1", "-start_number", "0", "-i", join(dir, "cell_%03d.jpg"), "-vf", vf, "-frames:v", "1", ...enc, "-f", "image2", target], { timeoutMs: TILE_TIMEOUT_MS, signal, cwd: dir });
+  // -reinit_filter 0: a cell of another size (a fallback frame) is scaled, not a reason to restart the graph (and lose the grid)
+  const input = (pattern: string) => ["-reinit_filter", "0", "-framerate", "1", "-start_number", "0", "-i", join(dir, pattern)];
+  if (!strip) return ffmpeg([...input("cell_%03d.jpg"), "-vf", `scale=${size.w}:${size.h}:flags=bicubic,${grid}`, "-frames:v", "1", ...enc, "-f", "image2", target], { timeoutMs: TILE_TIMEOUT_MS, signal, cwd: dir });
+  const graph = `[0:v]scale=${size.w}:${size.h}:flags=bicubic,format=rgb24[f];[1:v]scale=${size.w}:${strip}:flags=bicubic,format=rgb24[l];[f][l]vstack=inputs=2,${grid}`;
+  return ffmpeg([...input("cell_%03d.jpg"), ...input("label_%03d.png"), "-filter_complex", graph, "-frames:v", "1", ...enc, "-f", "image2", target], { timeoutMs: TILE_TIMEOUT_MS, signal, cwd: dir });
 }

@@ -11,14 +11,17 @@
  */
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
+import { PassThrough } from "node:stream";
 import { GLOBAL_FLAGS, opCommandSpecs, type OpCommandSpec } from "../shared/capabilities/cli";
 import { nearest, parseArgv, type Parsed } from "./argv";
 import type { Ctx } from "./context";
 import { explicitPath } from "./files";
-import { UsageError } from "./http";
+import type { HintScope } from "./hints";
+import { CliError, UsageError } from "./http";
 import type { ToolResult } from "./mcp";
 import { present } from "./present";
 import { buildInput, call, commandTable, complete, planFiles, prepare, uploadOne, type Entry } from "./run";
+import { Inputs } from "./values";
 
 type Obj = Record<string, unknown>;
 
@@ -87,7 +90,17 @@ export async function runEdit(ctx: Ctx, argv: readonly string[], parsedBatch: Pa
   if (p.input.ops !== undefined) p.input.ops = normalizeOps(p.input.ops);
   complete(ctx, p);
   ctx.noticeFromConfig();
-  return finish(ctx, await call(ctx, "cut_edit", p.input));
+  return finish(ctx, await scoped(call(ctx, "cut_edit", p.input), { capability: "cut_edit", batch: true }), { capability: "cut_edit", batch: true });
+}
+
+/** server errors about an edit speak its language: a batch's JSON fields, or one op's flags */
+async function scoped<T>(p: Promise<T>, scope: HintScope): Promise<T> {
+  try {
+    return await p;
+  } catch (err) {
+    if (err instanceof CliError && err.fromServer) err.scope = { ...err.scope, ...scope };
+    throw err;
+  }
 }
 
 /** `[op, …]`, `{"ops": [op, …]}` or one op object → the ops array */
@@ -121,9 +134,15 @@ async function runSugar(ctx: Ctx, s: NonNullable<ReturnType<typeof parseSugar>>)
     if (media.status !== "ready") throw new UsageError(`${f.name} was uploaded but could not be processed (${String(media.error ?? media.status)}); nothing was edited.`, `See it with: ocl media show ${String(media.id)}`);
     fields.media = media.id;
   }
+  // `--x 0.2 --y 0.8 --scale 0.25`: with an exact centre, --scale is the transform's scale
+  const tr = fields.transform;
+  if (tr && typeof tr === "object" && fields.scale !== undefined && fields.position === undefined && fields.margin === undefined && (tr as Obj).scale === undefined) {
+    (tr as Obj).scale = fields.scale;
+    delete fields.scale;
+  }
   const one = { op: op.op, ...fields };
-  const r = await call(ctx, "cut_edit", { ...edit, ops: [one] });
-  return finish(ctx, r);
+  const r = await scoped(call(ctx, "cut_edit", { ...edit, ops: [one] }), { capability: "cut_edit", op: op.op });
+  return finish(ctx, r, { capability: "cut_edit", op: op.op });
 }
 
 /** a media value that names a local file to upload (and not media already in the bin) */
@@ -140,15 +159,65 @@ async function isLocalMedia(ctx: Ctx, cut: unknown, v: string): Promise<boolean>
   return list.length === 0;
 }
 
-function finish(ctx: Ctx, r: ToolResult): number {
+function finish(ctx: Ctx, r: ToolResult, scope: HintScope): number {
   if (ctx.flags.json) {
     ctx.out.json(r.structuredContent ?? {});
     return 0;
   }
-  present(ctx, "cut_edit", r);
+  present(ctx, "cut_edit", r, scope);
   const sc = (r.structuredContent ?? {}) as Obj;
   if (sc.written === true && typeof sc.batch_id === "string") ctx.out.note(ctx.out.ec.dim(`Undo it: ocl undo --batch ${sc.batch_id}`));
   return 0;
+}
+
+/** split an example command line into words (single and double quotes, backslash escapes) */
+export function shellWords(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let has = false;
+  let q: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) {
+      if (c === q) q = null;
+      else if (c === "\\" && q === '"' && i + 1 < line.length) cur += line[++i];
+      else cur += c;
+    } else if (c === "'" || c === '"') {
+      q = c;
+      has = true;
+    } else if (c === "\\" && i + 1 < line.length) {
+      cur += line[++i];
+      has = true;
+    } else if (/\s/.test(c)) {
+      if (has || cur) out.push(cur);
+      cur = "";
+      has = false;
+    } else if (c === "#" && !cur && !has) break;
+    else cur += c;
+  }
+  if (has || cur) out.push(cur);
+  return out;
+}
+
+/**
+ * The JSON op an `ocl edit <op> …` example line sends (what to put in an --ops file), parsed by
+ * the real parser; a local file given as media shows as its bin name (files in --ops are not
+ * uploaded). Null when the line is not an `ocl edit <op>` command.
+ */
+export async function exampleOp(line: string, cwd = "/nonexistent-ocl-example"): Promise<Obj | null> {
+  const words = shellWords(line);
+  if (words[0] !== "ocl" || words[1] !== "edit") return null;
+  const s = parseSugar(words.slice(2));
+  if (!s) return null;
+  const stdin = new PassThrough();
+  stdin.end();
+  const ctx = { inputs: new Inputs(cwd, stdin as never, {}) } as unknown as Ctx;
+  const { input } = await buildInput(ctx, sugarFlags(s.op), s.op.positionals, s.parsed, { name: `ocl edit ${s.op.name}`, presets: s.op.presets });
+  const op: Obj = { op: s.op.op };
+  for (const p of s.op.positionals) if (p.field in input) op[p.field] = input[p.field];
+  for (const [k, v] of Object.entries(input)) if (!(k in op) && (!EDIT_FIELDS.has(k) || k in s.op.presets || s.op.flags.some((f) => f.field === k))) op[k] = v;
+  if (typeof op.media === "string" && explicitPath(op.media)) op.media = basename(op.media);
+  return op;
 }
 
 /** an unknown op word right after CUT: name the nearest ops */

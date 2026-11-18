@@ -82,7 +82,7 @@ describe("ops", () => {
     r = ok(applyBatch(twoClips(), [{ op: "add_clip", media: "Interview.mp4", start: 90, in: 0, out: 30, mode: "insert", id: "c_ins" }], ctx));
     expect(clipById(r.doc, "c_ins")!.start).toBe(90);
     expect(clipById(r.doc, "c_b")!.start).toBe(120);
-    expect(r.summary).toMatch(/^inserted “Interview.mp4” on V1 at 0:03 \(1 s\) \(also shifted 1 other clip\)$/);
+    expect(r.summary).toMatch(/^inserted “Interview.mp4” on V1 at 0:03 \(1 s\) \(also shifted “Broll” \(c_b\)\)$/);
 
     r = ok(applyBatch(twoClips(), [{ op: "add_clip", media: "m_a", in: "9s", id: "c_tail" }], ctx));
     expect(clipById(r.doc, "c_tail")).toMatchObject({ in: 270, out: 300 });
@@ -102,7 +102,7 @@ describe("ops", () => {
     let r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "Intro", duration: "2s", ripple: true }], ctx));
     expect(clipById(r.doc, "c_a")).toMatchObject({ start: 0, out: 60 });
     expect(clipById(r.doc, "c_b")!.start).toBe(60);
-    expect(r.summary).toBe("trimmed “Intro” to 2 s (ends at 0:02) (also shifted 1 other clip)");
+    expect(r.summary).toBe("trimmed “Intro” to 2 s (ends at 0:02) (also shifted “Broll” (c_b))");
 
     r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "c_a", duration: "2s" }], ctx));
     expect(clipById(r.doc, "c_b")!.start).toBe(90);
@@ -163,7 +163,7 @@ describe("ops", () => {
     let r = ok(applyBatch(twoClips(), [{ op: "transition", after: "c_a", kind: "dip_black", duration: "1s" }], ctx));
     const b = clipById(r.doc, "c_b")!;
     expect(b.transition_in).toEqual({ kind: "dip_black", frames: 30 });
-    expect(r.summary).toBe("added a 1 s dip to black between “Intro” and “Broll”");
+    expect(r.summary).toBe("added a 1 s dip to black between “Intro” and “Broll”: “Broll” (c_b) starts 1 s earlier (its head handle)");
     r = ok(applyBatch(r.doc, [{ op: "remove_transition", clip: "c_b" }], ctx));
     expect(clipById(r.doc, "c_b")!.transition_in).toBeNull();
 
@@ -223,7 +223,7 @@ describe("ops", () => {
   it("later ops in a batch see earlier ones (new ids are addressable)", () => {
     const r = ok(applyBatch(twoClips(), [{ op: "title", text: "Hello", duration: "2s", id: "c_t" }, { op: "transition", clip: "c_b", kind: "dip_black", duration: 30 }, { op: "set_clip", clips: ["c_t"], fade_in: 10 }], ctx));
     expect(r.results.map((x) => x.op)).toEqual(["title", "transition", "set_clip"]);
-    expect(r.summary).toBe("added title “Hello” at 0:00 for 2 s, added a 1 s dip to black between “Intro” and “Broll” and set title “Hello” to fade-in 0.3 s");
+    expect(r.summary).toBe("added title “Hello” at 0:00 for 2 s, added a 1 s dip to black between “Intro” and “Broll”: “Broll” (c_b) starts 1 s earlier (its head handle) and set title “Hello” to fade-in 0.3 s");
     expect(r.frame).toBe(0);
   });
 
@@ -317,10 +317,17 @@ describe("timeline text", () => {
     const t = timelineText(d, { name: "Demo", media: ctx.media, presence: [{ user: { email: "maya@exowatt.com", name: "Maya", picture: null, color: "#5B8DEF", kind: "human" }, frame: 75, selection: ["c_a"], playing: false, tool: null, view: "edit" }] });
     expect(t).toContain("Cut “Demo”: 1920×1080, 30 fps");
     expect(t.indexOf("Titles (t_o1")).toBeLessThan(t.indexOf("V1 (t_v1"));
-    expect(t).toContain("c_t  0–60 (00:00:00:00–00:00:02:00, 2 s)  title “Hello”");
+    expect(t).toContain("c_t  0–60 (0:00–0:02, 2 s)  title “Hello”");
     expect(t).toMatch(/c_b {2}60–210 .* media m_b “Broll.mp4” src 0–150 .*dip to black in 30 f/);
-    expect(t).toContain("Maya (maya@exowatt.com, human) at 75 (00:00:02:15), selected c_a");
+    expect(t).toContain("Maya (maya@exowatt.com, human) at 75 (0:02;15), selected c_a");
     expect(mediaText(MEDIA, 30)).toContain("m_s  “Song.mp3”  audio  900 f (30 s)");
+  });
+
+  it("shows a placed clip's transform (centre x/y and scale), and nothing for a full-frame clip", () => {
+    const d = ok(applyBatch(twoClips(), [{ op: "set_clip", clips: ["c_a"], transform: { x: 0.9, y: 0.12, scale: 0.15 } }], ctx)).doc;
+    const t = timelineText(d, { media: ctx.media });
+    expect(t).toMatch(/c_a {2}0–90 .*\[.*transform x 0\.9 y 0\.12 scale 0\.15.*\]/);
+    expect(t).not.toMatch(/c_b .*transform/);
   });
 });
 
@@ -438,7 +445,7 @@ describe("new ops", () => {
     let r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"] }], ctx));
     const copy = r.doc.clips.find((c) => c.id === r.clips[0])!;
     expect([copy.start, copy.in, copy.out, copy.name]).toEqual([90, 0, 90, "Intro"]);
-    expect(r.summary).toMatch(/^duplicated “Intro” to 0:03 \(also trimmed “Broll”\)$/);
+    expect(r.summary).toMatch(/^duplicated “Intro” to 0:03 \(also trimmed “Broll” \(c_b\)\)$/);
     r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a", "c_b"], at: "end", track: "V2", ids: ["c_a2", "c_b2"] }], ctx));
     expect(at(r.doc, "c_a2")).toEqual(["t_v2", 210, 0, 90]);
     expect(at(r.doc, "c_b2")).toEqual(["t_v2", 300, 30, 150]);
@@ -507,7 +514,7 @@ describe("new ops", () => {
     const r = ok(applyBatch(story(), [{ op: "move_range", start: "1s", end: "2s", to: "end" }], ctx));
     expect(clipById(r.doc, "c_b")!.start).toBe(60);
     expect(clipById(r.doc, "c_c")!.start).toBe(30);
-    expect(r.summary).toBe("moved 0:01–0:02 (1 s) to 0:02 (cutting “Song.mp3” at its edges)");
+    expect(r.summary).toMatch(/^moved 0:01–0:02 \(1 s\) to 0:02 \(cutting “Song.mp3” at its edges\) \(also split off “Song.mp3” \(c_\w+\) and “Song.mp3” \(c_\w+\)\)$/);
     expect(r.doc.clips.filter((c) => c.media === "m_s").map((c) => [c.start, c.in])).toEqual([
       [0, 0],
       [60, 30],
@@ -619,7 +626,7 @@ describe("new fields on existing ops", () => {
   it("set_sequence: size changes with clips; fps only on an empty cut; even sizes", () => {
     const r = ok(applyBatch(twoClips(), [{ op: "set_sequence", width: 1080, height: 1920 }], ctx));
     expect(r.doc).toMatchObject({ width: 1080, height: 1920 });
-    expect(r.summary).toBe("set the sequence to 1080×1920");
+    expect(r.summary).toBe('set the sequence to 1080×1920 (2 clips are letterboxed now (fit contain): “Intro” (c_a) and “Broll” (c_b); set_clip fit "cover" fills the frame)');
     expect(fail(applyBatch(twoClips(), [{ op: "set_sequence", width: 1081 }], ctx)).message).toMatch(/even/);
     expect(fail(applyBatch(twoClips(), [{ op: "set_sequence", fps: 25 }], ctx)).message).toMatch(/no clips/);
   });

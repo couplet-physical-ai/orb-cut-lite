@@ -12,9 +12,9 @@
  * - `confirm`: ask on a terminal, else require --yes.
  */
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, relative } from "node:path";
 import { commandSpecs, inputJsonSchema, type CommandSpec, type FlagSpec } from "../shared/capabilities/cli";
 import { CAPABILITIES } from "../shared/capabilities/index";
 import type { CapabilityDef } from "../shared/capabilities/types";
@@ -27,7 +27,7 @@ import type { ToolResult } from "./mcp";
 import { resultMessage, resultText } from "./mcp";
 import { bytes, table } from "./output";
 import { assignPositionals, looksLikeId, type PositionalSlot } from "./positionals";
-import { mediaLine, present } from "./present";
+import { loudness, mediaLine, present } from "./present";
 import { checkTarget, downloadTo, putFile } from "./transfer";
 import { flagValue, jsonValue, setField } from "./values";
 
@@ -104,7 +104,8 @@ export async function buildInput(ctx: Ctx, flags: readonly FlagSpec[], positiona
       ...p,
       // a positional for a field the input does not require may be left out (`ocl import --data @f`)
       ...((p.local && filesOptional) || (!p.local && opts.required && !opts.required.includes(p.field)) ? { optional: true } : {}),
-      flag: flags.find((f) => f.field === p.field),
+      // a local positional (FILE…) is never the input field of the same name (media_upload files[])
+      flag: p.local ? undefined : flags.find((f) => f.field === p.field),
       stdin: opts.stdinField === p.field,
     }));
   const a = assignPositionals(slots, parsed.positionals, ctx.inputs, opts.name);
@@ -207,6 +208,7 @@ export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
   if (p.local.final === true) p.input.preset = "final";
   if (p.local.opus === true) p.input.model = "opus";
   if (cap.name === "cut_doc_put") unwrapDoc(p.input);
+  if (p.local.out === "-" && ctx.flags.json) throw new UsageError(`${p.name}: --json and -o - both write to stdout; pick one.`, "With --json, -o FILE saves it and the JSON says {file}.");
   if (cap.name === "media_upload") return runUpload(ctx, p);
   complete(ctx, p);
   if (spec.confirm && p.input.dry_run !== true) await ctx.confirm(confirmQuestion(p), p.name);
@@ -223,6 +225,8 @@ export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
       return runImage(ctx, p, await call(ctx, cap.name, p.input));
     case "cut_doc_get":
       return runDocGet(ctx, p);
+    case "cut_doc_put":
+      return runDocPut(ctx, p);
     case "media_get":
     case "media_import":
     case "render_get":
@@ -233,12 +237,18 @@ export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
       if (p.local.wait === true) return runAskWait(ctx, p);
       break;
   }
+  if (cap.name === "cut_undo" && (p.input.batch === undefined || String(p.input.batch).toLowerCase() === "last")) {
+    // your newest edit (or redo), never an undo: `ocl undo; ocl undo` goes back two steps
+    const { findMine, undoTarget } = await import("./commands/redo");
+    const hit = await findMine(ctx, String(p.input.cut), undoTarget);
+    if (hit) p.input.batch = String(hit.batch_id);
+  }
   const r = await call(ctx, cap.name, p.input);
   if (cap.name === "whoami") return presentWhoami(ctx, r);
   if (cap.name === "media_get" && p.input.poster === true && r.content.some((c) => c.type === "image")) return runImage(ctx, p, r);
   if (cap.name === "cut_create") await afterCreate(ctx, p, r);
   if (ctx.flags.json) emit(ctx, r);
-  else present(ctx, cap.name, r);
+  else present(ctx, cap.name, r, { capability: cap.name }, { full: p.local.full === true });
   return 0;
 }
 
@@ -351,17 +361,75 @@ async function runDocGet(ctx: Ctx, p: Prepared): Promise<number> {
     ctx.io.stdout.write(text);
     return 0;
   }
+  // --json prints the doc and writes nothing, unless -o says where
+  if (ctx.flags.json && out === undefined) {
+    emit(ctx, r);
+    return 0;
+  }
   const ref = typeof p.input.cut === "string" ? (looksLikeId(p.input.cut) ? p.input.cut.slice(0, 8) : slug(p.input.cut)) : "cut";
   const path = ctx.inputs.path(out ?? `${ref}-v${s(sc.version)}.json`);
   checkTarget(path, p.local.force === true);
   writeFileSync(path, text);
   if (ctx.flags.json) emit(ctx, r, { file: path });
   else {
-    ctx.out.info(ctx.out.ec.dim(`Version ${s(sc.version)}; edit it and put it back with: ocl doc put ${path} --base-version ${s(sc.version)}`));
+    ctx.out.info(ctx.out.ec.dim(`Version ${s(sc.version)}; edit it and put it back with: ocl doc put ${relativeTo(ctx, path)} --base-version ${s(sc.version)}`));
     ctx.out.line(path);
   }
   return 0;
 }
+
+// ---------------------------------------------------------------- doc put
+
+/** the local file the doc came from (FILE, @FILE or --doc FILE), or null (stdin, inline JSON) */
+function docSource(ctx: Ctx, p: Prepared): string | null {
+  const raws = [...p.parsed.positionals, ...(p.parsed.values.get("doc") ?? [])].filter((x): x is string => typeof x === "string");
+  for (const r of raws.reverse()) {
+    const f = r.startsWith("@") ? r.slice(1) : r;
+    if (f && f !== "-" && !/^\s*[[{]/.test(f) && ctx.inputs.isFile(f)) return f;
+  }
+  return null;
+}
+
+/**
+ * `ocl doc put`: on a conflict (the cut moved on since --base-version) the server's current
+ * document is saved next to yours, and the error says the exact command to put it back.
+ */
+async function runDocPut(ctx: Ctx, p: Prepared): Promise<number> {
+  try {
+    const r = await call(ctx, "cut_doc_put", p.input);
+    if (ctx.flags.json) emit(ctx, r);
+    else present(ctx, "cut_doc_put", r);
+    return 0;
+  } catch (err) {
+    const details = err instanceof CliError ? err.details : undefined;
+    if (!(err instanceof CliError) || err.code !== "conflict" || !details?.doc || typeof details.doc !== "object") throw err;
+    const version = typeof details.version === "number" ? details.version : null;
+    const src = docSource(ctx, p);
+    const stem = src ? src.replace(/\.json$/i, "").replace(/\.v\d+$/, "") : typeof p.input.cut === "string" ? (looksLikeId(p.input.cut) ? p.input.cut.slice(0, 8) : slug(p.input.cut)) : "cut";
+    let path = ctx.inputs.path(`${stem}.v${version ?? "current"}.json`);
+    for (let n = 2; existsSync(path); n++) path = ctx.inputs.path(`${stem}.v${version ?? "current"}-${n}.json`);
+    writeFileSync(path, `${JSON.stringify(details.doc, null, 2)}\n`);
+    const shown = relativeTo(ctx, path);
+    const again = `ocl doc put ${shown}${typeof p.input.cut === "string" ? ` --cut ${quoteArg(p.input.cut)}` : ""}${version !== null ? ` --base-version ${version}` : ""}${typeof p.input.summary === "string" ? ` --summary ${quoteArg(p.input.summary)}` : ""}`;
+    const e = new CliError(`${err.message.replace(/\s*Rebase.*$/s, "")} Saved the cut as it is now (version ${version ?? "?"}) to ${shown}.`, {
+      code: "conflict",
+      exit: err.exit,
+      status: err.status,
+      hint: `Make your change again in ${shown} (or merge your file into it), then: ${again}`,
+      details: { ...details, doc_file: path, rebase_command: again },
+    });
+    e.fromServer = true;
+    e.scope = { capability: "cut_doc_put", saved: { doc: path } };
+    throw e;
+  }
+}
+
+function relativeTo(ctx: Ctx, path: string): string {
+  const rel = relative(ctx.io.cwd, path);
+  return rel && !rel.startsWith("..") ? rel : path;
+}
+
+const quoteArg = (v: string): string => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
 
 // ---------------------------------------------------------------- downloads
 
@@ -599,8 +667,11 @@ async function runExport(ctx: Ctx, p: Prepared): Promise<number> {
     return code;
   }
   if (final.status !== "ready") {
-    if (ctx.flags.json) emit(ctx, r);
-    throw new CliError(final.status === "cancelled" ? `The render was cancelled (${id}).` : `The render failed: ${s(final.error)}`, { code: final.status === "cancelled" ? "conflict" : "render_failed", details: { render: id } });
+    // one JSON document even when it fails: the render rides in the error's details
+    const e = new CliError(final.status === "cancelled" ? `The render was cancelled (${id}).` : `The render failed: ${s(final.error)}`, { code: final.status === "cancelled" ? "conflict" : "render_failed", details: { render: final }, hint: final.status === "cancelled" ? `ocl render show ${id} says who cancelled it; export again to retry.` : `ocl render show ${id} has the details; fix the cut and export again.` });
+    e.fromServer = true;
+    e.scope = { capability: "render_create" };
+    throw e;
   }
   const dl = await call(ctx, "render_download", { render: id });
   const dsc = (dl.structuredContent ?? {}) as Obj;
@@ -615,7 +686,8 @@ async function runExport(ctx: Ctx, p: Prepared): Promise<number> {
   bar.done();
   if (ctx.flags.json) ctx.out.json({ render: final, file: dest, name: dsc.name, size: dsc.size ?? n });
   else {
-    ctx.out.info(`Exported ${final.preset === "final" ? "final" : "preview"} render ${id} (${bytes(n)}).`);
+    const level = loudness(final.audio_levels);
+    ctx.out.info(`Exported ${final.preset === "final" ? "final" : "preview"} render ${id} (${bytes(n)}${level !== "-" ? `; mix ${level}` : ""}).`);
     ctx.out.line(dest!);
   }
   return 0;
@@ -708,7 +780,17 @@ async function runUpload(ctx: Ctx, p: Prepared): Promise<number> {
       f.mime = typeof p.input.mime === "string" ? p.input.mime : f.mime;
     }
     const key = baseKey ? (plan.length > 1 ? `${baseKey}-${i + 1}` : baseKey) : `ocl-${randomUUID()}`;
-    const media = await uploadOne(ctx, p.input.cut, f, { idempotency_key: key }, { wait: p.local.wait === true, timeout });
+    let media: Obj;
+    try {
+      media = await uploadOne(ctx, p.input.cut, f, { idempotency_key: key }, { wait: p.local.wait === true, timeout });
+    } catch (err) {
+      // the files that made it are part of the (one) answer
+      if (!(err instanceof CliError) || !results.length) throw err;
+      const e = new CliError(`${f.name}: ${err.message} (${results.length} of ${plan.length} uploaded before it; the rest were not sent)`, { code: err.code, exit: err.exit, status: err.status, ...(err.hint ? { hint: err.hint } : {}), details: { ...(err.details ?? {}), uploaded: results, failed_file: f.path } });
+      e.fromServer = err.fromServer;
+      e.scope = err.scope;
+      throw e;
+    }
     results.push({ file: f.path, media });
   }
   if (ctx.flags.json) ctx.out.json({ uploads: results });

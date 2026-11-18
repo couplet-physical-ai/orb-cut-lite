@@ -57,7 +57,10 @@ export const callCmd: Command = {
     const r = await ctx.mcp.callRaw(name, input as Record<string, unknown>);
     if (r.isError) {
       const { toolError } = await import("../mcp");
-      throw toolError(name, r);
+      // raw arguments in, the server's own words out (no CLI rewording)
+      const e = toolError(name, r);
+      e.fromServer = false;
+      throw e;
     }
     const images = r.content.filter((c) => c.type === "image" && typeof c.data === "string");
     const out = str(args, "out");

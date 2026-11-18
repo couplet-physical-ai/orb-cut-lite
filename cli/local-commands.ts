@@ -72,6 +72,22 @@ export const LOCAL_COMMANDS: LocalCommandSpec[] = [
     json: "{url, id}",
   },
   {
+    name: "redo",
+    usage: "ocl redo [CUT] [--dry-run]",
+    summary: "Redo: undo your newest undo on the cut (after `ocl undo`)",
+    details: [
+      "An undo is an edit batch of its own, so redo undoes it (cut_undo with that batch). Which one: your newest",
+      "undo on the cut that is still in place; redo again for the one before. A new edit after an undo ends the",
+      "chain (nothing to redo, exit 5). `ocl undo` right after a redo undoes the redo.",
+    ].join("\n"),
+    flags: [
+      { name: "cut", arg: "<cut>", help: "the cut (default the current cut: ocl use / OCL_CUT)" },
+      { name: "dry-run", short: "n", help: "say what it would change; write nothing" },
+    ],
+    examples: ["ocl undo && ocl redo", "ocl redo --dry-run", 'ocl redo "Launch teaser"'],
+    json: "the cut_undo answer + {redone, undo_batch}",
+  },
+  {
     name: "mcp",
     usage: "ocl mcp",
     summary: "Print the MCP config for phi, Claude Code and mcp.json (with your saved key)",

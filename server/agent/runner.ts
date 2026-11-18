@@ -37,7 +37,9 @@ import { maybeOne, query } from "../db";
 import { apiError } from "../http";
 import { services } from "../services";
 import { commitOps, mediaContext } from "./edit";
-import { atLabel, capitalize, OpFail, TIME_HELP, toFrames, truncate } from "./format";
+import { clipDisplayName } from "../../shared/capabilities/resolve";
+import { config } from "../config";
+import { atLabel, capitalize, endOnce, OpFail, TIME_HELP, toFrames, truncate } from "./format";
 import { agentLlm, GatewayError } from "./llm";
 import { cleanJsonSchema, editOpsJsonSchema, formatErrors } from "./ops";
 import { openingMessage, systemPrompt } from "./prompt";
@@ -300,6 +302,9 @@ export type RevertedRun = AgentRun & {
   kept_fields?: string[];
   /** what the revert changes, in words (`describeChange`): "moved 2 clips and deleted a clip"; "" = nothing */
   change?: string;
+  /** the live doc the revert was computed on, and the doc after it (dry run: what it would write; nothing reverted: = before) */
+  before?: CutDoc;
+  after?: CutDoc;
 };
 
 /**
@@ -319,7 +324,7 @@ export async function revertRun(runId: string, caller: Pick<Caller, "email" | "n
   if (opts.dryRun) {
     const cur = normalizeDoc(await readCutDoc(row.cut_id));
     const r = revertWrites(cur, writes);
-    return { ...(await getAgentRun(runId))!, kept: r.kept, kept_fields: r.keptFields, change: r.reverted ? describeChange(cur, r.doc) : "" };
+    return { ...(await getAgentRun(runId))!, kept: r.kept, kept_fields: r.keptFields, change: r.reverted ? describeChange(cur, r.doc) : "", before: cur, after: r.reverted ? r.doc : cur };
   }
   // claim the revert first so two clicks never revert twice
   const claimed = await updateRun(runId, { reverted_at: new Date(), reverted_by: caller.email.toLowerCase() }, "and reverted_at is null");
@@ -328,22 +333,26 @@ export async function revertRun(runId: string, caller: Pick<Caller, "email" | "n
   let kept = 0;
   let keptFields: string[] = [];
   let change = "";
+  let before: CutDoc | undefined;
+  let after: CutDoc | undefined;
   try {
     await withCutDoc(row.cut_id, origin, (ydoc) => {
       const cur = normalizeDoc(yd.ydocToCutDoc(ydoc));
       const r = revertWrites(cur, writes);
       kept = r.kept;
       keptFields = r.keptFields;
+      before = cur;
+      after = cur;
       if (r.reverted) {
         change = describeChange(cur, r.doc);
-        yd.commitCutDoc(ydoc, r.doc, { origin, log: logEntryFor(origin, REVERT_SUMMARY) });
+        after = yd.commitCutDoc(ydoc, r.doc, { origin, log: logEntryFor(origin, REVERT_SUMMARY) }).doc;
       }
     });
   } catch (err) {
     await updateRun(runId, { reverted_at: null, reverted_by: null });
     throw err;
   }
-  return { ...(await getAgentRun(runId))!, kept, kept_fields: keptFields, change };
+  return { ...(await getAgentRun(runId))!, kept, kept_fields: keptFields, change, ...(before ? { before, after } : {}) };
 }
 
 // ---------------------------------------------------------------- chat streaming
@@ -420,6 +429,8 @@ class AgentRunner {
   private preDoc: CutDoc | null = null;
   private postDoc: CutDoc | null = null;
   private summary: string | null = null;
+  /** what this run made, for the reply's closing line (item 16): new clip ids, renders it started */
+  private made: { clips: Map<string, string>; renders: { id: string; preset: string; watch: string }[] } = { clips: new Map(), renders: [] };
   /** whether the newest model turn wrote any reply text (a turn of only tool calls, e.g. just `finish`, does not) */
   private lastTurnSpoke = false;
   private finished = false;
@@ -547,7 +558,12 @@ class AgentRunner {
         this.chat.paragraph();
         this.chat.text += this.summary;
       }
-      const summary = this.summary ?? (status === "done" ? firstSentence(this.chat.text) || (this.writes.length ? "Edited the timeline." : "Answered.") : null);
+      const made = madeLine(this.made, this.row.via);
+      if (made && !this.chat.text.includes(made)) {
+        this.chat.paragraph();
+        this.chat.text += made;
+      }
+      const summary = endOnce(this.summary ?? (status === "done" ? firstSentence(this.chat.text) || (this.writes.length ? "Edited the timeline." : "Answered.") : null));
       await this.chat.close(status === "failed" ? "error" : "done", summary ?? "Done.");
       await updateRun(id, {
         status,
@@ -595,7 +611,7 @@ class AgentRunner {
     });
     this.messages = [{ role: "user", content: opening }];
     const tools = toolDefs(this.canEdit);
-    const system: TextBlockParam[] = [{ type: "text", text: systemPrompt({ canEdit: this.canEdit, askerName: this.asker.name }), cache_control: { type: "ephemeral" } }];
+    const system: TextBlockParam[] = [{ type: "text", text: systemPrompt({ canEdit: this.canEdit, askerName: this.asker.name, via: this.row.via }), cache_control: { type: "ephemeral" } }];
     const model = (AGENT_MODELS[this.row.model] ?? AGENT_MODELS.sonnet).gateway;
     const llm = agentLlm();
     for (;;) {
@@ -655,7 +671,7 @@ class AgentRunner {
           if (!this.canEdit) return { content: `${this.asker.name} can only view this cut; rendering isn't available.`, isError: true };
           return await this.render(input);
         case "finish":
-          this.summary = truncate(String(input.summary ?? "").trim(), 300) || null;
+          this.summary = endOnce(truncate(String(input.summary ?? "").trim(), 300)) || null;
           this.finished = true;
           return { content: "Finished." };
         default:
@@ -784,6 +800,9 @@ class AgentRunner {
       if (!r.changed) return { text: capitalize(r.summary) || "No change needed", out: { content: `Nothing changed: ${r.summary || "the timeline already matched"}.` } };
       if (!this.preDoc) this.preDoc = r.before;
       this.postDoc = r.after;
+      const had = new Set(r.before.clips.map((c) => c.id));
+      for (const c of r.after.clips) if (!had.has(c.id)) this.made.clips.set(c.id, clipDisplayName(c, m.media));
+      for (const id of [...this.made.clips.keys()]) if (!r.after.clips.some((c) => c.id === id)) this.made.clips.delete(id);
       this.writes.push(r.ops);
       this.selection = r.clips;
       if (r.frame !== null) this.frame = r.frame;
@@ -813,12 +832,35 @@ class AgentRunner {
         return { text: "Can't render: the asker is no longer an editor", status: "error", out: { content: `${this.asker.name} can no longer edit this cut, so no render was started.`, isError: true } };
       }
       const r = await services.startRender(this.cutId, this.asker.email, req);
-      return { text: `Started a ${preset} render`, data: { render_id: r.id }, out: { content: `Render ${r.id} is ${r.status}; it runs in the background and appears in the cut's renders (watch page ${r.watch_url}).` } };
+      const watch = absoluteUrl(r.watch_url);
+      this.made.renders.push({ id: r.id, preset, watch });
+      return { text: `Started a ${preset} render`, data: { render_id: r.id }, out: { content: `Render ${r.id} is ${r.status}; it runs in the background and appears in the cut's renders. Watch page: ${watch}. Give the person this id and link.` } };
     });
   }
 }
 
 // ---------------------------------------------------------------- helpers
+
+/** a link people (and agents outside the app) can open: absolute when the server knows its address */
+function absoluteUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  return config.baseUrl ? `${config.baseUrl.replace(/\/+$/, "")}${path}` : path;
+}
+
+/**
+ * The reply's closing line with the ids of what the run made, so a caller can act on them without
+ * another read: every render it started (id + watch link) and, for MCP/CLI requests (whose
+ * askers work with ids), the new clips. "" when it made nothing.
+ */
+export function madeLine(made: { clips: ReadonlyMap<string, string>; renders: readonly { id: string; preset: string; watch: string }[] }, via: AgentVia): string {
+  const parts: string[] = [];
+  for (const r of made.renders) parts.push(`${r.preset} render ${r.id} (watch: ${r.watch})`);
+  if (via !== "app" && made.clips.size) {
+    const list = [...made.clips].slice(0, 12).map(([id, name]) => (name && name !== id ? `${id} (“${name}”)` : id));
+    parts.push(`new clip${made.clips.size === 1 ? "" : "s"} ${list.join(", ")}${made.clips.size > 12 ? ` and ${made.clips.size - 12} more` : ""}`);
+  }
+  return parts.length ? `For reference: ${parts.join("; ")}.` : "";
+}
 
 function firstSentence(text: string): string {
   const t = text.replace(/\s+/g, " ").trim();

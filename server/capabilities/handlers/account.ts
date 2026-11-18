@@ -1,6 +1,7 @@
 /** whoami, people_search, key_list, key_revoke */
 import * as account from "../../../shared/capabilities/account";
 import { CapabilityError } from "../../../shared/capabilities/errors";
+import { didYouMean, nearest } from "../../../shared/capabilities/resolve";
 import { REGISTRY_VERSION } from "../../../shared/capabilities";
 import { MEDIA_LIMITS } from "../../../shared/capabilities/media";
 import { AGENT_LIMITS } from "../../../shared/protocol/agent";
@@ -48,10 +49,15 @@ export const ACCOUNT_HANDLERS = [
   }),
 
   handler(account.key_list, async (_input, ctx) => {
-    const keys = (await ctx.rest<ApiKey[]>("GET", "/api/keys")).map(keyOut);
+    const keys = (await ctx.rest<ApiKey[]>("GET", "/api/keys")).map((k) => ({ ...keyOut(k), current: !!ctx.caller.keyId && k.id === ctx.caller.keyId }));
     const live = keys.filter((k) => !k.revoked_at).length;
-    const text = keys.map((k) => `${k.name}  ${k.prefix}…  ${k.revoked_at ? `revoked ${k.revoked_at}` : k.last_used_at ? `last used ${k.last_used_at}` : "never used"}`).join("\n");
-    return { data: { keys }, message: `You have ${live} active key${live === 1 ? "" : "s"}${keys.length > live ? ` (${keys.length - live} revoked)` : ""}.`, ...(text ? { text } : {}) };
+    const mine = keys.find((k) => k.current);
+    const text = keys.map((k) => `${k.name}  ${k.prefix}…  ${k.revoked_at ? `revoked ${k.revoked_at}` : k.last_used_at ? `last used ${k.last_used_at}` : "never used"}${k.current ? "  (this call's key)" : ""}`).join("\n");
+    return {
+      data: { keys },
+      message: `You have ${live} active key${live === 1 ? "" : "s"}${keys.length > live ? ` (${keys.length - live} revoked)` : ""}${mine ? `; this call uses “${mine.name}”` : ""}.`,
+      ...(text ? { text } : {}),
+    };
   }),
 
   handler(account.key_revoke, async (input, ctx) => {
@@ -67,7 +73,11 @@ export const ACCOUNT_HANDLERS = [
       else throw new CapabilityError("ambiguous_ref", `${hits.length} of your keys match “${ref}”.`, { details: { kind: "key", ref, candidates: hits.map((k) => ({ id: k.id, label: `${k.name} (${k.prefix}…)` })) } });
     }
     const k = hits[0];
-    if (!k) throw new CapabilityError("not_found", `You have no key “${ref}”.`, { hint: "key_list lists your keys (id, name, prefix).", details: { kind: "key", ref, nearest: [] } });
+    if (!k) {
+      const near = nearest(ref, keys.map((x) => x.name), 3);
+      const candidates = near.flatMap((n) => keys.filter((x) => x.name === n).slice(0, 1)).map((x) => ({ id: x.id, label: `“${x.name}”` }));
+      throw new CapabilityError("not_found", `You have no key “${ref}”.${didYouMean(candidates)}`, { hint: "key_list lists your keys (id, name, prefix).", details: { kind: "key", ref, nearest: near, ...(candidates.length ? { candidates } : {}) } });
+    }
     if (!k.revoked_at) await ctx.rest("DELETE", `/api/keys/${k.id}`);
     const after = (await ctx.rest<ApiKey[]>("GET", "/api/keys")).map(keyOut).find((x) => x.id === k.id) ?? { ...k, revoked_at: new Date().toISOString() };
     return { data: { key: after }, message: k.revoked_at ? `Key “${k.name}” was already revoked.` : `Revoked key “${k.name}” (${k.prefix}…); everything using it stops now.` };

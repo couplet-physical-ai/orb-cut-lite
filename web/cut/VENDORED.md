@@ -153,6 +153,27 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
     renderer/VENDORED.md), so a title looks the same in the editor on every OS and in the MP4.
     Weights unchanged (650 title, 500 subtitle). `tests/web/title-font.test.ts` covers it.
 
+### Clip transform and the export's title layout (2026-11-18, FIXES D1 / item 3)
+
+24. **`lib/preview/generators.ts` titles = the export's layout.** `renderTitle` no longer lays
+    titles out with its own CSS numbers (gap 0.35, padding 0.35/0.55, line height 1.08, the lower
+    third at 82 %, browser wrap): it draws `shared/model/transform.ts` `titleLayout`, the TypeScript
+    twin of the renderer's `titles.layout()` (same wrap by the bundled fonts' metrics, line heights,
+    gap, padding, radius, placement), each line an absolutely placed box (no browser wrap), at the
+    static faces' design: weight 600 / 500 (was 650 / 500), `font-variation-settings: "opsz" 32`,
+    no letter spacing (was -0.01em), subtitle at 85 %. `GeneratorContext.transform` + `placesItself`
+    (new): a title draws its block at the clip's transform itself.
+25. **`lib/preview/engine.ts` transforms.** Every draw sets the pooled layer element's CSS
+    `transform` from `Draw.transform` (`layerTransformCss`: translate the centre to x/y, scale about
+    it) or clears it, for video, image and solid layers; titles place themselves; slates stay full
+    frame. A generator's redraw key includes the doc size and the transform.
+26. **Inspectors.** `ClipInspector.svelte` has a Position section (3 x 3 preset pad, X %, Y %,
+    Scale %, Reset) for every visual clip (media, image, solid, title); one undo step per change.
+    `GeneratorInspector.svelte`'s title align row is labelled "Layout" (was "Position").
+    `tests/web/preview-transform.test.ts` covers 24-25; the preview matched the export within 2 px
+    for every layer kind at 1920x1080 in headless Copper (a logo at top_right 15 %, a title at
+    top_left, an image at 50 %, a cover video, a solid, a boxed title, a lower third).
+
 ## Tests
 
 Ported (vitest; imports rewritten the same way; all pass):

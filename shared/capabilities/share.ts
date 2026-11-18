@@ -17,7 +17,7 @@ export const share_get = capability({
   title: "See who has access",
   summary: "See who can open a cut: members with their roles, general access, and the link",
   description:
-    "The Share dialog as data: the owner and members (email, name, role, who added them, when), the general access everyone else at Exowatt gets (edit, view or none), your role, and the editor link. Read-only.\n\nExample: `{\"cut\": \"Launch teaser\"}`.",
+    "Who can open the cut: owner and members (email, name, role, added by/when), the general access everyone else at Exowatt gets, your role, the link.\n\nExample: `{\"cut\": \"Launch teaser\"}`.",
   input: z.strictObject({ cut }),
   output: ShareOut,
   annotations: READ,
@@ -35,7 +35,7 @@ export const share_set = capability({
   summary: "Add people or change their role (editor, viewer; owner hands the cut over), and/or set general access",
   description: [
     "Change who can open the cut, live (open editors switch at once):",
-    "- `people`: add each email with a role, or change their role. The owner may change anyone; `role: \"owner\"` hands the cut over (you become an editor). Editors may only ADD new people (editor or viewer). Viewers can't share.",
+    "- `people`: add emails with a role or change roles. The owner may change anyone (`role: \"owner\"` hands the cut over); editors may only ADD people.",
     "- `general_access` (owner only): what everyone else at Exowatt gets: `edit`, `view` or `none` (only the people listed).",
     "Answers the new member list. Find emails with people_search.",
     "",

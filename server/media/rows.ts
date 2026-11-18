@@ -4,7 +4,7 @@
  */
 import type { Role } from "../../shared/protocol/cuts";
 import { mediaUrls, type Media, type MediaStatus, type PeaksMeta, type ProxyStatus } from "../../shared/protocol/media";
-import type { MediaKind } from "../../shared/model/types";
+import type { AudioLevels, MediaKind } from "../../shared/model/types";
 import { requireCutRole, type CutRow } from "../access";
 import { iso, maybeOne, query } from "../db";
 import { apiError } from "../http";
@@ -31,6 +31,8 @@ export interface MediaRow {
   width: number | null;
   height: number | null;
   has_audio: boolean | null;
+  /** measured loudness (migrations/0007; null: not measured yet, or no audio) */
+  audio_levels?: AudioLevels | null;
   duration_seconds: number | null;
   codec: string | null;
   probe: Record<string, unknown> | null;
@@ -76,6 +78,7 @@ export function toMedia(r: MediaRow): Media {
     width: r.width,
     height: r.height,
     has_audio: r.has_audio,
+    audio_levels: r.has_audio ? (r.audio_levels ?? null) : null,
     duration_seconds: r.duration_seconds,
     created_by: r.created_by,
     created_at: iso(r.created_at)!,

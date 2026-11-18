@@ -320,6 +320,11 @@ export interface SnapshotOptions {
   summary?: string;
   /** default: the most frequent author of those log entries (null: nobody) */
   by?: { email: string; name: string } | null;
+  /**
+   * make a version even when the timeline equals the latest one (version_save with a name: the
+   * name must exist as a version; cut-lite D5). The result says `sameAs` then.
+   */
+  force?: boolean;
 }
 
 export interface SnapshotResult {
@@ -328,6 +333,8 @@ export interface SnapshotResult {
   created: boolean;
   /** the live timeline that version `n` is exactly (undefined when the cut has no live doc yet) */
   doc?: CutDoc;
+  /** `force` made a version of an unchanged timeline: the version it is identical to */
+  sameAs?: number;
 }
 
 const SUMMARY_MAX = 500;
@@ -361,7 +368,8 @@ async function snapshotLocked(cutId: string, opts: SnapshotOptions = {}): Promis
   const live = await liveState(cutId);
   if (!live) return { n: head.n, created: false };
   const key = yd.stableJson(live.doc);
-  if (key === head.key) {
+  const unchanged = key === head.key;
+  if (unchanged && !(opts.force && head.n > 0)) {
     settlePending(cutId, gen);
     return { n: head.n, created: false, doc: live.doc };
   }
@@ -394,7 +402,7 @@ async function snapshotLocked(cutId: string, opts: SnapshotOptions = {}): Promis
   const keep = Math.max(1, collabTuning.keepVersions);
   await query(`delete from cut_versions where cut_id = $1 and n <= (select n from cut_versions where cut_id = $1 order by n desc offset $2 limit 1)`, [cutId, keep]);
   settlePending(cutId, gen);
-  return { n, created: true, doc: live.doc };
+  return { n, created: true, doc: live.doc, ...(unchanged ? { sameAs: head.n } : {}) };
 }
 
 export interface VersionedWriteOptions {

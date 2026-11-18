@@ -8,7 +8,7 @@
  * is the durable record. A ready render streams from `content_url` (Range) and has a watch page
  * at `/w/:rid` in the SPA.
  */
-import type { RenderManifest } from "../model/types";
+import type { AudioLevels, RenderManifest } from "../model/types";
 import type { IsoTime, Person, Uuid } from "./common";
 
 export type RenderPreset = "preview" | "final";
@@ -62,6 +62,8 @@ export interface Render {
   fps: number | null;
   width: number | null;
   height: number | null;
+  /** the mix's measured loudness (cut-lite: integrated LUFS, peak and mean dB of the MP4's audio) when ready */
+  audio_levels?: AudioLevels | null;
   /** `/api/renders/:rid/content` when ready, else null */
   content_url: string | null;
   /** `/api/renders/:rid/content?download=1` (content-disposition: attachment) when ready */

@@ -121,6 +121,9 @@ Orb Cut Lite is built from the Orb Studio Cut editor (`Exowatt-ExoDyne/orb`, pin
       `doc` and create a cut with `POST /api/cuts {"name": "...", "doc": ...}`, or replace a
       timeline with `PUT /api/cuts/<id>/doc {"doc": ..., "summary": "imported from Orb
       Studio"}` (see [REST API](api.md)).
+- Orb Cut Lite adds two keys Orb Studio does not draw yet: a clip's `transform` (position and
+  scale) and title sizes in px at 1080 lines. Studio keeps them (unknown keys survive a round
+  trip) but draws such clips full-frame.
 - Only the timeline moves, not the media. Clips point at media by id, and each app has its own
   media ids. Upload the files into the new cut and point the clips at the new ids, or exports
   will refuse with "The timeline uses media that is not in this cut".

@@ -107,13 +107,22 @@ as JSON; nothing prompts when there is no terminal. See [The command line](cli.m
   Titles and A1. In `cut_get` order, track 1 is the bottom of the picture: V2 draws over V1 and
   Titles over both. Tracks can be muted, hidden or locked; locked tracks are never edited.
 - **Clips** sit on a track over `[start, end)`: the end frame is not part of the clip. A media
-  clip plays its source from `in` to `out` at `speed`; it has `volume`, `opacity`, `fit`
-  (`cover`, `contain`, `fill`), `fade_in`, `fade_out` and a transition into it (`crossfade` or
-  `dip_black`) from the clip before it. Other clips are titles and solid colours.
-- **Titles** are clips with `text`, an optional `subtitle`, a position (`align`: `center`,
-  `lower_third`, `top`) and a `style` (`color`, `bg` box, `size`). The `preset` field gives the
-  editor's presets: `title`, `lower_third`, `caption`. Clips have no x/y position or scale: a
-  picture fills the frame according to `fit`.
+  clip plays its source from `in` to `out` at `speed`; it has `volume` (or say `gain_db` /
+  `target_lufs`), `opacity`, `fit` (`cover`, `contain`, `fill`), `fade_in`, `fade_out` and a
+  transition into it (`crossfade` or `dip_black`) from the clip before it. Other clips are
+  titles and solid colours.
+- **Placement**: every visual clip (video, image, solid, title) may have a `transform`
+  `{x, y, scale}`: `x`/`y` is where the layer's centre sits as a fraction of the frame (0..1,
+  default 0.5/0.5) and `scale` multiplies its fitted size (0.05..4, default 1). Easier: say
+  `position` (`top_left`, `top`, `top_right`, `left`, `center`, `right`, `bottom_left`,
+  `bottom`, `bottom_right`), optionally `margin` (a fraction of the frame's short side, default
+  0.04) and `scale`, and the server works out x/y. The editor preview and the export draw it
+  the same way. No transform = the full frame, as before.
+- **Titles** are clips with `text`, an optional `subtitle`, a look (`align`: `center`,
+  `lower_third`, `top`) and a `style` (`color`, `bg` box, `size` in px at 1080 lines). The
+  `preset` field gives the editor's presets: `title`, `lower_third`, `caption`. `position` /
+  `scale` move the title's block anywhere. A new title never replaces another one: when its
+  track is busy then it goes on the next free overlay track (`placement: "overwrite"` replaces).
 - **Scenes** are named ranges of the timeline; **chapters** group consecutive scenes;
   **markers** are named frames. Exports can be one chapter.
 - **Frames and fps**: every position is a whole number of frames at the cut's fps (30, 24, 25
@@ -121,14 +130,18 @@ as JSON; nothing prompts when there is no terminal. See [The command line](cli.m
   them into frames.
 - **Times**: `90` (frames), `"45f"`, `"3s"`, `"1.5s"`, `"1m30s"`, `"0:02"` (M:SS, what the
   server prints), `"0:02;15"` (2 s 15 f), `"00:00:02:15"` (timecode). `"1.5"` is refused: write
-  `"1.5s"`. Offsets (`by`) may be negative: `"-6f"`. Positions also take `"start"`, `"end"`,
-  `"append"`, `"playhead"`, and anchors such as `"clip:Intro:end"`, `"scene:#2"`,
-  `"marker:Beat + 12f"`. Everything the server answers comes as frames and as a label
-  (`start_tc: "0:02;15"`) you can send back as is.
+  `"1.5s"`. Offsets (`by`) may be negative: `"-6f"`. Positions also take `"start"`, `"end"`
+  (the cut's end), `"append"`, `"playhead"`, and anchors such as `"clip:Intro:end"`,
+  `"scene:#2"`, `"marker:Beat + 12f"`. Everything the server answers comes as frames and as one
+  label format, `M:SS;FF` (`"0:19;07"` = 19 s 7 f, `"0:02"` on whole seconds, `H:MM:SS;FF` past
+  an hour), which you can send back as is; lengths read like `"26.5 s"`.
 - **Refs**: clips by id (`c_…`), name, title text, media name, `"V1@2s"` (the clip on V1 at
   2 s) or `"V1#3"` (the third clip on V1); tracks by id or name (`"V1"`, `"Titles"`); scenes,
   chapters and markers by id, name, `"#2"` or `"@0:12"`. A name that matches several things is
   `ambiguous_ref` with the candidates.
+- **Who can open a new cut**: everyone at Exowatt with the link can edit it (general access
+  `edit`, the default). Pass `general_access: "view"` or `"none"` to `cut_create`, or change it
+  later with `share_set`.
 - **Roles**: owner, editor, viewer. Viewers read, look and ask the in-app agent questions;
   editors edit, upload, export and add people; the owner also removes people, sets general
   access, hands the cut over and archives it. Your agent has your role, never more.
@@ -164,9 +177,18 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
   result without writing. Use it for anything big.
 - `idempotency_key` makes a retry safe: the same key with the same arguments answers the first
   result instead of editing twice. Use a new UUID per intended change.
+- Every write answers `changes`: each clip, track, scene, chapter and marker it touched, with
+  its id and before -> after (`moved “hive-set.mp4” (c_hive) 0:14–0:21 -> 0:13;15–0:20;15`).
+  Dry runs, `cut_undo`, `version_restore` and `version_get` (`since`) answer the same list, so
+  you never have to diff `cut_get` yourself.
 - Every write answers a `batch_id`. `cut_undo` (`ocl undo`) reverts one batch field by field,
-  keeping what other people changed since; `batch: "last"` is your newest batch.
-- `version_save` (`ocl version save -m TEXT`) makes a named checkpoint before a risky change;
+  keeping what other people changed since; `batch: "last"` is your newest edit (undo it twice
+  to step back two edits) and `batch: "redo"` redoes your last undo (`ocl redo`).
+- When a batch fails for one reason the error's code is that reason (`bad_time`, `not_found`,
+  `ambiguous_ref`, `not_in_cut`), with "Did you mean …" in the message; a mistake in an op's
+  fields answers that op's whole field list.
+- `version_save` (`ocl version save -m TEXT`) makes a named checkpoint before a risky change
+  (always: even when nothing changed since the last version, your name is saved);
   `version_restore` goes back to any version.
 - `sync_lock: true` makes ripple edits also shift scenes, markers and the other tracks.
 - `ocl edit [CUT] <op> …` builds one op from flags (`ocl edit trim Intro --duration 8s
@@ -174,11 +196,16 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
 
 ## Media in and out
 
-- **Upload a file**: `media_upload` declares it (`name`, `size`, `mime`) and answers a signed
-  URL. `PUT` the raw bytes to it with the returned `content-type` header and nothing else (the
-  answer's `upload.curl` is a ready command). The URL is for this one file, expires in an hour
-  and needs no key. Then `media_get` with `wait_seconds` until the status is `ready`.
-  `ocl upload FILE…` does all of it, streamed.
+- **Upload a file**: `media_upload` declares it (`name`, `size`, `mime`; or several at once
+  with `files`) and answers a signed URL per file. `PUT` the raw bytes to it with the returned
+  `content-type` header and nothing else (the answer's `upload.curl` is a ready command). The
+  URL is for this one file, expires in an hour and needs no key. Declaring the same name and
+  size again before the bytes arrive answers the same pending item. Then `media_get` with
+  `wait_seconds` until the status is `ready`. `ocl upload FILE…` does all of it, streamed.
+- **Loudness**: media with sound carry `audio_levels` (integrated `lufs`, `peak_db`,
+  `mean_db`). `add_clip` / `set_clip` take `target_lufs` (the server sets the volume that
+  reaches it) or `gain_db` instead of a linear `volume` (0..16). Renders report their mix's
+  `audio_levels` too.
 - **Import**: `media_import` with `url` (a public https URL; the server fetches it) or with
   `data` (base64, up to 6 MiB, with a `name`): logos, stills, short sounds you made.
 - **Download**: `media_download` and `render_download` answer a signed GET URL that works for
@@ -189,9 +216,10 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
 ## Export
 
 `render_create` (`ocl export`) queues an MP4 of the timeline as it is now: `preset` `preview`
-(fast) or `final`, the whole cut, a range (`start`, `end`) or one `chapter`. `wait_seconds`
-(up to 120 per call) waits; call `render_get` to keep waiting. When it is `ready`,
-`render_download` gives the file. `ocl export` waits, shows progress and saves the file.
+(fast) or `final`, the whole cut, a range (`start`, `end`) or one `chapter` (only the media
+inside the range has to be ready). `wait_seconds` (up to 120 per call) waits; call `render_get`
+to keep waiting. When it is `ready`, `render_download` gives the file and `audio_levels` the
+mix's loudness. `ocl export` waits, shows progress and saves the file.
 
 ## The in-app agent or direct edits
 
@@ -383,28 +411,16 @@ ocl edit title "Ada Lovelace" --subtitle "Head of Software" --preset lower-third
 ocl frame 0:13 -w 960 -o lower-third.jpg
 ```
 
+A second title over the same frames does not replace the first: it goes on the next free
+overlay track (a new "Titles 2" when needed) and the answer says so. Send
+`"placement": "overwrite"` to replace instead. When the box would sit on the black bars of a
+letterboxed picture under it (a 16:9 clip in a square cut), the answer says that too.
+
 ### A logo in the top-right corner from 2 s to 5 s
 
-Clips have no position or scale: an image fills the frame. So make a transparent PNG the size
-of the cut with the logo where it should be, and put it on V2, over the picture on V1.
-
-```sh
-magick -size 1920x1080 xc:none \( logo.png -resize 240x \) \
-  -gravity northeast -geometry +48+48 -composite logo-top-right.png
-base64 -i logo-top-right.png > logo-top-right.b64
-```
-
-```json
-{
-  "name": "media_import",
-  "arguments": {
-    "cut": "Launch teaser",
-    "name": "logo-top-right.png",
-    "data": "iVBORw0KGgoAAAANSUhEUg…",
-    "wait_seconds": 60
-  }
-}
-```
+Upload the logo once (media_upload, or let `ocl` do it), then place it on V2, over the picture
+on V1, at 15 % of its fitted size in the top-right corner. `position` keeps a margin of 4 % of
+the frame's short side; `margin` changes it.
 
 ```json
 {
@@ -412,19 +428,25 @@ base64 -i logo-top-right.png > logo-top-right.b64
   "arguments": {
     "cut": "Launch teaser",
     "ops": [
-      {"op": "add_clip", "media": "logo-top-right.png", "track": "V2", "start": "2s",
-       "duration": "3s", "fit": "contain"}
+      {"op": "add_clip", "media": "logo.png", "track": "V2", "start": "2s", "duration": "3s",
+       "position": "top_right", "scale": 0.15}
     ]
   }
 }
 ```
 
-`ocl` uploads a local file named in `add-clip` by itself:
+The answer says where it went ("top right, 15 %") and the clip's `transform` (`{x, y, scale}`)
+is in `cut_get`. Move it later with `set_clip` (`position`, `scale`, or an exact `transform`;
+`transform: null` puts it back to the full frame). `ocl` uploads a local file named in
+`add-clip` by itself:
 
 ```sh
-ocl edit add-clip ./logo-top-right.png --track V2 --at 2s --duration 3s --fit contain
+ocl edit add-clip ./logo.png --track V2 --at 2s --duration 3s --position top-right --scale 0.15
 ocl frame 3s -o logo.jpg
 ```
+
+A title moves the same way: `{"op": "title", "text": "Week one", "position": "top_left"}`
+puts its block in the top-left corner (its `align` still picks the look).
 
 ### Trim every clip to 4 seconds and close the gaps
 
@@ -499,8 +521,29 @@ ocl show --json | jq '[.scenes[] | {op: "group_chapter", scenes: [.id], name: .n
 
 ### Replace a clip's media
 
-There is no "swap media" op: lift the old clip and place the new file over the same frames.
-Read the old clip's `start` and `duration` first (here 240 and 180 frames, named "Intro").
+`set_clip` with `media` swaps the file under a clip and keeps its place, length, in point,
+speed, fades and transition; when the new file is shorter the clip is clamped and the answer
+says so.
+
+```json
+{
+  "name": "cut_edit",
+  "arguments": {
+    "cut": "Launch teaser",
+    "ops": [{"op": "set_clip", "clips": ["Intro"], "media": "intro-take-2.mp4"}]
+  }
+}
+```
+
+```sh
+ocl upload intro-take-2.mp4 --wait
+ocl edit set-clip Intro --media intro-take-2.mp4
+```
+
+### Music under the whole cut at -16 LUFS
+
+`end: "end"` makes the clip run to the cut's end; `target_lufs` sets the volume from the
+music's measured loudness (`media_get` shows `audio_levels`), and a fade closes it.
 
 ```json
 {
@@ -508,25 +551,49 @@ Read the old clip's `start` and `duration` first (here 240 and 180 frames, named
   "arguments": {
     "cut": "Launch teaser",
     "ops": [
-      {"op": "delete", "clips": ["Intro"], "ripple": false},
-      {"op": "add_clip", "media": "intro-take-2.mp4", "track": "V1", "start": 240,
-       "duration": 180, "name": "Intro", "id": "c_intro2"},
-      {"op": "transition", "clip": "c_intro2", "kind": "crossfade", "duration": "0.5s"}
+      {"op": "add_clip", "media": "music.wav", "track": "A1", "start": 0, "end": "end",
+       "target_lufs": -16, "id": "c_music"},
+      {"op": "set_clip", "clips": ["c_music"], "fade_out": "2s"}
     ]
   }
 }
 ```
 
-Leave out the transition when the old clip had none (`transition_in` in `cut_get`).
-
 ```sh
-ocl upload intro-take-2.mp4 --wait
-ocl edit lift Intro
-ocl edit add-clip intro-take-2.mp4 --track V1 --at 240 --duration 180 --name Intro
+ocl edit add-clip music.wav --track A1 --at 0 --end end --target-lufs -16
 ```
 
-The two `ocl edit` lines are two batches; put both ops in one file with `--ops` to make it
-one change.
+If you later trim the picture with `sync_lock`, the answer says when the music now runs past
+the end, and how to trim it.
+
+### Crossfades: which clips move
+
+A `transition` needs frames from both sides of the cut. Without `mode` it does what the
+editor does: it uses the incoming clip's head handle first (that clip starts earlier), then
+the outgoing clip's tail (it runs longer), and only what is still missing moves the incoming
+and later clips earlier. Say which you want:
+
+- `"mode": "overlap"`: no handles; the incoming clip and everything after it on the track move
+  earlier by the duration (the cut gets shorter, clip lengths stay).
+- `"mode": "extend"`: nothing moves; half the overlap comes from each clip's handle (the error
+  says how much each has when it is not enough).
+
+```json
+{
+  "name": "cut_edit",
+  "arguments": {
+    "cut": "Launch teaser",
+    "ops": [{"op": "transition", "clip": "V1#2", "kind": "crossfade", "duration": "1s",
+             "mode": "extend"}]
+  }
+}
+```
+
+```sh
+ocl edit crossfade "V1#2" --duration 1s --mode extend
+```
+
+The answer's `changes` lists every clip that moved or got longer, with before -> after.
 
 ### Export the Intro chapter and download it
 
@@ -625,8 +692,9 @@ ocl version restore 41 --yes
 
 ### Undo my last batch
 
-`"last"` is your newest batch on the cut that is not undone. Undoing it again is redo. Changes
-other people made since stay.
+`"last"` is your newest edit on the cut that is not undone, so undoing `"last"` twice steps back
+two edits; `"redo"` redoes your newest undo (until you edit again). Changes other people made
+since stay. The answer lists the `changes` it made.
 
 ```json
 {"name": "cut_undo", "arguments": {"cut": "Launch teaser", "batch": "last", "dry_run": true}}
@@ -642,9 +710,14 @@ An older batch: find its `batch_id` in the activity feed.
 {"name": "cut_activity", "arguments": {"cut": "Launch teaser", "limit": 20}}
 ```
 
+```json
+{"name": "cut_undo", "arguments": {"cut": "Launch teaser", "batch": "redo"}}
+```
+
 ```sh
 ocl undo --dry-run
 ocl undo
+ocl redo
 ocl activity --limit 20
 ocl undo --batch 9a1c0e44-3b7f-4c1d-9e0a-5f2b8d6c1a70
 ```

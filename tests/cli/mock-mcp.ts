@@ -203,6 +203,7 @@ function mediaOut(m: MediaRow) {
     width: 1920,
     height: 1080,
     has_audio: true,
+    audio_levels: m.mime.startsWith("image/") ? null : { lufs: -23.1, peak_db: -3.2, mean_db: -26.4 },
     used_by: [],
     created_by: MAYA.email,
     created_at: iso(5),
@@ -223,6 +224,7 @@ function renderOut(r: NonNullable<MockState["render"]>, base: string) {
     error: r.status === "failed" ? "ffmpeg exited 1" : null,
     size: r.status === "ready" ? MP4.length : null,
     duration_frames: 90,
+    audio_levels: r.status === "ready" ? { lufs: -16.2, peak_db: -1.1, mean_db: -19.5 } : null,
     watch_url: `${base}/w/${RENDER_ID}`,
     by: MAYA,
     created_at: iso(1),
@@ -319,7 +321,7 @@ const H: Record<string, ToolHandler> = {
     const dry = a.dry_run === true;
     const results = ops.map((op, index) => ({ index, op: String(op.op), summary: `${String(op.op)} ok`, clips: ["c_new"], frame: null, changed: true }));
     return {
-      structured: { written: !dry, dry_run: dry, batch_id: dry ? null : "b_0001", summary: `${ops.length} op${ops.length === 1 ? "" : "s"}`, results, clips: ["c_new"], duration_frames: 90, duration_tc: "0:03", log_id: dry ? null : "l_1", audit_id: "a_1" },
+      structured: { written: !dry, dry_run: dry, batch_id: dry ? null : "b_0001", summary: `${ops.length} op${ops.length === 1 ? "" : "s"}`, results, changes: [{ kind: "clip", id: "c_new", name: "Intro", action: "created", before: null, after: { start: 0, end: 90, track: "V1" }, text: "created “Intro” (c_new) on V1 0:00–0:03" }], clips: ["c_new"], duration_frames: 90, duration_tc: "0:03", log_id: dry ? null : "l_1", audit_id: "a_1" },
       text: `${dry ? "Dry run (nothing written): " : "Applied "}${ops.map((o) => String(o.op)).join(", ")}.`,
     };
   },
@@ -328,7 +330,7 @@ const H: Record<string, ToolHandler> = {
     if ("error" in c) return c;
     return { structured: { doc: { format: "orb-cut/1", fps: FPS, width: 1920, height: 1080, tracks: [] }, version: 7, updated_at: iso() }, text: "Version 7." };
   },
-  cut_doc_put: (a) => ({ structured: { written: a.dry_run !== true, dry_run: a.dry_run === true, version: 8, repaired: false, change: "replaced the timeline", batch_id: a.dry_run === true ? null : "b_0002" }, text: "Replaced the timeline (version 8)." }),
+  cut_doc_put: (a) => ({ structured: { written: a.dry_run !== true, dry_run: a.dry_run === true, version: 8, repaired: false, change: "replaced the timeline", changes: [{ kind: "sequence", id: "sequence", name: "sequence", action: "changed", fields: [{ field: "background", from: "#000000", to: "#101418" }], text: "changed the sequence background #000000 -> #101418" }], ignored_fields: [], batch_id: a.dry_run === true ? null : "b_0002" }, text: "Replaced the timeline (version 8)." }),
   cut_frame: (a, { mock }) => {
     const c = resolveCut(mock, a.cut);
     if ("error" in c) return c;
@@ -363,7 +365,8 @@ const H: Record<string, ToolHandler> = {
     const token = createHash("sha256").update(id).digest("hex").slice(0, 24);
     mock.state.uploads.set(token, { media: id, size: Number(a.size), mime });
     const m = mock.state.media.at(-1)!;
-    return { structured: { media: mediaOut(m), upload: transfer(`${base}/transfer/upload/${token}`, "PUT", { "content-type": mime }, Number(a.size)) }, text: `Upload ${m.name}: PUT the bytes.` };
+    const upload = transfer(`${base}/transfer/upload/${token}`, "PUT", { "content-type": mime }, Number(a.size));
+    return { structured: { media: mediaOut(m), upload, reused: false, uploads: [{ media: mediaOut(m), upload, reused: false }] }, text: `Upload ${m.name}: PUT the bytes.` };
   },
   media_import: (a, { mock }) => {
     const c = resolveCut(mock, a.cut);

@@ -11,9 +11,14 @@
  *   that is possible without a collision (a track whose content straddles the edit point stays).
  * - Transitions: removing or moving one clip of a transition pair drops the transition
  *   (the incoming clip's head is restored where that is needed to stay legal).
+ * - Scenes and markers follow clip starts (cut-lite): a scene boundary or marker sitting on the
+ *   start of a clip that a ripple shifts moves with that clip (so scenes made from clips keep
+ *   their boundaries on the clips' starts, crossfades included); any other frame inside a removed
+ *   stretch closes up to its start.
  */
 import { sceneOrder, trackClips } from "./doc";
 import { newId } from "./ids";
+import { VOLUME_MAX } from "./loudness";
 import { applyEdit, Draft, type Edit, type Op } from "./ops";
 import {
   CHAPTER_COLORS,
@@ -279,26 +284,38 @@ function clearRange(d: Draft, trackId: string, a: number, b: number, exclude: Se
 /** frame map for removing [r0, r1) from the timeline */
 const removalMap = (r0: number, r1: number) => (f: number) => (f >= r1 ? f - (r1 - r0) : f > r0 ? r0 : f);
 
-/** shift scenes and markers for a ripple at `at` by `delta` (delta < 0 removes [at+delta, at)) */
-function rippleSequence(d: Draft, at: number, delta: number): void {
+/**
+ * Shift scenes and markers for a ripple at `at` by `delta` (delta < 0 removes [at+delta, at)).
+ * `follow` (old frame -> new frame): the starts of clips this ripple shifted on the edited track;
+ * a scene boundary or marker on one of those frames moves with the clip (cut-lite: with a
+ * transition the incoming clip starts inside the removed stretch, and a scene made from it would
+ * otherwise close up to the outgoing clip's new end). When following would make scenes overlap
+ * or vanish where the plain shift doesn't, the plain shift is used.
+ */
+function rippleSequence(d: Draft, at: number, delta: number, follow?: ReadonlyMap<number, number>): void {
   if (!delta) return;
+  const removal = delta < 0 ? removalMap(at + delta, at) : null;
+  const plain = (f: number, end: boolean) => (removal ? removal(f) : (end ? f > at : f >= at) ? f + delta : f);
+  const at2 = (f: number, end: boolean, fol: boolean) => (fol ? follow?.get(f) : undefined) ?? plain(f, end);
+  const mapScenes = (fol: boolean) => d.list("scenes").map((s) => ({ id: s.id, start: at2(s.start, false, fol), end: at2(s.end, true, fol) }));
+  const base = mapScenes(false);
+  let scenes = base;
+  if (follow?.size) {
+    const fol = mapScenes(true);
+    const gone = new Set(base.filter((s) => s.end <= s.start).map((s) => s.id));
+    const kept = fol.filter((s) => s.end > s.start).sort((a, b) => a.start - b.start);
+    const okGone = fol.every((s) => s.end > s.start || gone.has(s.id));
+    const okOrder = kept.every((s, i) => i === 0 || kept[i - 1].end <= s.start);
+    if (okGone && okOrder) scenes = fol;
+  }
   const removed: string[] = [];
-  if (delta > 0) {
-    for (const s of d.list("scenes")) {
-      const start = s.start >= at ? s.start + delta : s.start;
-      const end = s.end > at ? s.end + delta : s.end;
-      d.set("scenes", s.id, { start, end });
-    }
-    for (const m of d.list("markers")) if (m.frame >= at) d.set("markers", m.id, { frame: m.frame + delta });
-  } else {
-    const map = removalMap(at + delta, at);
-    for (const s of d.list("scenes")) {
-      const start = map(s.start);
-      const end = map(s.end);
-      if (end <= start) removed.push(s.id);
-      else d.set("scenes", s.id, { start, end });
-    }
-    for (const m of d.list("markers")) d.set("markers", m.id, { frame: map(m.frame) });
+  for (const s of scenes) {
+    if (s.end <= s.start) removed.push(s.id);
+    else d.set("scenes", s.id, { start: s.start, end: s.end });
+  }
+  for (const m of d.list("markers")) {
+    const f = follow?.get(m.frame) ?? plain(m.frame, false);
+    if (f !== m.frame) d.set("markers", m.id, { frame: f });
   }
   if (removed.length) removeScenesRaw(d, removed);
 }
@@ -640,8 +657,8 @@ export function trimClip(doc: CutDoc, id: string, edge: "start" | "end", frame: 
     d.set("clips", id, { out: c.in + n, fade_out: Math.min(c.fade_out, actualEnd - c.start), fade_in: Math.min(c.fade_in, actualEnd - c.start) });
     if (opts.ripple) {
       const delta = actualEnd - end;
-      for (const o of clipsOn(d, c.track)) if (o.id !== id && o.start > c.start) d.set("clips", o.id, { start: o.start + delta });
-      if (sync) syncOthers(d, c.track, end, delta);
+      const follow = shiftLater(d, c, delta);
+      if (sync) syncOthers(d, c.track, end, delta, follow);
     }
     dropDangling(d);
     return d.finish(opts.ripple ? "clip.rippleTrim" : "clip.trim", `${label(!!opts.ripple)} clip`, `trimmed ${c.name ? `“${c.name}”` : "a clip"}`, { coalesce: `trim:${id}`, select: { clips: [id] } });
@@ -668,8 +685,8 @@ export function trimClip(doc: CutDoc, id: string, edge: "start" | "end", frame: 
     const newEnd = c.start + Math.round((out - inn) / s);
     d.set("clips", id, { in: inn, out, fade_in: Math.min(c.fade_in, newEnd - c.start), fade_out: Math.min(c.fade_out, newEnd - c.start) });
     const delta = newEnd - end;
-    for (const o of clipsOn(d, c.track)) if (o.id !== id && o.start > c.start) d.set("clips", o.id, { start: o.start + delta });
-    if (sync) syncOthers(d, c.track, end, delta);
+    const follow = shiftLater(d, c, delta);
+    if (sync) syncOthers(d, c.track, end, delta, follow);
     dropDangling(d);
     return d.finish("clip.rippleTrim", "Ripple trim clip", `trimmed ${c.name ? `“${c.name}”` : "a clip"}`, { coalesce: `trim:${id}`, select: { clips: [id] } });
   }
@@ -697,8 +714,23 @@ export function trimClip(doc: CutDoc, id: string, edge: "start" | "end", frame: 
   return d.finish("clip.trim", "Trim clip", `trimmed ${c.name ? `“${c.name}”` : "a clip"}`, { coalesce: `trim:${id}`, select: { clips: [id] } });
 }
 
-/** sync-lock companion of a ripple on one track: other tracks, scenes, markers */
-function syncOthers(d: Draft, trackId: string, at: number, delta: number): void {
+/**
+ * Shift every clip on `c`'s track that starts after `c` by `delta` (a ripple of `c`'s length);
+ * returns their old -> new starts, for scenes and markers to follow (rippleSequence).
+ */
+function shiftLater(d: Draft, c: Clip, delta: number): Map<number, number> {
+  const follow = new Map<number, number>();
+  if (!delta) return follow;
+  for (const o of clipsOn(d, c.track)) {
+    if (o.id === c.id || o.start <= c.start) continue;
+    follow.set(o.start, o.start + delta);
+    d.set("clips", o.id, { start: o.start + delta });
+  }
+  return follow;
+}
+
+/** sync-lock companion of a ripple on one track: other tracks, scenes, markers (`follow`: see rippleSequence) */
+function syncOthers(d: Draft, trackId: string, at: number, delta: number, follow?: ReadonlyMap<number, number>): void {
   if (!delta) return;
   for (const t of d.list("tracks")) {
     if (t.id === trackId || t.locked) continue;
@@ -706,7 +738,7 @@ function syncOthers(d: Draft, trackId: string, at: number, delta: number): void 
     if (delta < 0 && clips.some((c) => c.start < at && clipEnd(c) > at + delta)) continue;
     for (const c of shiftable(d, t.id, at)) d.set("clips", c.id, { start: Math.max(0, c.start + delta) });
   }
-  rippleSequence(d, at, delta);
+  rippleSequence(d, at, delta, follow);
 }
 
 /** clips that follow a ripple at `at`: those starting there or later, except the incoming clip
@@ -771,7 +803,7 @@ export function setClips(doc: CutDoc, ids: Iterable<string>, patch: Partial<Clip
     if (p.fade_in !== undefined) p.fade_in = Math.max(0, Math.min(dur, Math.round(p.fade_in)));
     if (p.fade_out !== undefined) p.fade_out = Math.max(0, Math.min(dur, Math.round(p.fade_out)));
     if (p.opacity !== undefined) p.opacity = Math.max(0, Math.min(1, p.opacity));
-    if (p.volume !== undefined) p.volume = Math.max(0, Math.min(4, p.volume));
+    if (p.volume !== undefined) p.volume = Math.max(0, Math.min(VOLUME_MAX, p.volume));
     if (p.generator !== undefined && c.media !== null) delete p.generator;
     d.set("clips", c.id, p as Record<string, unknown>);
   }
@@ -781,6 +813,31 @@ export function setClips(doc: CutDoc, ids: Iterable<string>, patch: Partial<Clip
 }
 
 export const setVolume = (doc: CutDoc, ids: Iterable<string>, volume: number) => setClips(doc, ids, { volume }, "Change volume", { coalesce: "volume" });
+
+/**
+ * Swap a media clip's media (cut-lite): it keeps its place, in point, speed, fades and
+ * transitions; `out` is clamped to the new media's length (an `in` at or past that length starts
+ * over at 0), fades to the new length, transitions retimed to the new overlap. null: not a media
+ * clip, a locked track, or the same media.
+ */
+export function setClipMedia(doc: CutDoc, id: string, mediaId: string, opts: EditOptions = {}): Edit | null {
+  const d = new Draft(doc);
+  const c = d.get("clips", id);
+  if (!c || isLocked(d, c.track) || c.media === null || c.media === mediaId) return null;
+  const lim = sourceLimit(doc, { media: mediaId }, opts.media);
+  let inn = c.in;
+  let out = c.out;
+  if (lim !== null && out > lim) {
+    if (inn >= lim) {
+      out = Math.min(out - inn, lim);
+      inn = 0;
+    } else out = lim;
+  }
+  const dur = clipDuration({ in: inn, out, speed: c.speed });
+  d.set("clips", id, { media: mediaId, in: inn, out, fade_in: Math.min(c.fade_in, dur), fade_out: Math.min(c.fade_out, dur) });
+  dropDangling(d);
+  return d.finish("clip.media", "Replace media", "replaced a clip's media", { select: { clips: [id] } });
+}
 export const setOpacity = (doc: CutDoc, ids: Iterable<string>, opacity: number) => setClips(doc, ids, { opacity }, "Change opacity", { coalesce: "opacity" });
 export const setFades = (doc: CutDoc, ids: Iterable<string>, fades: { fade_in?: number; fade_out?: number }) => setClips(doc, ids, fades, "Change fades", { coalesce: "fades" });
 
@@ -819,8 +876,8 @@ export function setSpeed(doc: CutDoc, ids: Iterable<string>, speed: number, opts
     d.set("clips", c.id, { fade_in: Math.min(cur.fade_in, dur), fade_out: Math.min(cur.fade_out, dur) });
     if (ripple) {
       const delta = clipEnd(cur) - oldEnd;
-      for (const o of clipsOn(d, c.track)) if (o.id !== c.id && o.start > c.start) d.set("clips", o.id, { start: o.start + delta });
-      if (sync) syncOthers(d, c.track, oldEnd, delta);
+      const follow = shiftLater(d, cur, delta);
+      if (sync) syncOthers(d, c.track, oldEnd, delta, follow);
     }
   }
   dropDangling(d);
@@ -834,7 +891,100 @@ export function setSpeed(doc: CutDoc, ids: Iterable<string>, speed: number, opts
  * clip's tail handle, and only then by pulling the incoming clip (and the rest of the track)
  * earlier.
  */
-export function setTransition(doc: CutDoc, id: string, tr: Transition | null, opts: EditOptions = {}): Edit | null {
+/**
+ * How a transition gets its overlap (cut-lite, FIXES D2). Absent: the editor's rule (see
+ * setTransition). "overlap": no handles; the incoming clip and every later clip on its track move
+ * earlier by the missing frames (clip lengths kept, the cut gets shorter; with `sync` the other
+ * tracks, scenes and markers ripple too). "extend": nothing moves; the overlap comes from source
+ * handles, centred on the edit (half from the incoming clip's head handle, half from the outgoing
+ * clip's tail handle, the other side giving more when one has less); null when they don't add up
+ * (transitionRoom says how much each side has).
+ */
+export type TransitionMode = "overlap" | "extend";
+
+export interface TransitionRoom {
+  /** the outgoing clip (null: none touching) */
+  prev: string | null;
+  /** frames the clips already overlap */
+  overlap: number;
+  /** the longest transition the clips allow (lengths and neighbouring transitions), before handles */
+  max: number;
+  /** timeline frames the incoming clip can reach earlier from its source head handle (up to `max - overlap`) */
+  head: number;
+  /** timeline frames the outgoing clip can run later from its source tail handle (up to `max - overlap`) */
+  tail: number;
+}
+
+/** what a transition into `id` has to work with (null: no clip, a locked track, or nothing to blend from) */
+export function transitionRoom(doc: CutDoc, id: string, opts: EditOptions = {}): TransitionRoom | null {
+  const c = doc.clips.find((x) => x.id === id);
+  if (!c || isLocked(new Draft(doc), c.track)) return null;
+  const p = previousClip(doc, c);
+  if (!p || clipEnd(p) < c.start) return null;
+  const lim = transitionLimit(doc, p, c);
+  const overlap = clipEnd(p) - c.start;
+  const room = Math.max(0, lim - overlap);
+  return { prev: p.id, overlap, max: Math.max(0, lim), head: headExtension(doc, c, room, opts).frames, tail: tailExtension(doc, p, room, opts) };
+}
+
+/** the longest transition between p and c: lengths, and never three clips at once */
+function transitionLimit(doc: CutDoc, p: Clip, c: Clip, want = Infinity): number {
+  let F = Math.min(Math.round(want), clipDuration(p) - 1, clipDuration(c) - 1);
+  // never three clips at once: c may not reach back into p's own incoming transition
+  const q = p.transition_in ? transitionPartner(doc, p) : null;
+  if (q) F = Math.min(F, clipEnd(p) - clipEnd(q));
+  // p's tail may not reach c's own outgoing transition
+  const nxt = nextClip(doc, c);
+  if (nxt && nxt.start < clipEnd(c)) F = Math.min(F, nxt.start - c.start);
+  return F;
+}
+
+/** the incoming clip's head handle: up to `want` timeline frames earlier, its end staying put (at speed != 1 in whole source frames) */
+function headExtension(doc: CutDoc, c: Clip, want: number, opts: EditOptions): { frames: number; patch: { in: number; out: number; start: number } | null } {
+  if (want <= 0) return { frames: 0, patch: null };
+  const s = c.speed || 1;
+  const still = isStill(doc, c, opts.media) && sourceLimit(doc, c, opts.media) === null;
+  const end = clipEnd(c);
+  const at = (hs: number) => {
+    const inn = c.in - hs;
+    const r = still && inn < 0 ? { in: 0, out: c.out - inn } : { in: inn, out: c.out };
+    return { ...r, start: end - Math.round((r.out - r.in) / s) };
+  };
+  let hs = Math.floor(Math.min(want, c.start) * s + 1e-9);
+  if (!still) hs = Math.min(hs, c.in);
+  while (hs > 0 && (at(hs).start < 0 || c.start - at(hs).start > want)) hs--;
+  if (hs <= 0) return { frames: 0, patch: null };
+  const r = at(hs);
+  return { frames: c.start - r.start, patch: r };
+}
+
+/** the outgoing clip's tail handle: up to `want` timeline frames later */
+function tailExtension(doc: CutDoc, p: Clip, want: number, opts: EditOptions): number {
+  if (want <= 0) return 0;
+  const ps = p.speed || 1;
+  const lim = sourceLimit(doc, p, opts.media);
+  const pstill = isStill(doc, p, opts.media) && lim === null;
+  const avail = pstill || lim === null ? want : Math.floor((lim - p.out) / ps + 1e-9);
+  return Math.max(0, Math.min(want, avail));
+}
+
+/** extend p's tail by `t` timeline frames (in whole source frames); returns the frames gained */
+function extendTail(d: Draft, p: Clip, t: number): number {
+  if (t <= 0) return 0;
+  const pe = clipEnd(p);
+  d.set("clips", p.id, { out: p.in + srcFrames(clipDuration(p) + t, p.speed || 1) });
+  return clipEnd(d.get("clips", p.id)!) - pe;
+}
+
+/**
+ * Add, retime or remove (`tr` null) the transition into clip `id`. The overlap it needs, when the
+ * clips don't overlap enough yet (`opts.mode`, see TransitionMode; absent = the editor's rule):
+ * first the incoming clip's head handle (it starts earlier, its end stays), then the outgoing
+ * clip's tail handle (it runs longer), and only then by pulling the incoming clip and every later
+ * clip on its track earlier (no other track, scene or marker moves). A shorter transition trims
+ * the incoming clip's head ("overlap": moves it and the later clips later instead).
+ */
+export function setTransition(doc: CutDoc, id: string, tr: Transition | null, opts: EditOptions & { mode?: TransitionMode } = {}): Edit | null {
   const d = new Draft(doc);
   const c = d.get("clips", id);
   if (!c || isLocked(d, c.track)) return null;
@@ -847,47 +997,41 @@ export function setTransition(doc: CutDoc, id: string, tr: Transition | null, op
   if (!p) return null;
   const pe = clipEnd(p);
   if (pe < c.start) return null; // a gap: nothing to blend from
-  let F = Math.min(Math.round(tr.frames), clipDuration(p) - 1, clipDuration(c) - 1);
-  // never three clips at once: c may not reach back into p's own incoming transition
-  const q = p.transition_in ? transitionPartner(d.doc, p) : null;
-  if (q) F = Math.min(F, pe - clipEnd(q));
-  // p's tail may not reach c's own outgoing transition
-  const nxt = nextClip(d.doc, c);
-  if (nxt && nxt.start < clipEnd(c)) F = Math.min(F, nxt.start - c.start);
-  if (F < 1) return null;
+  const F = transitionLimit(d.doc, p, c, tr.frames);
   if (F < 1) return null;
   const O = pe - c.start;
   let need = F - O;
-  const s = c.speed || 1;
-  if (need > 0) {
-    // incoming head handle (end stays put; at speed != 1 in whole source frames)
-    const still = isStill(doc, c, opts.media) && sourceLimit(doc, c, opts.media) === null;
-    const end = clipEnd(c);
-    const at = (hs: number) => {
-      const inn = c.in - hs;
-      const r = still && inn < 0 ? { in: 0, out: c.out - inn } : { in: inn, out: c.out };
-      return { ...r, start: end - Math.round((r.out - r.in) / s) };
-    };
-    let hs = Math.floor(Math.min(need, c.start) * s + 1e-9);
-    if (!still) hs = Math.min(hs, c.in);
-    while (hs > 0 && (at(hs).start < 0 || c.start - at(hs).start > need)) hs--;
-    if (hs > 0) {
-      const r = at(hs);
-      d.set("clips", id, r);
-      need -= c.start - r.start;
+  if (opts.mode === "overlap" && need !== 0) {
+    // no handles: the incoming clip and the rest of its track move by -need (lengths kept)
+    const follow = new Map<number, number>();
+    for (const o of clipsOn(d, c.track)) {
+      if (o.id !== id && o.start <= c.start) continue;
+      follow.set(o.start, o.start - need);
+      d.set("clips", o.id, { start: o.start - need });
     }
-    // outgoing tail handle
-    if (need > 0) {
-      const ps = p.speed || 1;
-      const lim = sourceLimit(doc, p, opts.media);
-      const pstill = isStill(doc, p, opts.media) && lim === null;
-      const availTail = pstill ? need : lim === null ? need : Math.floor((lim - p.out) / ps + 1e-9);
-      const t = Math.max(0, Math.min(need, availTail));
-      if (t > 0) {
-        d.set("clips", p.id, { out: p.in + srcFrames(clipDuration(p) + t, ps) });
-        need -= clipEnd(d.get("clips", p.id)!) - pe;
-      }
+    if (opts.sync) syncOthers(d, c.track, c.start, -need, follow);
+  } else if (opts.mode === "extend" && need > 0) {
+    // nothing moves: half from each side's source handle, the other side giving more
+    const headMax = headExtension(doc, c, need, opts).frames;
+    const tailMax = tailExtension(doc, p, need, opts);
+    if (headMax + tailMax < need) return null;
+    let tailWant = Math.min(tailMax, Math.floor(need / 2));
+    let headWant = need - tailWant;
+    if (headWant > headMax) {
+      headWant = headMax;
+      tailWant = need - headWant;
     }
+    const h = headExtension(doc, c, headWant, opts);
+    if (h.patch) d.set("clips", id, h.patch);
+    extendTail(d, p, need - h.frames);
+  } else if (need > 0) {
+    // the editor's rule: incoming head handle, then outgoing tail handle, then pull
+    const h = headExtension(doc, c, need, opts);
+    if (h.patch) {
+      d.set("clips", id, h.patch);
+      need -= h.frames;
+    }
+    if (need > 0) need -= extendTail(d, p, tailExtension(doc, p, need, opts));
     // pull the incoming clip and the rest of the track earlier
     if (need > 0) {
       const cur = d.get("clips", id)!;

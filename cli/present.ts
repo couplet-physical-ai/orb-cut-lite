@@ -5,6 +5,7 @@
  */
 import type { Ctx } from "./context";
 import type { ToolResult } from "./mcp";
+import { cliText, type HintScope } from "./hints";
 import { resultText } from "./mcp";
 import { ago, bytes, clock, table, truncate, type Out } from "./output";
 
@@ -16,44 +17,46 @@ const person = (p: unknown): string => {
 };
 const tcOrFrames = (o: Obj, f: string): string => s(o[`${f}_tc`] ?? o[f]);
 
-type Columns = { header: string[]; row: (o: Obj) => string[] };
+/** cut a long cell short (only on a terminal without --full: agents and pipes get every character) */
+type Cut = (s: string, n: number) => string;
+type Columns = { header: string[]; row: (o: Obj, t: Cut) => string[] };
 
 /** the list keys of list outputs, and how to show their rows */
 export const LIST_VIEWS: Record<string, Columns> = {
   cuts: {
     header: ["NAME", "ROLE", "LENGTH", "UPDATED", "ID"],
-    row: (o) => [truncate(s(o.name), 40), s(o.role), clock(o.duration_frames as number, o.fps as number), ago(o.updated_at as string), s(o.id)],
+    row: (o, t) => [t(s(o.name), 40), s(o.role), clock(o.duration_frames as number, o.fps as number), ago(o.updated_at as string), s(o.id)],
   },
   media: {
-    header: ["NAME", "KIND", "SIZE", "STATUS", "LENGTH", "USED", "ID"],
-    row: (o) => [truncate(s(o.name), 40), s(o.kind), typeof o.size === "number" ? bytes(o.size) : "-", s(o.status), o.duration_seconds != null && o.kind !== "image" ? `${Number(o.duration_seconds).toFixed(1)} s` : "-", String(Array.isArray(o.used_by) ? o.used_by.length : 0), s(o.id)],
+    header: ["NAME", "KIND", "SIZE", "STATUS", "LENGTH", "LOUDNESS", "USED", "ID"],
+    row: (o, t) => [t(s(o.name), 40), s(o.kind), typeof o.size === "number" ? bytes(o.size) : "-", s(o.status), o.duration_seconds != null && o.kind !== "image" ? `${Number(o.duration_seconds).toFixed(1)} s` : "-", loudness(o.audio_levels), String(Array.isArray(o.used_by) ? o.used_by.length : 0), s(o.id)],
   },
   renders: {
     header: ["ID", "STATUS", "PRESET", "PROGRESS", "SIZE", "BY", "CREATED"],
     row: (o) => {
       const p = o.progress as Obj | null;
-      return [s(o.id), s(o.status), s(o.preset), p && typeof p.percent === "number" ? `${Math.round(p.percent)}%` : o.status === "ready" ? "100%" : "-", typeof o.size === "number" ? bytes(o.size) : "-", person(o.by), ago(o.created_at as string)];
+      return [s(o.id), s(o.status), s(o.preset), overallPercent(o, p), typeof o.size === "number" ? bytes(o.size) : "-", person(o.by), ago(o.created_at as string)];
     },
   },
   runs: {
     header: ["ID", "STATUS", "MODEL", "EDITS", "BY", "WHEN", "PROMPT"],
-    row: (o) => [s(o.id), s(o.status), s(o.model), s(o.edits, "0"), person(o.by), ago(o.created_at as string), truncate(s(o.prompt).replace(/\s+/g, " "), 50)],
+    row: (o, t) => [s(o.id), s(o.status), s(o.model), s(o.edits, "0"), person(o.by), ago(o.created_at as string), t(s(o.prompt).replace(/\s+/g, " "), 50)],
   },
   versions: {
     header: ["N", "KIND", "WHEN", "BY", "SUMMARY"],
-    row: (o) => [s(o.n), s(o.kind), ago(o.created_at as string), person(o.by), truncate(s(o.summary), 60)],
+    row: (o, t) => [s(o.n), s(o.kind), ago(o.created_at as string), person(o.by), t(s(o.summary), 60)],
   },
   entries: {
-    header: ["WHEN", "WHO", "SUMMARY", "BATCH"],
-    row: (o) => [ago(o.at as string), s(o.name ?? o.by), truncate(s(o.summary), 70) + (o.undone ? " (undone)" : ""), s(o.batch_id)],
+    header: ["WHEN", "WHO", "SUMMARY", "BATCH", "RUN", "ID"],
+    row: (o, t) => [ago(o.at as string), s(o.name ?? o.by), t(s(o.summary), 70) + (o.undone ? " (undone)" : ""), s(o.batch_id), s(o.run_id), s(o.id)],
   },
   messages: {
     header: ["WHEN", "WHO", "ROLE", "TEXT"],
-    row: (o) => [ago(o.at as string), s(o.name ?? o.by), s(o.role), truncate(s(o.text, "").replace(/\s+/g, " "), 80)],
+    row: (o, t) => [ago(o.at as string), s(o.name ?? o.by), s(o.role), t(s(o.text, "").replace(/\s+/g, " "), 80)],
   },
   keys: {
     header: ["NAME", "PREFIX", "CREATED", "LAST USED", "STATE", "ID"],
-    row: (o) => [s(o.name), s(o.prefix), ago(o.created_at as string), ago(o.last_used_at as string), o.revoked_at ? "revoked" : "active", s(o.id)],
+    row: (o) => [s(o.name), s(o.prefix), ago(o.created_at as string), ago(o.last_used_at as string), o.revoked_at ? "revoked" : o.current ? "active (this key)" : "active", s(o.id)],
   },
   members: {
     header: ["EMAIL", "NAME", "ROLE", "ADDED"],
@@ -61,24 +64,51 @@ export const LIST_VIEWS: Record<string, Columns> = {
   },
 };
 
+/** measured loudness: "-23.1 LUFS / -3.2 dBFS peak", or "-" */
+export function loudness(v: unknown): string {
+  const a = v as { lufs?: number | null; peak_db?: number | null } | null | undefined;
+  if (!a || (typeof a.lufs !== "number" && typeof a.peak_db !== "number")) return "-";
+  const n = (x: number) => x.toFixed(1);
+  return [typeof a.lufs === "number" ? `${n(a.lufs)} LUFS` : null, typeof a.peak_db === "number" ? `peak ${n(a.peak_db)} dB` : null].filter(Boolean).join(", ");
+}
+
+/** a render's whole progress (its steps together), "-" once it stopped short */
+function overallPercent(o: Obj, p: Obj | null): string {
+  if (o.status === "ready") return "100%";
+  if (o.status === "failed" || o.status === "cancelled" || !p || typeof p.percent !== "number") return "-";
+  const steps = Number(p.steps) || 1;
+  const step = Math.min(steps, Math.max(1, Number(p.step) || 1));
+  return `${Math.round(((step - 1) * 100 + Number(p.percent)) / steps)}%`;
+}
+
 const PEOPLE_SEARCH: Columns = { header: ["NAME", "EMAIL", "TITLE", "DEPARTMENT"], row: (o) => [s(o.name), s(o.email), s(o.title), s(o.department)] };
 const PRESENCE: Columns = { header: ["NAME", "EMAIL", "KIND", "AT", "SELECTION", "PLAYING"], row: (o) => [s(o.name), s(o.email), s(o.kind), tcOrFrames(o, "frame").replace(/^(\d+)$/, "$1f"), Array.isArray(o.selection) && o.selection.length ? o.selection.join(",") : "-", o.playing ? "yes" : "no"] };
 
-function printTable(out: Out, key: string, rows: Obj[], view: Columns, empty: string): void {
+function printTable(out: Out, key: string, rows: Obj[], view: Columns, empty: string, full = false): void {
   if (!rows.length) {
     if (empty) out.line(empty);
     return;
   }
-  const lines = table(rows.map(view.row), view.header);
+  let cut = false;
+  const t: Cut =
+    full || !out.io.stdout.isTTY
+      ? (x) => x
+      : (x, n) => {
+          const y = truncate(x, n);
+          if (y !== x) cut = true;
+          return y;
+        };
+  const lines = table(rows.map((o) => view.row(o, t)), view.header);
   lines.forEach((l, i) => out.line(i === 0 ? out.c.dim(l) : l));
+  if (cut) out.info(out.ec.dim("Some cells are cut short (…): --full shows them whole (--json too)."));
   void key;
 }
 
 /** print a capability's result for people */
-export function present(ctx: Ctx, capability: string, r: ToolResult): void {
+export function present(ctx: Ctx, capability: string, r: ToolResult, scope: HintScope = { capability }, opts: { full?: boolean } = {}): void {
   const out = ctx.out;
   const sc = (r.structuredContent ?? {}) as Obj;
-  const text = resultText(r).trim();
+  const text = cliText(resultText(r).trim(), scope);
   const message = text.split(/\n\s*\n/)[0]?.trim() ?? "";
   switch (capability) {
     case "people_search":
@@ -98,14 +128,28 @@ export function present(ctx: Ctx, capability: string, r: ToolResult): void {
   }
   for (const [key, view] of Object.entries(LIST_VIEWS)) {
     if (Array.isArray(sc[key]) && "next_cursor" in sc) {
-      printTable(out, key, sc[key] as Obj[], view, message || `No ${key}.`);
+      const rows = sc[key] as Obj[];
+      printTable(out, key, rows, view, message || `No ${key}.`, opts.full);
+      if (key === "entries" && rows.some((e) => e.batch_id || e.run_id)) out.info(out.ec.dim("Undo a row: ocl undo --batch BATCH (MCP/CLI edits) · ocl agent revert RUN (agent edits)"));
       if (typeof sc.next_cursor === "string" && sc.next_cursor) out.info(out.ec.dim(`More: add --cursor ${sc.next_cursor}`));
       return;
     }
     if (key === "keys" && Array.isArray(sc.keys)) {
-      printTable(out, key, sc.keys as Obj[], view, message || "No keys.");
+      printTable(out, key, sc.keys as Obj[], view, message || "No keys.", opts.full);
       return;
     }
+  }
+  if (capability === "agent_run_get" && Array.isArray(sc.steps)) {
+    if (text) out.line(text);
+    const steps = sc.steps as Obj[];
+    out.line("");
+    out.line(steps.length ? `Steps (${steps.length}):` : "Steps: none yet.");
+    for (const [i, st] of steps.entries()) {
+      const body = s(st.text, "").trim().split(/\r?\n/);
+      out.line(`  ${String(i + 1).padStart(2)}. ${st.tool ? `${String(st.tool)}: ` : ""}${body[0] ?? ""}${st.status && st.status !== "done" ? ` (${String(st.status)})` : ""}`);
+      for (const more of body.slice(1)) out.line(`      ${more}`);
+    }
+    return;
   }
   if (text) out.line(text);
   else if (Object.keys(sc).length) out.line(JSON.stringify(sc, null, 2));

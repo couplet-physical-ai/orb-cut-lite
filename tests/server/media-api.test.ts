@@ -380,9 +380,22 @@ describe.skipIf(!DB)("media api (Postgres)", () => {
     // a mono tone at volume 0.5 of lavfi's 1/8 full scale keeps its level (no stereo upmix loss)
     expect(Math.max(...f)).toBeCloseTo(0.0625, 2);
     expect((await api(`/api/media/${a.id}/thumb?t=0`, { as: alice })).status).toBe(404);
+    // its loudness is measured while it is processed (FIXES item 5): 1/16 full scale = -24.1 dBFS peak
+    expect(a.audio_levels?.peak_db).toBeCloseTo(-24.1, 0);
+    expect(a.audio_levels?.mean_db).toBeCloseTo(-27.1, 0);
+    expect(a.audio_levels?.lufs).toBeGreaterThan(-35);
+    expect(a.audio_levels?.lufs).toBeLessThan(-20);
+    // media measured before migrations/0007 (levels null) are measured in the background
+    const measured = a.audio_levels;
+    await db.query("update media set audio_levels = null where id = $1", [a.id]);
+    expect((await api<Media>(`/api/media/${a.id}`, { as: alice })).body.audio_levels).toBeNull();
+    const levels = await import("../../server/media/levels");
+    levels.resetLevelsBackfill();
+    await levels.backfillLevels();
+    expect((await api<Media>(`/api/media/${a.id}`, { as: alice })).body.audio_levels).toEqual(measured);
 
     const i = await waitFor(image.id, (m) => m.status !== "processing");
-    expect(i).toMatchObject({ status: "ready", kind: "image", width: 64, height: 48, duration_frames: null, fps: null, has_audio: false, proxy_status: "none", peaks_url: null });
+    expect(i).toMatchObject({ status: "ready", kind: "image", width: 64, height: 48, duration_frames: null, fps: null, has_audio: false, proxy_status: "none", peaks_url: null, audio_levels: null });
     expect(i.poster_url).toBeTruthy();
     const ip = await api<PeaksMeta>(`/api/media/${i.id}/peaks`, { as: alice });
     expect(ip.body).toEqual({ has_audio: false, buckets: 0, per_second: 120, duration: 0, url: null });

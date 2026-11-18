@@ -6,7 +6,9 @@
  *
  * - tools/list: name, title, the registry's description (examples included), a strict input
  *   schema (`additionalProperties: false`), an output schema (the registry's output, which also
- *   admits the error envelope), and annotations (readOnly / destructive / idempotent / openWorld).
+ *   admits the error envelope), and annotations (readOnly / destructive / idempotent / openWorld,
+ *   without the spec's defaults). Kept small (TOOLS_LIST_BUDGET): the ref/time grammar is stated
+ *   once (cut_edit's description) and cut_edit's ops are a generated catalogue (`opCatalogue`).
  * - tools/call: the result's one-line message (+ longer text) and images as content, the data as
  *   `structuredContent`; a failure is `isError: true` with "message\nHint: hint" as text and
  *   `{error: {code, message, hint?, status, details?, retry_after?}}` as structuredContent. Old v0.1
@@ -25,7 +27,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { MCP_INSTRUCTIONS, REGISTRY_VERSION } from "../shared/capabilities";
+import { MCP_INSTRUCTIONS, REFS_AND_TIMES, REGISTRY_VERSION } from "../shared/capabilities";
+import { opCatalogue } from "../shared/capabilities/catalogue";
+import { OP_NAMES } from "../shared/capabilities/ops";
 import type { CapabilityDef, CapabilityErrorBody, CapabilityResult } from "../shared/capabilities/types";
 import { cleanJsonSchema } from "./agent/ops";
 import { requireCaller, type AppEnv } from "./auth";
@@ -59,12 +63,103 @@ function jsonSchema(schema: z.ZodType, io: "input" | "output"): Record<string, u
 }
 
 /**
+ * tools/list goes to every MCP host on every connect, so its schemas carry no noise (the server
+ * validates every call with the full zod schema anyway; budget: TOOLS_LIST_BUDGET):
+ * - string bounds that say nothing to a caller (`minLength: 1`, `maxLength` up to 300) go;
+ * - a time / position (`anyOf: [integer, string]`) becomes `type: ["integer", "string"]` (its
+ *   description says the grammar; the grammar itself is stated once in cut_edit's description).
+ */
+export function compactSchema(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(compactSchema);
+  if (!v || typeof v !== "object") return v;
+  const o = v as Record<string, unknown>;
+  const any = o.anyOf;
+  if (Array.isArray(any) && any.length === 2 && any.every((x) => x && typeof x === "object" && Object.keys(x).every((k) => ["type", "minimum", "maximum", "minLength", "maxLength"].includes(k)))) {
+    const types = any.map((x) => (x as { type?: unknown }).type);
+    if (types.includes("integer") && types.includes("string")) {
+      const out: Record<string, unknown> = { type: ["integer", "string"] };
+      for (const [k, x] of Object.entries(o)) if (k !== "anyOf") out[k] = compactSchema(x);
+      return out;
+    }
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(o)) {
+    if (k === "minLength" && x === 1) continue;
+    if (k === "maxLength" && typeof x === "number" && x <= 300) continue;
+    out[k] = compactSchema(x);
+  }
+  return out;
+}
+
+/**
+ * tools/list (name, title, description, inputSchema, annotations of every tool) stays under this
+ * many bytes of JSON: 96 KB before phase 3, ~55 KB now (cut_edit's op catalogue, the ref/time
+ * grammar stated once, short field text). Pinned here on purpose (orchestrator decision 2026-11-18):
+ * every example and every field's meaning stays; a new tool or field must fit or trim elsewhere.
+ */
+export const TOOLS_LIST_BUDGET = 56 * 1024;
+
+/**
+ * MCP annotations without the defaults the spec already implies (readOnlyHint false,
+ * idempotentHint false; destructive/idempotent mean nothing on a read-only tool). openWorldHint
+ * is always said (the spec's default is true; only media_import reaches outside).
+ */
+export function annotationsOf(def: CapabilityDef): NonNullable<Tool["annotations"]> {
+  const a = def.annotations;
+  if (a.readOnly) return { readOnlyHint: true, openWorldHint: a.openWorld };
+  return { destructiveHint: a.destructive, ...(a.idempotent ? { idempotentHint: true } : {}), openWorldHint: a.openWorld };
+}
+
+/** a tool's description: the registry's; cut_edit's also states the ref/time grammar (once for every tool) and the op catalogue */
+export function descriptionOf(def: CapabilityDef): string {
+  if (def.name !== "cut_edit") return def.description;
+  const refs = def.description.includes("Refs and times") ? "" : `\n\n${REFS_AND_TIMES}`;
+  return `${def.description}${refs}\n\n${opCatalogue()}`;
+}
+
+/** cut_edit's `ops` in tools/list: items are {op, …}; the per-op fields are the catalogue in its description */
+function compactOps(input: Record<string, unknown>): Record<string, unknown> {
+  const props = input.properties as Record<string, Record<string, unknown>> | undefined;
+  const ops = props?.ops;
+  if (!ops || typeof ops.items !== "object") return input;
+  const items = { type: "object", properties: { op: { type: "string", enum: [...OP_NAMES] } }, required: ["op"] };
+  return { ...input, properties: { ...props, ops: { ...ops, description: "the ops, applied in order; each op's fields are listed in this tool's description", items } } };
+}
+
+/**
  * The output schema of a tool: the registry's output with its `required` list moved into an
  * `anyOf` next to the error envelope, so both a result and `{error}` validate (the official SDK
  * client validates structuredContent even on isError results).
  */
+/**
+ * Output schemas in tools/list, same meaning in fewer bytes: `additionalProperties: {}` (= the
+ * default, anything else allowed) goes, and `anyOf: [{type: X}, {type: "null"}]` becomes
+ * `type: [X, "null"]`. Field descriptions stay (they document the data).
+ */
+export function compactOutput(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(compactOutput);
+  if (!v || typeof v !== "object") return v;
+  const o = v as Record<string, unknown>;
+  const any = o.anyOf;
+  if (Array.isArray(any) && any.length === 2) {
+    const simple = any.every((x) => x && typeof x === "object" && Object.keys(x).length === 1 && typeof (x as { type?: unknown }).type === "string");
+    const types = any.map((x) => (x as { type?: string }).type);
+    if (simple && types.includes("null")) {
+      const out: Record<string, unknown> = { type: types };
+      for (const [k, x] of Object.entries(o)) if (k !== "anyOf") out[k] = compactOutput(x);
+      return out;
+    }
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(o)) {
+    if (k === "additionalProperties" && x && typeof x === "object" && !Array.isArray(x) && !Object.keys(x).length) continue;
+    out[k] = compactOutput(x);
+  }
+  return out;
+}
+
 export function outputSchemaOf(def: CapabilityDef): Tool["outputSchema"] {
-  const out = jsonSchema(def.output, "output");
+  const out = compactOutput(jsonSchema(def.output, "output")) as Record<string, unknown>;
   const required = Array.isArray(out.required) ? (out.required as string[]) : [];
   const properties = { ...((out.properties as Record<string, object>) ?? {}), error: ERROR_BODY_SCHEMA };
   delete out.required;
@@ -72,14 +167,15 @@ export function outputSchemaOf(def: CapabilityDef): Tool["outputSchema"] {
 }
 
 export function toolOf(def: CapabilityDef): Tool {
-  const input = jsonSchema(def.input, "input");
+  let input = compactSchema(jsonSchema(def.input, "input")) as Record<string, unknown>;
+  if (def.name === "cut_edit") input = compactOps(input);
   return {
     name: def.name,
     title: def.title,
-    description: def.description,
+    description: descriptionOf(def),
     inputSchema: { ...input, type: "object" } as Tool["inputSchema"],
     outputSchema: outputSchemaOf(def),
-    annotations: { title: def.title, readOnlyHint: def.annotations.readOnly, destructiveHint: def.annotations.destructive, idempotentHint: def.annotations.idempotent, openWorldHint: def.annotations.openWorld },
+    annotations: annotationsOf(def),
   };
 }
 

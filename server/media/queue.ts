@@ -1,7 +1,7 @@
 /**
  * The media processing queue: ONE job at a time on this server, persistent in the `media` table.
  *
- *   phase 1 (status `processing`): probe -> poster -> peaks -> row `ready` (or `failed` + error)
+ *   phase 1 (status `processing`): probe -> poster -> peaks + loudness -> row `ready` (or `failed` + error)
  *   phase 2 (video, proxy_status `queued`): the short-GOP edit proxy -> `proxy_status` ready/failed
  *
  * Every phase-1 job runs before any proxy, so new uploads become usable quickly even while a long
@@ -24,6 +24,9 @@ import { CliError, runCli, type ProbeResult, type ProxyDone } from "../render/cl
 import { humanMs, stepTimeoutMs } from "./child";
 import { localObject } from "./files";
 import { publishJob } from "./jobs";
+import type { AudioLevels } from "../../shared/model/types";
+import { backfillLevels, measureLevels } from "./levels";
+import { startPlaceholderSweeper } from "./upload";
 import { computePeaks } from "./peaks";
 import { mediaKeys, type MediaRow } from "./rows";
 import { ownerGone, scratchDir, shortError, storeId, sweepScratch, WORKER_ID } from "./util";
@@ -63,7 +66,13 @@ export function startMediaWorker(): void {
   setImmediate(() => {
     void recover()
       .catch((err) => console.warn("[media] queue recovery failed:", (err as Error).message))
-      .then(() => loop())
+      .then(() => {
+        // media processed before loudness was measured (migrations/0007): measured in the background
+        void backfillLevels();
+        // MCP / CLI upload placeholders that never got their bytes (FIXES item 15)
+        startPlaceholderSweeper();
+        return loop();
+      })
       .catch((err) => console.error("[media] queue stopped:", err));
   });
 }
@@ -325,13 +334,23 @@ async function processMedia(row: MediaRow, tmp: string, signal: AbortSignal): Pr
         console.warn(`[media] no peaks for ${row.id} (${row.name}):`, shortError(err));
       }
     }
+    // loudness (best effort; null: measured later by the backfill, levels.ts)
+    let levels: AudioLevels | null = null;
+    if (kind !== "image" && pr.has_audio) {
+      try {
+        levels = (await measureLevels(src.path, { seconds: pr.duration_seconds, signal, tmpDir: tmp })) ?? { lufs: null, peak_db: null, mean_db: null };
+      } catch (err) {
+        if (signal.aborted) return;
+        console.warn(`[media] no loudness for ${row.id} (${row.name}):`, shortError(err));
+      }
+    }
     cancelled(signal);
     const proxy = kind === "video" ? "queued" : "none";
     const updated = await maybeOne<MediaRow>(
       `update media set status = 'ready', error = null, poster_key = $2, peaks_key = $3, peaks_meta = $4,
-              proxy_status = $5, queued_at = now(), updated_at = now()
+              proxy_status = $5, audio_levels = $6, queued_at = now(), updated_at = now()
         where id = $1 and status = 'processing' returning *`,
-      [row.id, posterKey, peaksKey, peaksMeta ? JSON.stringify(peaksMeta) : null, proxy],
+      [row.id, posterKey, peaksKey, peaksMeta ? JSON.stringify(peaksMeta) : null, proxy, levels ? JSON.stringify(levels) : null],
     );
     if (!updated) return;
     await publishJob(row.cut_id, { ...job, label: label(kind === "video" ? "Ready, proxy next" : "Ready"), done: 3, total: 3, state: "done" });

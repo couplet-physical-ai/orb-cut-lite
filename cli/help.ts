@@ -9,7 +9,8 @@ import { EXIT_CODES } from "../shared/capabilities/errors";
 import { GROUP_TITLES, GROUPS, type Group } from "../shared/capabilities/types";
 import { OP_SCHEMAS } from "../shared/capabilities/ops";
 import { DEFAULT_URL } from "./config";
-import { opTable } from "./edit";
+import { exampleOp, opTable } from "./edit";
+import { cliText } from "./hints";
 import { LOCAL_COMMANDS, type LocalCommandSpec } from "./local-commands";
 import { commandTable, schemaOf, type Entry } from "./run";
 import { VERSION } from "./version";
@@ -29,6 +30,7 @@ function flagHelp(f: FlagSpec): string {
   const bits: string[] = [];
   if (f.field === "cut") bits.push(CUT_HELP);
   else if (f.help) bits.push(f.help.replace(/\s+/g, " ").trim());
+  if (f.choices && f.arg === "<choice>") bits.push(`(one of: ${f.choices.map((c) => c.replace(/_/g, "-")).join(", ")})`);
   if (f.nullable && f.type !== "boolean") bits.push(`(--no-${f.name} clears it)`);
   if (f.type === "list") bits.push("(repeatable)");
   if (f.type === "json") bits.push("(JSON, @file or - for stdin)");
@@ -38,11 +40,31 @@ function flagHelp(f: FlagSpec): string {
   return bits.join(" ");
 }
 
-function flagLines(flags: readonly FlagSpec[]): string[] {
+/** the JSON field a flag sets, when its name doesn't say it (`--at` -> start, `--fade-in` -> fade_in) */
+function jsonField(f: FlagSpec): string | null {
+  if (f.field === null) return null;
+  return f.name !== f.field || f.aliases.length ? f.field : null;
+}
+
+function flagLines(flags: readonly FlagSpec[], opts: { json?: ReadonlySet<FlagSpec> } = {}): string[] {
   const shown = flags.filter((f) => !f.hidden);
   const w = Math.min(44, Math.max(...shown.map((f) => flagLabel(f).length), 10) + 2);
-  return shown.map((f) => `  ${pad(flagLabel(f), w)}${flagHelp(f)}`);
+  return shown.map((f) => {
+    const j = opts.json?.has(f) ? jsonField(f) : null;
+    const help = cliText(flagHelp(f));
+    return `  ${pad(flagLabel(f), w)}${j ? `[JSON ${j}] ${help.startsWith(`${j}: `) ? help.slice(j.length + 2) : help}` : help}`;
+  });
 }
+
+/** extra lines in a command's help that only the CLI knows */
+const CLI_NOTES: Record<string, string[]> = {
+  cut_undo: [
+    "Without --batch, ocl undo picks your newest edit (or redo) that is still in place, never an undo: `ocl undo; ocl undo` goes back two steps.",
+    "Redo: `ocl redo` undoes your newest undo (an undo is a batch too); `ocl undo` right after it undoes the redo.",
+  ],
+  cut_doc_get: ["With --json it prints {doc, version, …} and writes no file unless -o says where."],
+  cut_doc_put: ["On a conflict (the cut moved on since --base-version) the cut as it is now is saved next to FILE as FILE.vN.json and the error prints the exact `ocl doc put … --base-version N` to run after you redo your change in it."],
+};
 
 function globalLines(): string[] {
   const g = Object.entries(GLOBAL_FLAGS).map(([name, x]) => ({ name, short: x.short, arg: x.arg, type: x.arg ? "string" : "boolean", help: x.help }));
@@ -65,9 +87,9 @@ function outputKeys(e: Entry): string {
 
 export function commandHelp(e: Entry): string {
   const { spec, cap } = e;
-  const L: string[] = [`${spec.summary.replace(/\.$/, "")}.`, "", `Usage: ${spec.usage}`];
+  const L: string[] = [`${cliText(spec.summary).replace(/\.$/, "")}.`, "", `Usage: ${spec.usage}`];
   if (spec.aliases.length) L.push(`Also:  ${spec.aliases.map((a) => `ocl ${a.join(" ")}`).join(", ")}`);
-  L.push("", firstSentence(cap.description));
+  L.push("", cliText(firstSentence(cap.description), { capability: cap.name }));
   const pos = spec.positionals;
   if (pos.length) {
     L.push("", "Arguments:");
@@ -86,6 +108,7 @@ export function commandHelp(e: Entry): string {
   if (spec.presets && Object.keys(spec.presets).length) L.push("", `Sends: ${JSON.stringify(spec.presets)}`);
   L.push("", SWITCHES);
   if (spec.confirm) L.push("Asks before it changes anything on a terminal; pass --yes (-y) when there is none (scripts, agents).");
+  for (const n of CLI_NOTES[cap.name] ?? []) L.push(n);
   const ex = cap.examples.filter((x) => x.cli);
   if (ex.length) L.push("", "Examples:", ...ex.map((x) => `  ${x.cli}${x.title ? `    # ${x.title}` : ""}`));
   L.push("", `--json prints ${outputKeys(e)}; errors {"error": {code, message, hint, …}}.`);
@@ -105,10 +128,14 @@ export function editHelp(e: Entry): string {
     "Usage: ocl edit [CUT] <op> ARGS… [--field value…] [--dry-run] [--sync-lock]",
     "       ocl edit [CUT] OPS.json|-        (or --ops '[…]' | @file | -)",
     "",
-    "Every op is shown live to everyone in the cut as one change under your name. `ocl undo` reverts",
-    "your last batch (--batch ID for another). Times: frames (90), 3s, 1.5s, 45f, 0:02 (M:SS),",
-    "0:02;15 (M:SS;FF), clip:Intro:end+0.5s, scene:#2, marker:Beat, end. Refs: ids (c_…, t_…), exact",
-    "names, V1@2s (the clip on V1 at 2 s), V1#3 (3rd clip on V1), #2 (2nd scene/marker), @selection.",
+    "Every op is shown live to everyone in the cut as one change under your name. `ocl undo`",
+    "reverts your last batch (--batch ID for another), `ocl redo` brings it back. Times: frames (90),",
+    "3s, 1.5s, 45f, 0:02 (M:SS), 0:02;15 (M:SS;FF), clip:Intro:end+0.5s, scene:#2, marker:Beat, end.",
+    "Refs: ids (c_…, t_…), exact names, V1@2s (the clip on V1 at 2 s), V1#3 (3rd clip on V1), #2 (2nd",
+    "scene/marker), @selection.",
+    "",
+    "Flags and JSON ops are the same fields: --fade-in is fade_in, --at is start, --style-color is",
+    "style.color, --x is transform.x (each op's --help shows the [JSON name] and one JSON op).",
     "",
     "Ops (`ocl edit <op> --help` for each):",
     ...ops.map((o) => `  ${pad(o.name, w)}${firstSentence(o.summary).split(/(?<=\.)\s/)[0]}`),
@@ -117,10 +144,12 @@ export function editHelp(e: Entry): string {
     ...flagLines(e.spec.flags.filter((f) => f.field !== null)),
     "",
     "Examples:",
-    "  ocl edit add-clip ./logo.png --at 2s --duration 3s --track V2   # ./logo.png is uploaded first",
+    "  ocl edit add-clip ./logo.png --position top-right --scale 0.15 --at 2s --duration 3s --track V2   # uploaded first",
+    "  ocl edit add-clip music.wav --track A1 --at 0 --end end --target-lufs -16",
     '  ocl edit title "Hello" --preset lower-third --subtitle "Exowatt" --at 0.5s',
     "  ocl edit ripple-delete c_ab12 V1@0:12",
-    "  ocl edit set-clip Intro --fade-out 0.5s --volume 0.8",
+    "  ocl edit set-clip Intro --fade-out 0.5s --gain-db -6",
+    "  ocl edit set-clip Logo --x 0.85 --y 0.15 --scale 0.2",
     "  ocl edit split 4s",
     "  ocl edit --ops ops.json --dry-run",
     `  echo '[{"op":"split","at":"4s"}]' | ocl edit -`,
@@ -133,10 +162,12 @@ export function editHelp(e: Entry): string {
   return L.join("\n");
 }
 
-export function opHelp(o: OpCommandSpec, editFlags: readonly FlagSpec[]): string {
+export async function opHelp(o: OpCommandSpec, editFlags: readonly FlagSpec[]): Promise<string> {
   const L = [`${firstSentence(o.summary)}`, "", `Usage: ${o.usage}`];
   if (Object.keys(o.presets).length) L.push(`Is: ${o.op} with ${JSON.stringify(o.presets)}`);
   else L.push(`Op: {"op": "${o.op}", …} in a batch`);
+  const example = o.examples.length ? await exampleOp(o.examples[0]).catch(() => null) : null;
+  if (example) L.push("", "As a JSON op (an --ops file or `ocl edit -`; fields are the [JSON …] names below):", `  ${o.examples[0]}`, `  = ${JSON.stringify(example)}`);
   if (o.positionals.length) {
     L.push("", "Arguments:");
     const w = Math.max(...o.positionals.map((p) => p.label.length)) + 4;
@@ -145,7 +176,7 @@ export function opHelp(o: OpCommandSpec, editFlags: readonly FlagSpec[]): string
       L.push(`  ${pad(p.label + (p.variadic ? "…" : ""), w)}${f ? `same as --${f.name}` : p.field}${p.optional ? " (optional)" : ""}`);
     }
   }
-  L.push("", "Options:", ...flagLines([...o.flags, ...editFlags]));
+  L.push("", "Options:", ...flagLines([...o.flags, ...editFlags], { json: new Set(o.flags) }));
   L.push("", SWITCHES);
   if (o.flags.some((f) => f.field === "media")) L.push("MEDIA may be a local file (./logo.png, or a file here the bin has no media of that name for): it is uploaded first.");
   if (o.examples.length) L.push("", "Examples:", ...o.examples.map((x) => `  ${x}`));
@@ -175,8 +206,8 @@ export function groupHelp(word: string): string | null {
 }
 
 function shortSummary(spec: CommandSpec, max = 200): string {
-  let t = spec.summary.replace(/:\s*`ocl .*$/, "").replace(/\.$/, "");
-  if (spec.transfer === "download") t = t.replace(/^Get a short-lived signed URL to download /, "Download ").replace(/$/, " to a file (--url-only: the signed URL)");
+  let t = cliText(spec.summary.replace(/:\s*`ocl .*$/, "").replace(/\.$/, "")).replace(/`/g, "");
+  if (spec.transfer === "download" && /^Get a short-lived signed URL to download /.test(t)) t = t.replace(/^Get a short-lived signed URL to download /, "Download ").replace(/$/, " to a file (--url-only: the signed URL)");
   return t.length > max ? `${t.slice(0, max - 1).replace(/\s+\S*$/, "")}…` : t;
 }
 
@@ -205,12 +236,17 @@ export function mainHelp(): string {
     L.push("", `${GROUP_TITLES[g]}:`);
     for (const e of entries) {
       const alias = e.spec.aliases.find((a) => a.length === 1);
-      L.push(`  ${pad(synopsis(e.spec), w)}${shortSummary(e.spec, 90)}${alias ? ` (ocl ${alias[0]})` : ""}`);
+      const summary = e.cap.name === "cut_edit" ? "Edit the timeline: a batch of ops (a JSON file, - for stdin, or --ops); atomic" : shortSummary(e.spec, 80);
+      L.push(`  ${pad(synopsis(e.spec), w)}${summary}${alias ? ` (ocl ${alias[0]})` : ""}`);
+      const redo = e.cap.name === "cut_undo" ? LOCAL_COMMANDS.find((c) => c.name === "redo") : undefined;
+      if (redo) L.push(`  ${pad(redo.usage.replace(/^ocl /, "").replace(/ \[--.*$/, ""), w)}${redo.summary}`);
     }
-    if (g === "timeline") L.push(`  ${pad("edit [CUT] <op> …", w)}one edit op from flags: add-clip, title, trim, split, … (\`ocl edit --help\` lists all ${opTable().size})`);
+    if (g === "timeline") {
+      L.push(`  ${pad("edit [CUT] <op> …", w)}one edit op from flags: add-clip, title, trim, split, … (\`ocl edit --help\` lists all ${opTable().size})`);
+    }
   }
   L.push("", "This CLI:");
-  for (const c of LOCAL_COMMANDS) L.push(`  ${pad(c.usage.replace(/^ocl /, "").replace(/ \[--.*$/, ""), w)}${c.summary}`);
+  for (const c of LOCAL_COMMANDS) if (c.name !== "redo") L.push(`  ${pad(c.usage.replace(/^ocl /, "").replace(/ \[--.*$/, ""), w)}${c.summary}`);
   L.push(
     "",
     "Global options:",

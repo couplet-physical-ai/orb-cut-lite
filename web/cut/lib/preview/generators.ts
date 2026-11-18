@@ -6,13 +6,20 @@
  * are saved as they are but show nothing, in the preview and in `orb cut render` alike.
  *
  * Rendering is DOM inside the preview stage, laid out in doc pixels (the stage is doc.width x
- * doc.height, scaled to fit). The CLI renderer follows the same layout rules (README).
+ * doc.height, scaled to fit). Titles are laid out by shared/model/transform.ts `titleLayout`, the
+ * export renderer's own layout (renderer/cutrender/titles.py), so both put every line in the same place.
  */
-import type { Generator, SolidGenerator, TitleGenerator } from "../../../../shared/model/types";
+import { titleLayout } from "../../../../shared/model/transform";
+import type { ClipTransform, Generator, SolidGenerator, TitleGenerator } from "../../../../shared/model/types";
 
 export interface GeneratorContext {
   width: number;
   height: number;
+  /**
+   * the clip's transform (cut-lite), null/absent: none. A generator that places itself (titles) draws
+   * it; for the others the engine scales and moves the layer element (`placesItself`).
+   */
+  transform?: ClipTransform | null;
 }
 
 export interface GeneratorDef<G extends Generator = Generator> {
@@ -29,6 +36,8 @@ export interface GeneratorDef<G extends Generator = Generator> {
   name(g: G): string;
   /** draw into `el` (an absolutely positioned full-frame box in doc pixels); called again on change */
   render(el: HTMLElement, g: G, ctx: GeneratorContext): void;
+  /** cut-lite: render() places the layer by ctx.transform itself (the engine leaves the element full frame) */
+  placesItself?: boolean;
   /** swatch for the timeline clip body */
   swatch?(g: G): string;
 }
@@ -52,70 +61,73 @@ export function generatorDefs(): GeneratorDef[] {
 
 /** the default text size, in doc pixels at 1080 lines (scaled by doc.height / 1080) */
 export const TITLE_SIZE = 64;
+/** the title's text shadow when it has no box: 0 0.04em 0.25em rgba(0,0,0,.55) (titles.py SHADOW_ALPHA, blur sigma 0.125em) */
+const SHADOW_ALPHA = 0.55;
 
 /**
- * Title layout (the CLI renderer uses the same numbers):
- * - size = (style.size ?? 64) * height / 1080 px; subtitle at 0.5 x size, 0.35 x size below.
- * - center: both lines centred horizontally and the block centred vertically.
- * - top: centred horizontally, block top at 10% of the height.
- * - lower_third: left aligned at x = 6% of the width, block bottom at 82% of the height, on a
- *   `style.bg` box (default rgba(0,0,0,0.5)) padded 0.35 x size.
- * - color = style.color ?? #ffffff; centre/top titles get a soft shadow, no box unless style.bg.
- * - font: Inter, title weight 650, subtitle 500 (the renderer: Inter Display SemiBold / Medium, renderer/fonts).
+ * Title layout: exactly the export's (renderer/cutrender/titles.py `layout`, the same function in
+ * shared/model/transform.ts `titleLayout`): the same wrap (by the bundled fonts' metrics), line
+ * heights (1.18 x size, subtitle 0.65 x size), gap (0.22 x size), padding (0.5 x size across,
+ * 0.32 x size down), box radius (0.16 x size) and placement (centre; top at 8 %; lower third's
+ * bottom-left at 6 % / 86 %), or the block centred at the clip's transform and scaled by it.
+ * - size = (style.size ?? 64) * height / 1080 px (at least 8); subtitle half of it.
+ * - color = style.color ?? #ffffff (subtitle at 85 %); a box when style.bg says so, and by default
+ *   rgba(0,0,0,.5) for a lower third; centre/top titles without a box get a soft shadow.
+ * - font: Inter at the static faces' design (renderer/fonts: Inter Display SemiBold 600 for the title,
+ *   Medium 500 for the subtitle): weight 600/500, optical size 32 at every size, no letter spacing.
+ * Each line is its own absolutely placed box (the browser never wraps: the layout's lines are the
+ * export's lines); text sits on the line's centre, as Pillow's "lm" anchor puts it.
  */
 function renderTitle(el: HTMLElement, g: TitleGenerator, ctx: GeneratorContext) {
-  const k = ctx.height / 1080;
-  const size = (Number(g.style?.size) || TITLE_SIZE) * k;
-  const color = (g.style?.color as string) || "#ffffff";
-  const align = g.align ?? "center";
-  const bg = (g.style?.bg as string) || (align === "lower_third" ? "rgba(0,0,0,0.5)" : "");
   el.replaceChildren();
-  const box = document.createElement("div");
-  const title = document.createElement("div");
-  title.textContent = g.text ?? "";
-  const s = box.style;
+  const lay = titleLayout(g, ctx.width, ctx.height, ctx.transform ?? null);
+  if (!lay) return;
+  const color = (g.style?.color as string) || "#ffffff";
+  const ownBg = g.style?.bg as string | undefined;
+  const bg = ownBg || (lay.align === "lower_third" ? "rgba(0,0,0,0.5)" : "");
+  const block = document.createElement("div");
+  const s = block.style;
   s.position = "absolute";
-  s.display = "flex";
-  s.flexDirection = "column";
-  s.gap = `${0.35 * size}px`;
+  s.left = `${lay.box.x}px`;
+  s.top = `${lay.box.y}px`;
+  s.width = `${lay.box.w}px`;
+  s.height = `${lay.box.h}px`;
   s.color = color;
-  // cut-lite: Inter first (self-hosted, web/app.css), the face exports draw with (renderer/fonts), so a
-  // title looks the same in the preview on every OS and in the MP4 (upstream: the system UI font first)
+  // cut-lite: Inter (self-hosted, web/app.css), the face exports draw with (renderer/fonts)
   s.fontFamily = '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif';
-  s.lineHeight = "1.08";
-  s.whiteSpace = "pre-wrap";
-  s.boxSizing = "border-box";
-  title.style.fontSize = `${size}px`;
-  title.style.fontWeight = "650";
-  title.style.letterSpacing = "-0.01em";
+  s.fontVariationSettings = '"opsz" 32';
+  s.fontKerning = "normal";
+  s.letterSpacing = "0";
+  s.whiteSpace = "pre";
   if (bg) {
     s.background = bg;
-    s.padding = `${0.35 * size}px ${0.55 * size}px`;
-    s.borderRadius = `${0.12 * size}px`;
-  } else s.textShadow = `0 ${0.04 * size}px ${0.25 * size}px rgba(0,0,0,0.55)`;
-  if (align === "lower_third") {
-    s.left = `${0.06 * ctx.width}px`;
-    s.bottom = `${0.18 * ctx.height}px`;
-    s.maxWidth = `${0.7 * ctx.width}px`;
-    s.textAlign = "left";
-  } else {
-    s.left = "50%";
-    s.transform = align === "top" ? "translateX(-50%)" : "translate(-50%, -50%)";
-    s.top = align === "top" ? `${0.1 * ctx.height}px` : "50%";
-    s.maxWidth = `${0.86 * ctx.width}px`;
-    s.textAlign = "center";
-    s.alignItems = "center";
+    s.borderRadius = `${lay.radius}px`;
   }
-  box.append(title);
-  if (g.subtitle) {
-    const sub = document.createElement("div");
-    sub.textContent = g.subtitle;
-    sub.style.fontSize = `${0.5 * size}px`;
-    sub.style.fontWeight = "500";
-    sub.style.opacity = "0.86";
-    box.append(sub);
+  const shadow = !bg && lay.align !== "lower_third";
+  for (const l of lay.lines) {
+    const line = document.createElement("div");
+    const ls = line.style;
+    ls.position = "absolute";
+    ls.top = `${l.top - lay.box.y}px`;
+    ls.height = `${l.height}px`;
+    ls.lineHeight = `${l.height}px`;
+    ls.fontSize = `${l.fontSize}px`;
+    ls.fontWeight = l.role === "title" ? "600" : "500";
+    if (l.centred) {
+      ls.left = "0";
+      ls.width = "100%";
+      ls.textAlign = "center";
+    } else {
+      ls.left = `${l.x - lay.box.x}px`;
+      ls.textAlign = "left";
+    }
+    if (l.role === "subtitle") ls.opacity = "0.85";
+    if (shadow) ls.textShadow = `0 ${0.04 * lay.size}px ${0.25 * lay.size}px rgba(0,0,0,${SHADOW_ALPHA})`;
+    line.dataset.role = l.role;
+    line.textContent = l.text;
+    block.append(line);
   }
-  el.append(box);
+  el.append(block);
 }
 
 registerGenerator<TitleGenerator>({
@@ -127,6 +139,7 @@ registerGenerator<TitleGenerator>({
   defaults: () => ({ kind: "title", text: "Title", subtitle: "", align: "center", style: {} }),
   name: (g) => g.text?.split("\n")[0]?.slice(0, 40) || "Title",
   render: renderTitle,
+  placesItself: true,
   swatch: () => "#3a3f4b",
 });
 

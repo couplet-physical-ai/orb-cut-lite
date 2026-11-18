@@ -130,13 +130,14 @@ describe.skipIf(!DB)("capabilities over /mcp (Postgres, live server)", () => {
     // undo the document write by its batch id, then redo it
     await ok(ada, "cut_undo", { cut: cutId, batch: put.data.batch_id });
     expect((await ok(ada, "cut_get", { cut: cutId })).data.clips).toHaveLength(0);
-    await ok(ada, "cut_undo", { cut: cutId });
+    await ok(ada, "cut_undo", { cut: cutId, batch: "redo" });
     expect((await ok(ada, "cut_get", { cut: cutId })).data.clips.map((c: Json) => c.id)).toEqual(["c_red", "c_blue"]);
   });
 
   it("presence: your open editor's playhead and selection are what \"playhead\" and \"@selection\" mean", async () => {
     const none = await call(ada, "cut_edit", { cut: cutId, ops: [{ op: "add_marker", at: "playhead" }] });
-    expect(none.error.code).toBe("invalid_edit");
+    // one reason: the batch error keeps the op's own code
+    expect(none.error.code).toBe("not_in_cut");
     expect(JSON.stringify(none.error)).toMatch(/not_in_cut|not in the cut|open/i);
     const client = openClient(srv.base, ada, cutId);
     try {
@@ -155,7 +156,7 @@ describe.skipIf(!DB)("capabilities over /mcp (Postgres, live server)", () => {
       expect(got.data.clips.find((c: Json) => c.id === "c_blue").opacity).toBe(0.5);
       // bob has no editor open: his "playhead" is unknown
       const bobs = await call(bob, "cut_edit", { cut: cutId, ops: [{ op: "add_marker", at: "playhead" }] });
-      expect(bobs.error.code).toBe("invalid_edit");
+      expect(bobs.error.code).toBe("not_in_cut");
     } finally {
       client.destroy();
     }
@@ -167,7 +168,8 @@ describe.skipIf(!DB)("capabilities over /mcp (Postgres, live server)", () => {
     const saved = await ok(bob, "version_save", { cut: cutId, summary: `checkpoint ${tag}` });
     expect(saved.data).toMatchObject({ created: true, version: { summary: `checkpoint ${tag}`, by: { email: bob } } });
     const again = await ok(bob, "version_save", { cut: cutId, summary: "same again" });
-    expect(again.data).toMatchObject({ created: false, version: { n: saved.data.version.n } });
+    // D5: a save with a name always leaves a version with that name (same timeline as the one before)
+    expect(again.data).toMatchObject({ created: true, same_as: saved.data.version.n, version: { n: saved.data.version.n + 1, summary: "same again" } });
     await ok(ada, "cut_edit", { cut: cutId, ops: [{ op: "add_marker", at: "1s", name: `After ${tag}` }] });
     const v = await ok(ada, "version_get", { cut: cutId, version: saved.data.version.n, include_doc: true });
     expect(v.data).toMatchObject({ counts: { clips: 1 }, doc: { schema: expect.any(String) } });

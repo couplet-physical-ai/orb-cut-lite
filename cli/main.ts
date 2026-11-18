@@ -15,12 +15,14 @@ import { emptyGlobals, leadingWords, nearest, parseArgv, type Globals, type Pars
 import type { Args, Command } from "./command";
 import { login, logout, mcp } from "./commands/auth";
 import { open, use } from "./commands/context";
+import { redo } from "./commands/redo";
 import { serve } from "./commands/serve";
 import { callCmd, guide, tools } from "./commands/tools";
 import { ConfigError } from "./config";
 import { Ctx } from "./context";
 import { editEntry, findOp, opSuggestions, parseSugar, runEdit, sugarFlags } from "./edit";
 import { allCommandWords, commandHelp, editHelp, groupHelp, localHelp, mainHelp, opHelp } from "./help";
+import { cliText, detailLines, scalarDetails } from "./hints";
 import { CliError, UsageError } from "./http";
 import { localCommand, LOCAL_COMMANDS } from "./local-commands";
 import { Out, processIo, type Io } from "./output";
@@ -29,7 +31,7 @@ import { VERSION } from "./version";
 
 export { LOCAL_COMMANDS };
 
-const LOCAL: Record<string, Command> = { login, logout, use, open, mcp, tools, call: callCmd, guide, serve };
+const LOCAL: Record<string, Command> = { login, logout, use, open, redo, mcp, tools, call: callCmd, guide, serve };
 
 /** global flags anywhere on the line, without failing on unknown ones (for errors before parsing) */
 export function scanGlobals(argv: readonly string[]): Globals {
@@ -72,11 +74,11 @@ function print(io: Io, text: string): number {
 }
 
 /** `ocl help WORDS…` / `ocl WORDS… --help` */
-function helpFor(io: Io, words: string[]): number {
+async function helpFor(io: Io, words: string[]): Promise<number> {
   if (!words.length) return print(io, mainHelp());
   if (words[0] === "edit" && words[1] !== "undo") {
     const op = words[1] ? findOp(words[1]) : undefined;
-    if (op) return print(io, opHelp(op, sugarFlags(op).filter((f) => !op.flags.includes(f))));
+    if (op) return print(io, await opHelp(op, sugarFlags(op).filter((f) => !op.flags.includes(f))));
     return print(io, editHelp(editEntry()));
   }
   const local = localCommand(words[0]);
@@ -106,9 +108,21 @@ function unknownCommand(words: string[]): UsageError {
 export function reportError(io: Io, flags: Pick<Globals, "json">, err: unknown): number {
   const out = new Out(io, flags.json);
   if (err instanceof CliError) {
-    if (flags.json) out.json({ error: err.body() });
-    out.error(`ocl: ${err.message}`);
-    if (err.hint) out.error(out.ec.dim(`Hint: ${err.hint}`));
+    const body = err.body();
+    let lines: string[] = [];
+    if (err.fromServer) {
+      // the server speaks MCP (tools, fields, details.X): say it in commands and flags
+      const scope = err.scope ?? {};
+      const shown = flags.json ? { lines: [], printed: new Set<string>() } : detailLines(body.message, body.hint, body.details, scope);
+      lines = shown.lines;
+      const sc = { ...scope, json: flags.json, printed: shown.printed, values: scalarDetails(body.details) };
+      body.message = cliText(body.message, sc);
+      if (body.hint) body.hint = cliText(body.hint, sc);
+    }
+    if (flags.json) out.json({ error: body });
+    out.error(`ocl: ${body.message}`);
+    if (body.hint) out.error(out.ec.dim(`Hint: ${body.hint}`));
+    for (const l of lines) out.error(l);
     return err.exit;
   }
   if (err instanceof ConfigError) {
@@ -139,14 +153,14 @@ export async function main(argv: string[], io: Io = processIo(), fetchImpl: type
     }
     const first = words[0];
     const without = (n: number) => argv.filter((_, i) => !at.slice(0, n).includes(i));
-    if (first === "help") return helpFor(io, words.slice(1));
+    if (first === "help") return await helpFor(io, words.slice(1));
 
     // local commands
     if (LOCAL[first]) {
       const parsed = parseArgv(without(1), localFlags(first), `ocl ${first}`);
       flags = parsed.globals;
       if (flags.version) return printVersion(io, flags.json);
-      if (flags.help) return helpFor(io, [first]);
+      if (flags.help) return await helpFor(io, [first]);
       const ctx = new Ctx(io, flags, fetchImpl);
       const code = await LOCAL[first].run(ctx, argsOf(parsed));
       return typeof code === "number" ? code : 0;
@@ -165,7 +179,7 @@ export async function main(argv: string[], io: Io = processIo(), fetchImpl: type
         if (unknown && !flags.help) throw new UsageError(`Unknown edit op “${unknown}”.${opSuggestions(unknown).length ? ` Did you mean ${opSuggestions(unknown).join(" or ")}?` : ""}`, "`ocl edit --help` lists the ops; a batch file is OPS.json or - (stdin).");
       }
       if (flags.version) return printVersion(io, flags.json);
-      if (flags.help) return helpFor(io, sugar ? ["edit", sugar.op.name] : ["edit"]);
+      if (flags.help) return await helpFor(io, sugar ? ["edit", sugar.op.name] : ["edit"]);
       const ctx = new Ctx(io, flags, fetchImpl);
       return await runEdit(ctx, rest, parsed, sugar);
     }

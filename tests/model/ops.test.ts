@@ -307,8 +307,8 @@ describe("clip edits", () => {
   });
   it("volume, opacity, fades are clamped", () => {
     const d = threeClips();
-    const a = roundTrip(d, setClips(d, ["c_a"], { volume: 9, opacity: -1, fade_in: 100, fade_out: 5 }));
-    expect(byId(a, "c_a")).toMatchObject({ volume: 4, opacity: 0, fade_in: 30, fade_out: 5 });
+    const a = roundTrip(d, setClips(d, ["c_a"], { volume: 20, opacity: -1, fade_in: 100, fade_out: 5 }));
+    expect(byId(a, "c_a")).toMatchObject({ volume: 16, opacity: 0, fade_in: 30, fade_out: 5 });
   });
 
   it("transition: from the incoming head handle first", () => {

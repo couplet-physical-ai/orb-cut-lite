@@ -193,6 +193,51 @@ describe("pickStoryboardFrames", () => {
   });
 });
 
+describe("storyboard cells: every visible layer, transitions named on both sides (FIXES item 4)", () => {
+  /** V1: “Sunrise” 0-60 crossfading (15 f) into “Hive” 45-105, which dips (10 f) into a red solid 95-150; V2 logo media 30-70; Titles “Ada Park” 40-80; a hidden track */
+  function blendDoc(): { doc: CutDoc; media: Map<string, CutMedia> } {
+    const doc = emptyDoc();
+    doc.tracks.push({ id: "t_hidden", kind: "overlay", name: "Hidden", muted: false, locked: false, hidden: true });
+    doc.clips.push(makeClip({ id: "c_sun", track: "t_v1", start: 0, in: 0, out: 60, generator: { kind: "solid", color: "#ffcc00" }, name: "Sunrise" }));
+    doc.clips.push(makeClip({ id: "c_hive", track: "t_v1", start: 45, in: 0, out: 60, generator: { kind: "solid", color: "#00ccff" }, name: "Hive", transition_in: { kind: "crossfade", frames: 15 } }));
+    doc.clips.push(makeClip({ id: "c_red", track: "t_v1", start: 95, in: 0, out: 55, generator: { kind: "solid", color: "#ff0000" }, transition_in: { kind: "dip_black", frames: 10 } }));
+    doc.clips.push(makeClip({ id: "c_logo", track: "t_v2", start: 30, in: 0, out: 40, media: "m_logo" }));
+    doc.clips.push(makeClip({ id: "c_title", track: "t_o1", start: 40, in: 0, out: 40, generator: { kind: "title", text: "Ada Park", subtitle: "Site Lead", align: "lower_third" } }));
+    doc.clips.push(makeClip({ id: "c_ghost", track: "t_hidden", start: 0, in: 0, out: 150, generator: { kind: "solid", color: "#ffffff" } }));
+    const media = new Map<string, CutMedia>([["m_logo", { id: "m_logo", name: "logo.png", kind: "image", width: 512, height: 512 } as CutMedia]]);
+    return { doc, media };
+  }
+
+  it("cells[].layers: every drawn layer top first (titles, overlays, both sides of a crossfade), nothing hidden", () => {
+    const { doc, media } = blendDoc();
+    const [cell] = sb.pickStoryboardFrames(doc, { at: [50], media });
+    expect(cell.layers).toEqual([
+      { clip: "c_title", name: "Ada Park", track: "t_o1", track_name: "Titles", kind: "title", transition: null },
+      { clip: "c_logo", name: "logo.png", track: "t_v2", track_name: "V2", kind: "image", transition: null },
+      { clip: "c_hive", name: "Hive", track: "t_v1", track_name: "V1", kind: "solid", transition: { kind: "crossfade", role: "incoming" } },
+      { clip: "c_sun", name: "Sunrise", track: "t_v1", track_name: "V1", kind: "solid", transition: { kind: "crossfade", role: "outgoing" } },
+    ]);
+    expect(cell.clips).toEqual(["c_sun", "c_hive", "c_logo", "c_title"]);
+    const [late] = sb.pickStoryboardFrames(doc, { at: [120], media });
+    expect(late.layers).toEqual([{ clip: "c_red", name: null, track: "t_v1", track_name: "V1", kind: "solid", transition: null }]);
+  });
+
+  it("inside a transition the label names both sides: “A” -> “B” (crossfade) / (dip), also when only one side is drawn", () => {
+    const { doc, media } = blendDoc();
+    const cells = sb.pickStoryboardFrames(doc, { at: [50, 70, 97, 102], media });
+    expect(cells.map((c) => c.label)).toEqual([
+      "0:01;20 · “Sunrise” -> “Hive” (crossfade)",
+      "0:02;10 · “Ada Park”", // after the blend: the topmost named layer
+      "0:03;07 · “Hive” -> “c_red” (dip)", // first half of the dip: only Hive is drawn (darkening)
+      "0:03;12 · “Hive” -> “c_red” (dip)",
+    ]);
+    expect(cells[2].layers?.map((l) => l.clip)).toEqual(["c_hive"]);
+    expect(cells[3].layers?.map((l) => [l.clip, l.transition?.role])).toEqual([["c_red", "incoming"]]);
+    // per clip keeps the clip's own name
+    expect(sb.pickStoryboardFrames(doc, { per: "clip", media }).map((c) => c.label)).toEqual(["0:01 · “Sunrise”", "0:02;15 · “Hive”", "0:04;02"]);
+  });
+});
+
 describe("storyboard geometry", () => {
   it("cells keep the cut's aspect (even sizes, the renderer's rounding); columns about square, wider for portrait", () => {
     expect(sb.cellSize({ width: 1920, height: 1080 }, 320)).toEqual({ w: 320, h: 180 });
@@ -279,8 +324,10 @@ describe.skipIf(!DB || !tools)("renderStoryboard (ffmpeg + the renderer, Postgre
     expect(board.image.subarray(-2).toString("hex")).toBe("ffd9");
     expect(board.bytes).toBe(board.image.length);
     expect([board.columns, board.rows]).toEqual([3, 2]);
-    expect({ width: board.width, height: board.height }).toEqual(sb.boardSize(3, 2, { w: 320, h: 180 }));
-    expect(probe(tools!, board.image, "jpg")).toEqual({ width: 984, height: 378, codec: "mjpeg" });
+    // each frame has its label strip below it (28 px for a 320 px cell)
+    expect(sb.labelStrip(320)).toEqual({ size: 14.4, height: 28 });
+    expect({ width: board.width, height: board.height }).toEqual(sb.boardSize(3, 2, { w: 320, h: 180 }, 28));
+    expect(probe(tools!, board.image, "jpg")).toEqual({ width: 984, height: 434, codec: "mjpeg" });
     expect(attempts).toHaveLength(1); // small enough at the first quality
 
     // every cell is reported; only the last failed, with a readable reason
@@ -292,14 +339,17 @@ describe.skipIf(!DB || !tools)("renderStoryboard (ffmpeg + the renderer, Postgre
 
     // the cells show what is there: blue under the label in cell 0, green in cell 4, dark placeholder in cell 5
     const { padding, margin } = sb.STORYBOARD_GRID;
-    const at = (i: number) => ({ x: margin + (i % 3) * (320 + padding), y: margin + Math.floor(i / 3) * (180 + padding) });
+    const at = (i: number) => ({ x: margin + (i % 3) * (320 + padding), y: margin + Math.floor(i / 3) * (180 + 28 + padding) });
     const strip = (i: number) => ({ x: at(i).x + 8, y: at(i).y + 150, w: 300, h: 24 });
     expect(near(regionColor(tools!, board.image, strip(0)), [0x2b, 0x5f, 0xd9], 12)).toBe(true);
     expect(near(regionColor(tools!, board.image, { ...strip(4), x: strip(4).x + 140, w: 160 }), [0x2f, 0x9e, 0x5b], 12)).toBe(true);
     expect(near(regionColor(tools!, board.image, strip(5)), [0x15, 0x17, 0x1c], 8)).toBe(true);
-    // the label box (black 70 %) darkens the top centre of a blue cell
-    const label = regionColor(tools!, board.image, { x: at(0).x + 140, y: at(0).y + 16, w: 40, h: 12 });
-    expect(label[2]).toBeLessThan(150);
+    // the picture is bare (the top centre of the blue cell stays blue: a label never hides a top title) ...
+    expect(near(regionColor(tools!, board.image, { x: at(0).x + 140, y: at(0).y + 8, w: 40, h: 12 }), [0x2b, 0x5f, 0xd9], 12)).toBe(true);
+    // ... and the label is in the strip below it: the band's colour with light text on its left
+    expect(near(regionColor(tools!, board.image, { x: at(0).x + 280, y: at(0).y + 184, w: 30, h: 20 }), [0x1b, 0x1e, 0x24], 10)).toBe(true);
+    const text = regionColor(tools!, board.image, { x: at(0).x + 6, y: at(0).y + 186, w: 50, h: 16 });
+    expect(text[0]).toBeGreaterThan(0x1b + 25);
     // the padding between cells is the grid colour, not orange or anything else
     expect(near(regionColor(tools!, board.image, { x: at(1).x - padding + 1, y: margin + 20, w: padding - 2, h: 140 }), [0x0f, 0x11, 0x15], 8)).toBe(true);
 

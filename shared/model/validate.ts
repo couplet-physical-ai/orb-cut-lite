@@ -17,11 +17,15 @@
  * - `media: null` only for generated clips (a `generator`) on video/overlay tracks.
  * - Bounds: speed 0.25..4, volume 0..16, opacity 0..1; names up to 500 characters (tracks 200),
  *   notes 20000, background 100; `ext` an object.
+ * - cut-lite: `transform` (optional) is an object or null; its `x`/`y` (where the layer's centre
+ *   sits, a fraction of the frame) numbers 0..1 and `scale` a number 0.05..4, each optional
+ *   (defaults 0.5, 0.5, 1); other keys in it are allowed (renderer/cutrender/doc.py: the same rule).
  * - The cloud caps the doc at 4 MB.
  *
  * Unknown keys are never an error (forward compatible). Studio must never be stricter than the
  * cloud: a doc the cloud accepts (made by `orb cut`, or another client) has to stay editable.
  */
+import { TRANSFORM_SCALE_MAX, TRANSFORM_SCALE_MIN } from "./transform";
 import { clipDuration, clipEnd, SCHEMA, SPEED_MAX, SPEED_MIN, type Clip, type CutDoc } from "./types";
 
 export const MAX_DOC_BYTES = 4 * 1024 * 1024;
@@ -155,6 +159,16 @@ export function validateDoc(doc: unknown, opts: { checkSize?: boolean } = {}): V
     if (given(c.opacity) && (!isNum(c.opacity) || c.opacity < 0 || c.opacity > 1)) err(`${p}.opacity`, `${label}: opacity must be between 0 and 1.`);
     if (given(c.fit) && !FITS.has(c.fit as string)) err(`${p}.fit`, `${label}: fit must be contain, cover or fill.`);
     for (const k of ["fade_in", "fade_out"] as const) frame(c, k, p, label, "a whole number of frames, 0 or more", { required: false });
+    if (given(c.transform)) {
+      const tf = c.transform as unknown;
+      if (!isObj(tf)) err(`${p}.transform`, `${label}: transform must be an object ({x, y, scale}) or null.`);
+      else {
+        for (const k of ["x", "y"] as const)
+          if (given(tf[k]) && (!isNum(tf[k]) || tf[k] < 0 || tf[k] > 1)) err(`${p}.transform.${k}`, `${label}: transform.${k} must be a number from 0 to 1 (a fraction of the frame).`);
+        if (given(tf.scale) && (!isNum(tf.scale) || tf.scale < TRANSFORM_SCALE_MIN || tf.scale > TRANSFORM_SCALE_MAX))
+          err(`${p}.transform.scale`, `${label}: transform.scale must be between ${TRANSFORM_SCALE_MIN} and ${TRANSFORM_SCALE_MAX}.`);
+      }
+    }
     if (given(c.transition_in)) {
       const tr = c.transition_in as unknown;
       if (!isObj(tr)) err(`${p}.transition_in`, `${label}: transition_in must be an object or null.`);

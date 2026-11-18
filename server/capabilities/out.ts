@@ -11,7 +11,9 @@ import type { Media } from "../../shared/protocol/media";
 import type { Render } from "../../shared/protocol/renders";
 import { sequenceDuration } from "../../shared/model/doc";
 import { describeOps } from "../../shared/model/describe";
+import { changeReport, changeSummary, type Change } from "../../shared/model/changes";
 import { diffDocs } from "../../shared/model/ops";
+import { drawTransform } from "../../shared/model/resolve";
 import { stableJson } from "../../shared/ydoc";
 import { clipEnd, type Chapter, type Clip, type CutDoc, type Marker, type Scene, type Track } from "../../shared/model/types";
 import { atLabel } from "../agent/format";
@@ -88,6 +90,7 @@ export function clipOut(doc: CutDoc, c: Clip, media: ReadonlyMap<string, { name:
     color: c.color ?? null,
     title: g?.kind === "title" ? { text: g.text ?? "", ...(g.subtitle ? { subtitle: g.subtitle } : {}), ...(g.align ? { align: g.align } : {}), ...(g.style ? { style: g.style } : {}) } : null,
     solid: g?.kind === "solid" ? (g.color ?? null) : null,
+    transform: drawTransform(c), // R1 (D1): {x, y, scale} with defaults filled, or null (full frame)
   };
 }
 
@@ -168,6 +171,7 @@ export function mediaOut(m: Media, cutFps: number | null, usedBy: string[]) {
     width: m.width ?? null,
     height: m.height ?? null,
     has_audio: m.has_audio ?? null,
+    audio_levels: m.has_audio ? (m.audio_levels ?? null) : null,
     used_by: usedBy,
     created_by: m.created_by ?? "",
     created_at: m.created_at ?? "",
@@ -205,6 +209,7 @@ export function renderOut(r: Render, origin: string) {
     error: r.error ?? null,
     size: r.size ?? null,
     duration_frames: r.duration_frames ?? null,
+    audio_levels: r.audio_levels ?? null,
     watch_url: `${origin}${r.watch_url}`,
     by: personOut(r.by),
     created_at: r.created_at,
@@ -239,8 +244,8 @@ export function runOut(r: AgentRun) {
 
 export const versionOut = (v: Version) => ({ n: v.n, kind: v.kind ?? "auto", summary: v.summary, by: v.by ? personOut(v.by) : null, created_at: v.created_at });
 
-export function logOut(e: LogEntry, batch?: { id: string; undone: boolean }) {
-  return { id: e.id, at: new Date(e.at).toISOString(), by: e.by, name: e.name, kind: e.kind, summary: e.summary, on_behalf_of: e.on_behalf_of ?? null, run_id: e.run_id ?? null, batch_id: batch?.id ?? null, undone: !!batch?.undone };
+export function logOut(e: LogEntry, batch?: { id: string; undone: boolean; undoes?: string | null }) {
+  return { id: e.id, at: new Date(e.at).toISOString(), by: e.by, name: e.name, kind: e.kind, summary: e.summary, on_behalf_of: e.on_behalf_of ?? null, run_id: e.run_id ?? null, batch_id: batch?.id ?? null, undone: !!batch?.undone, undoes: batch?.undoes ?? null };
 }
 
 export const chatOut = (m: ChatMessage) => ({ id: m.id, role: m.role, by: m.by, name: m.name, text: m.text, at: new Date(m.at).toISOString(), run_id: m.run_id ?? null, status: m.status, tool: m.tool ?? null });
@@ -252,10 +257,28 @@ export function canonJson<T>(v: T): T {
   return JSON.parse(stableJson(v)) as T;
 }
 
-/** what changed from `before` to `after`, in words; "" when nothing did (describeChange says "made changes" then) */
+/**
+ * what changed from `before` to `after`, in words, every part counted ("moved 3 clips, trimmed a
+ * clip and created a marker"; never "and more"); "" when nothing did
+ */
 export function changeText(before: CutDoc, after: CutDoc): string {
   const ops = diffDocs(canonJson(before), canonJson(after));
-  return ops.length ? describeOps(ops) : "";
+  if (!ops.length) return "";
+  return changeSummary(changeReport(before, after).changes) || describeOps(ops);
+}
+
+/**
+ * The concrete change list of a write (shared/model/changes.ts): `changes` for the data (complete),
+ * `lines` for the text (capped at 40 with "and N more (see changes)"), `change` one sentence.
+ */
+export function changesOut(before: CutDoc, after: CutDoc, media?: ReadonlyMap<string, { name: string }>): { changes: Change[]; lines: string[]; change: string } {
+  const r = changeReport(before, after, media);
+  return { changes: r.changes, lines: r.text, change: changeSummary(r.changes) };
+}
+
+/** "\nChanges:\n- …" for an answer's text ("" when nothing changed) */
+export function changeLinesText(lines: readonly string[], head = "Changes:"): string {
+  return lines.length ? `${head}\n${lines.map((l) => `- ${l}`).join("\n")}` : "";
 }
 
 /** "0:02;15" for a frame of `doc` */

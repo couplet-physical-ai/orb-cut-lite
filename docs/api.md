@@ -102,7 +102,9 @@ curl -s -X PUT -H "Authorization: Bearer $KEY" -H 'content-type: video/mp4' --da
 ```
 
 (`stat -f%z` is macOS; use `stat -c%s` on Linux.) `status` then goes `processing` -> `ready`
-(or `failed` with `error`); video also gets `proxy_status` -> `ready`.
+(or `failed` with `error`); video also gets `proxy_status` -> `ready`. Media with sound get
+`audio_levels` (`{lufs, peak_db, mean_db}`: integrated loudness, sample peak, mean volume),
+measured while processing (older media in the background); `null` when the file has no audio.
 
 ### Renders and frames
 

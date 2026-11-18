@@ -184,13 +184,13 @@ describe("the registry as commands", () => {
     expect(setClip.flags.find((f) => f.name === "style-bg")).toMatchObject({ field: "style.bg", nullable: true });
   });
 
-  it("every edit op has a sub-command with help and examples; the sugar finds it after CUT", () => {
+  it("every edit op has a sub-command with help and examples; the sugar finds it after CUT", async () => {
     const ops = opCommandSpecs();
     for (const op of Object.keys(OP_SCHEMAS)) expect(ops.some((o) => o.op === op), op).toBe(true);
     for (const o of ops) {
       expect(OP_CLI_EXAMPLES[o.name]?.length, o.name).toBeGreaterThan(0);
       for (const ex of OP_CLI_EXAMPLES[o.name]) expect(ex.startsWith(`ocl edit ${o.name}`), ex).toBe(true);
-      expect(opHelp(o, [])).toContain(`Usage: ${o.usage}`);
+      expect(await opHelp(o, [])).toContain(`Usage: ${o.usage}`);
     }
     expect(editHelp(commandTable().find((e) => e.cap.name === "cut_edit")!)).toContain("ripple-delete");
     expect(opTable().size).toBe(ops.length);

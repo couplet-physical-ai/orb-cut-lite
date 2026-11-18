@@ -133,7 +133,8 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
     expect(tools).toHaveLength(43);
     const by = Object.fromEntries(tools.map((t) => [t.name, t]));
     for (const t of ["cut_list", "cut_get", "media_list", "cut_frame", "render_get", "cut_storyboard"]) expect(by[t].annotations.readOnlyHint).toBe(true);
-    expect(by.cut_edit.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(by.cut_edit.annotations).toMatchObject({ destructiveHint: true });
+    expect(by.cut_edit.annotations.readOnlyHint ?? false).toBe(false);
     expect(by.media_import.annotations.openWorldHint).toBe(true);
     expect(by.cut_edit.inputSchema.additionalProperties).toBe(false);
     expect(JSON.stringify(by.cut_edit.inputSchema)).toContain('"move_track"');
@@ -180,9 +181,12 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
       const edit = (await client.callTool({ name: "cut_edit", arguments: args })) as Json;
       expect(edit.isError).toBeFalsy();
       expect(edit.structuredContent).toMatchObject({ written: true, batch_id: expect.any(String), audit_id: expect.any(String), log_id: expect.any(String), duration_frames: 210 });
-      expect(edit.structuredContent.summary).toBe("added title “Hello” at 0:02 for 2 s and added a 1 s dip to black between “Intro” and “Broll”");
+      // (what else the transition did, e.g. which clip moved, may follow)
+      expect(edit.structuredContent.summary).toMatch(/^added title “Hello” at 0:02 for 2 s and added a 1 s dip to black between “Intro” and “Broll”/);
       const again = (await client.callTool({ name: "cut_edit", arguments: args })) as Json;
-      expect(again.structuredContent).toEqual(edit.structuredContent);
+      // a replay answers the first result, marked replayed (and says so in the text)
+      expect(again.structuredContent).toEqual({ ...edit.structuredContent, replayed: true });
+      expect((again.content as { text: string }[])[0].text).toContain("Replayed:");
       const live = normalizeDoc(await readCutDoc(cutId));
       expect(live.clips).toHaveLength(3);
       expect(clipById(live, "c_hello")!.start).toBe(60);
@@ -202,7 +206,8 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
       // invalid batches: nothing written, op index, nearest names, hints for wrong op names
       const bad = (await client.callTool({ name: "cut_edit", arguments: { cut: cutId, ops: [{ op: "trim", clip: "Intr", duration: 10 }] } })) as Json;
       expect(bad.isError).toBe(true);
-      expect(bad.structuredContent.error).toMatchObject({ code: "invalid_edit", status: 422, details: { errors: [{ index: 0, op: "trim" }] } });
+      // one reason (a clip that isn't there): the batch error keeps the op's code, the message counts ops from 1
+      expect(bad.structuredContent.error).toMatchObject({ code: "not_found", status: 404, message: expect.stringMatching(/^Nothing was written\. op #1 \(index 0, trim\): /), details: { errors: [{ index: 0, op: "trim" }] } });
       expect(JSON.stringify(bad.structuredContent.error.details.errors[0].nearest ?? [])).toContain("Intro");
       const wrong = (await client.callTool({ name: "cut_edit", arguments: { cut: cutId, ops: [{ op: "ripple_delete", clips: ["c_a"] }] } })) as Json;
       expect(wrong.structuredContent.error.code).toBe("invalid_edit");
@@ -244,8 +249,8 @@ describe.skipIf(!DB)("MCP over HTTP (Postgres)", () => {
     // the original is undone: undoing it again is refused
     const twice = await call("cut_undo", { cut: cutId, batch: edit.structuredContent.batch_id });
     expect(twice.structuredContent.error.code).toBe("already_reverted");
-    // "last" is now the undo itself: undoing it redoes the opacity
-    const redo = await call("cut_undo", { cut: cutId });
+    // "redo" undoes that undo: the opacity comes back ("last" never picks an undo)
+    const redo = await call("cut_undo", { cut: cutId, batch: "redo" });
     expect(redo.structuredContent).toMatchObject({ written: true, undone: undo.structuredContent.batch_id });
     c = clipById(normalizeDoc(await readCutDoc(cutId)), "c_a")!;
     expect(c.opacity).toBe(0.5);

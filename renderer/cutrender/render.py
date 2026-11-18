@@ -281,6 +281,8 @@ class _Ctx:
         bg = cutdoc.parse_color(doc.get("background"), default=(0, 0, 0, 1.0))
         self.bg = _hexcolor((bg[0], bg[1], bg[2], 1.0))
         self.scale = W / doc["width"]
+        # cut-lite: a title's style.size is px at 1080 lines (the editor's unit: web generators.ts, the registry)
+        self.title_scale = self.scale * doc["height"] / 1080
         self.titles = {}
         self.frame_bytes = W * H * 3 // 2
         major = ffmpeg_major()
@@ -307,7 +309,8 @@ def _title_png(ctx, layer, warn):
     cid = layer.clip["id"]
     if cid not in ctx.titles:
         out = ctx.tmp / f"title-{len(ctx.titles)}.png"
-        got = render_title(layer.clip.get("generator") or {}, ctx.W, ctx.H, ctx.scale, out)
+        got = render_title(layer.clip.get("generator") or {}, ctx.W, ctx.H, ctx.title_scale, out,
+                           cutdoc.transform_of(layer.clip))  # cut-lite: title_scale, transform
         if got is None and "titles" not in ctx.warned:
             ctx.warned.add("titles")
             if warn:
@@ -317,7 +320,11 @@ def _title_png(ctx, layer, warn):
 
 
 def segment_command(ctx, active, a, b, warn=None):
-    """The ffmpeg command that writes frames [a, b) of the picture as raw yuv420p to stdout."""
+    """The ffmpeg command that writes frames [a, b) of the picture as raw yuv420p to stdout.
+
+    cut-lite: a clip with a transform (x, y, scale) is fitted by its `fit` into the frame scaled by `scale`
+    (one resample: the fitted picture times `scale`), then overlaid with its centre at (x * W, y * H) (a title
+    draws its block there itself, titles.py); without one, the graph is exactly upstream's."""
     W, H = ctx.W, ctx.H
     inputs, lines = [], [f"color=c={ctx.bg}:s={W}x{H}:r={ctx.fps_s},format=rgba[b0]"]
     cur, k = "b0", -1
@@ -325,13 +332,15 @@ def segment_command(ctx, active, a, b, warn=None):
         c = L.clip
         o = _origin(L.ramps, a)
         lead = a - o
+        tf = cutdoc.transform_of(c) if L.source != "title" else None
+        fw, fh = (max(2, round(W * tf[2])), max(2, round(H * tf[2]))) if tf else (W, H)
         if L.source == "video":
             k += 1
             t = (c["in"] + (o - L.start) * c["speed"]) / ctx.fps_f
             inputs += ["-ss", f"{max(0.0, t):.6f}", "-noaccurate_seek", "-i", L.path]
             src = f"[{k}:v:0]"
             chain = [f"setpts=PTS/{c['speed']!r}-{EPS}/TB", f"fps=fps={ctx.fps_s}:round=up", "trim=start=0",
-                     "setpts=PTS-STARTPTS", *_fit(c["fit"], W, H), "format=rgba"]
+                     "setpts=PTS-STARTPTS", *_fit(c["fit"], fw, fh), "format=rgba"]
         elif L.source in ("image", "title"):
             path = L.path if L.source == "image" else _title_png(ctx, L, warn)
             if not path:
@@ -339,12 +348,12 @@ def segment_command(ctx, active, a, b, warn=None):
             k += 1
             inputs += ["-i", path]
             src = f"[{k}:v:0]"
-            fit = _fit(c["fit"], W, H) if L.source == "image" else []
+            fit = _fit(c["fit"], fw, fh) if L.source == "image" else []
             chain = [*fit, "format=rgba", "loop=loop=-1:size=1:start=0", f"settb=expr={ctx.tb}", "setpts=N"]
         else:  # solid
             col = cutdoc.parse_color((c.get("generator") or {}).get("color"), default=(0, 0, 0, 1.0))
             src = ""
-            chain = [f"color=c={_hexcolor(col)}:s={W}x{H}:r={ctx.fps_s}", "format=rgba"]
+            chain = [f"color=c={_hexcolor(col)}:s={fw}x{fh}:r={ctx.fps_s}", "format=rgba"]
         fades = [f"fade=t={r.kind}:s={r.start - o}:n={r.length}:alpha={1 if r.alpha else 0}"
                  for r in L.ramps if r.start < b and r.end > a and r.length > 0]
         if fades:  # planar: on packed rgba a colour fade (alpha=0) would fade the alpha channel too
@@ -354,8 +363,11 @@ def segment_command(ctx, active, a, b, warn=None):
         if lead:
             chain += [f"trim=start_frame={lead}", "setpts=PTS-STARTPTS"]
         lines.append(src + ",".join(chain) + f"[l{i}]")
-        lines.append(f"[{cur}][l{i}]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:format=rgb:"
-                     f"eof_action=repeat[c{i}]")
+        if tf:  # cut-lite: the layer's centre at (x * W, y * H), to the nearest pixel
+            pos = f"x=floor({tf[0] * W!r}-overlay_w/2+0.5):y=floor({tf[1] * H!r}-overlay_h/2+0.5)"
+        else:
+            pos = "x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2"
+        lines.append(f"[{cur}][l{i}]overlay={pos}:format=rgb:eof_action=repeat[c{i}]")
         cur = f"c{i}"
     lines.append(f"[{cur}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[out]")
     script = ctx.script(";\n".join(lines))

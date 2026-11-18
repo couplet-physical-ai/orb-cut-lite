@@ -342,7 +342,8 @@ class Math(unittest.TestCase):
 
 
 def title_doc(align="center", text="HELLO", subtitle=None, bg="rgba(0,0,0,0)"):
-    gen = {"kind": "title", "text": text, "align": align, "style": {"color": "#ffffff", "bg": bg, "size": 40}}
+    # style.size is px at 1080 lines (cut-lite): 240 draws 40 px letters in this 180-line doc
+    gen = {"kind": "title", "text": text, "align": align, "style": {"color": "#ffffff", "bg": bg, "size": 240}}
     if subtitle:
         gen["subtitle"] = subtitle
     return S.mkdoc([{"id": "t", "track": "t_o1", "media": None, "start": 0, "out": 6, "generator": gen}],
@@ -390,8 +391,8 @@ class Titles(unittest.TestCase):
             # darker than the grey background: under a 50% box (~64) or a shadow
             return sum(1 for p in pix if max(p) < 100), sum(1 for p in pix if max(p) < 120)
 
-        dark_plain, shaded_plain = frame("plain", {"size": 100})
-        dark_boxed, _ = frame("boxed", {"size": 100, "bg": "rgba(0,0,0,.5)"})
+        dark_plain, shaded_plain = frame("plain", {"size": 300})  # 100 px in this 360-line doc (px at 1080 lines)
+        dark_boxed, _ = frame("boxed", {"size": 300, "bg": "rgba(0,0,0,.5)"})
         self.assertGreater(dark_boxed, 15000)  # the box behind the title
         self.assertLess(dark_plain, dark_boxed / 4)  # no box by default
         self.assertGreater(shaded_plain, 300)  # but a shadow around the letters
@@ -470,6 +471,255 @@ class Titles(unittest.TestCase):
         self.assertTrue(any("titles need Pillow" in w for w in warnings), warnings)
         fr = S.frames(r["path"])
         self.assertTrue(near(px(fr, 3), (255, 16, 16)))  # just the background
+
+
+# --------------------------------------------------------------------------- cut-lite: clip transform (FIXES D1)
+
+def frame_rgb(doc, media, n):
+    """([rgb24 bytes], w, h) of timeline frame n (S.frames' shape: px(fr, 0, ...)) through frame.raw_frame (the render's segment graph), lossless."""
+    import subprocess
+    import tempfile
+
+    from cutrender import frame as F
+    from cutrender.probe import ffmpeg_exe
+
+    with tempfile.TemporaryDirectory() as tmp:
+        raw, w, h, _info = F.raw_frame(doc, media, n, tmp=tmp)
+    rgb = subprocess.run([ffmpeg_exe(), "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}",
+                          "-i", "pipe:0", "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24",
+                          "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], input=raw, capture_output=True,
+                         check=True).stdout
+    return [rgb], w, h
+
+
+def bbox(fr, test, step=1):
+    """(x0, y0, x1, y1), exclusive ends, of the pixels where test((r, g, b)) holds, or None."""
+    (data,), w, h = fr
+    xs, ys = [], []
+    for y in range(0, h, step):
+        row = y * w * 3
+        for x in range(0, w, step):
+            o = row + x * 3
+            if test((data[o], data[o + 1], data[o + 2])):
+                xs.append(x)
+                ys.append(y)
+    return (min(xs), min(ys), max(xs) + 1, max(ys) + 1) if xs else None
+
+
+def have_raqm():
+    try:
+        from PIL import features
+    except ImportError:
+        return False
+    return bool(features.check("raqm"))
+
+
+def near_box(got, want, tol=2):
+    return got is not None and all(abs(a - b) <= tol for a, b in zip(got, want))
+
+
+def is_col(rgb, tol=40):
+    return lambda p: all(abs(a - b) <= tol for a, b in zip(p, rgb))
+
+
+@unittest.skipUnless(S.HAVE_FFMPEG, "needs ffmpeg and ffprobe")
+class Transform(unittest.TestCase):
+    """clip.transform {x, y, scale}: the fitted layer scaled about its centre, its centre at (x * W, y * H);
+    no transform = upstream's full-frame graph, pixel for pixel."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = S.scratch()
+        cls.logo = cls.tmp / "logo.png"  # a square "logo": 64x64 opaque yellow
+        S.ff("-f", "lavfi", "-i", "color=c=yellow:s=64x64,format=rgba", "-frames:v", "1", str(cls.logo))
+        cls.photo = cls.tmp / "photo.png"  # 4:3 cyan
+        S.ff("-f", "lavfi", "-i", "color=c=cyan:s=160x120,format=rgb24", "-frames:v", "1", str(cls.photo))
+        cls.media = {**S.media(), "m_logo": {"path": str(cls.logo)}, "m_photo": {"path": str(cls.photo)}}
+
+    def doc(self, clips, bg="#000000"):
+        return S.mkdoc(clips, bg=bg, w=640, h=360)
+
+    def test_logo_top_right_at_15_percent(self):
+        # position top_right, scale 0.15, margin 4 % of 360: fitted 360x360 -> 54x54, centre (598.6, 41.4)
+        tf = {"x": 598.6 / 640, "y": 41.4 / 360, "scale": 0.15}
+        d = self.doc([{"id": "v", "track": "t_v1", "media": "m_blue", "start": 0, "out": 30},
+                      {"id": "logo", "track": "t_v2", "media": "m_logo", "start": 0, "out": 30, "transform": tf}])
+        fr = frame_rgb(d, self.media, 5)
+        self.assertTrue(near_box(bbox(fr, is_col((255, 255, 0))), (572, 14, 626, 68), 1), bbox(fr, is_col((255, 255, 0))))
+        self.assertTrue(near(px(fr, 0, x=320, y=180), (0, 0, 255)))  # the picture under it is untouched
+
+    def test_image_centred_at_half_scale(self):
+        d = self.doc([{"id": "p", "track": "t_v1", "media": "m_photo", "start": 0, "out": 30,
+                       "transform": {"x": 0.5, "y": 0.5, "scale": 0.5}}])
+        fr = frame_rgb(d, self.media, 3)
+        # contain: 480x360, half: 240x180 around (320, 180)
+        self.assertTrue(near_box(bbox(fr, is_col((0, 255, 255))), (200, 90, 440, 270), 1), bbox(fr, is_col((0, 255, 255))))
+
+    def test_solid_and_video_cover_with_transforms(self):
+        d = self.doc([{"id": "s", "track": "t_v1", "media": None, "start": 0, "out": 30,
+                       "generator": {"kind": "solid", "color": "#00ff00"}, "transform": {"x": 0.25, "y": 0.75, "scale": 0.5}},
+                      {"id": "v", "track": "t_v2", "media": "m_red", "start": 0, "out": 30, "fit": "cover",
+                       "transform": {"x": 0.75, "y": 0.25, "scale": 0.5}}], bg="#404040")
+        fr = frame_rgb(d, self.media, 3)
+        self.assertTrue(near_box(bbox(fr, is_col((0, 255, 0))), (0, 180, 320, 360), 1), bbox(fr, is_col((0, 255, 0))))
+        self.assertTrue(near_box(bbox(fr, is_col((255, 0, 0))), (320, 0, 640, 180), 1), bbox(fr, is_col((255, 0, 0))))
+        self.assertTrue(near(px(fr, 0, x=480, y=270), (64, 64, 64)))  # the background shows elsewhere
+
+    def test_partly_off_frame_and_opacity_and_fades_still_apply(self):
+        d = self.doc([{"id": "s", "track": "t_v1", "media": None, "start": 0, "out": 30, "opacity": 0.5, "fade_in": 10,
+                       "generator": {"kind": "solid", "color": "#ffffff"}, "transform": {"x": 0, "y": 0, "scale": 0.5}}])
+        fr = frame_rgb(d, self.media, 20)  # after the fade: 50 % white over black
+        self.assertTrue(near_box(bbox(fr, lambda p: p[0] > 60), (0, 0, 160, 90), 1), bbox(fr, lambda p: p[0] > 60))
+        self.assertTrue(near(px(fr, 0, x=80, y=45), (128, 128, 128)))
+        mid = frame_rgb(d, self.media, 5)  # half way through the fade: 25 %
+        self.assertTrue(near(px(mid, 0, x=80, y=45), (64, 64, 64)), px(mid, 0, x=80, y=45))
+
+    def test_no_transform_is_upstreams_graph(self):
+        """Absent or null transform: the overlay is centred exactly as upstream and nothing is scaled; an explicit
+        null renders the same pixels as no key at all."""
+        clips = [{"id": "v", "track": "t_v1", "media": "m_red", "start": 0, "out": 30},
+                 {"id": "i", "track": "t_v2", "media": "m_photo", "start": 0, "out": 30},
+                 {"id": "s", "track": "t_o1", "media": None, "start": 0, "out": 30,
+                  "generator": {"kind": "solid", "color": "#00ff0080"}}]
+        d = D.normalized(self.doc(clips))
+        layers, _ = R.plan(d, self.media)
+        ctx = R._Ctx(d, 640, 360, self.tmp, None)
+        cmd = R.segment_command(ctx, layers, 0, 1)
+        text = Path(next(a for a in cmd if str(a).endswith(".txt"))).read_text()  # the graph script
+        self.assertEqual(text.count("overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:format=rgb:eof_action=repeat"), 3)
+        self.assertEqual(text.count("scale=w=640:h=360"), 2)  # the video and the photo, fitted to the frame
+        self.assertIn("color=c=0x00ff00@0.5020:s=640x360", text)
+        with_null = self.doc([{**c, "transform": None} for c in clips])
+        self.assertEqual(frame_rgb(self.doc(clips), self.media, 4)[0], frame_rgb(with_null, self.media, 4)[0])
+
+
+@unittest.skipUnless(S.HAVE_FFMPEG and S.have_pillow(), "needs ffmpeg and Pillow")
+class TransformTitles(unittest.TestCase):
+    """A title with a transform: its block (the box rectangle) centred at (x * W, y * H), `scale` times its size,
+    laid out as without the transform (align picks the look)."""
+
+    def setUp(self):
+        self.tmp = S.scratch()
+
+    def title(self, gen, tf=None, w=640, h=360, bg="#808080"):
+        c = {"id": "t", "track": "t_o1", "media": None, "start": 0, "out": 6, "generator": gen}
+        if tf is not None:
+            c["transform"] = tf
+        return frame_rgb(S.mkdoc([c], bg=bg, w=w, h=h), {}, 2)
+
+    def test_block_lands_where_the_transform_says(self):
+        gen = {"kind": "title", "text": "Edit Drills", "subtitle": "Orb Cut Lite", "align": "center",
+               "style": {"size": 180, "bg": "#00ff00"}}  # 60 px in this 360-line doc, an opaque green box
+        green = is_col((0, 255, 0), 60)
+        x0, y0, x1, y1 = bbox(self.title(gen), green)
+        bw, bh = x1 - x0, y1 - y0
+        self.assertTrue(near_box((x0, y0), ((640 - bw) // 2, (360 - bh) // 2), 1))
+        # top_left at half size: the block's corner at the 4 % margin (14.4 px of 360)
+        m = 0.04 * 360
+        tf = {"x": (m + bw * 0.5 / 2) / 640, "y": (m + bh * 0.5 / 2) / 360, "scale": 0.5}
+        got = bbox(self.title(gen, tf), green)
+        self.assertTrue(near_box(got, (m, m, m + bw * 0.5, m + bh * 0.5), 2), (got, bw, bh))
+        # a lower third keeps its look (left-aligned) when moved: centred at (0.5, 0.5), full size
+        lt = {**gen, "align": "lower_third"}
+        lx0, ly0, lx1, ly1 = bbox(self.title(lt), green)
+        got = bbox(self.title(lt, {"x": 0.5, "y": 0.5, "scale": 1}), green)
+        lw, lh = lx1 - lx0, ly1 - ly0
+        self.assertTrue(near_box(got, (320 - lw / 2, 180 - lh / 2, 320 + lw / 2, 180 + lh / 2), 1), (got, lw, lh))
+
+    def test_scaled_title_keeps_its_wrap_and_proportions(self):
+        gen = {"kind": "title", "text": "A long title that has to wrap onto a second line here", "align": "center",
+               "style": {"size": 150, "bg": "#00ff00"}}
+        green = is_col((0, 255, 0), 60)
+        x0, y0, x1, y1 = bbox(self.title(gen), green)
+        gx0, gy0, gx1, gy1 = got = bbox(self.title(gen, {"x": 0.5, "y": 0.5, "scale": 0.5}), green)
+        # the same lines (the height is all line heights and padding: exact), centred; the width within the
+        # glyphs' hinting (Pillow without raqm rounds advances at each size)
+        self.assertLessEqual(abs((gy1 - gy0) - (y1 - y0) / 2), 2, (got, (x0, y0, x1, y1)))
+        self.assertLessEqual(abs((gx0 + gx1) / 2 - 320), 1.5, got)
+        self.assertLessEqual(abs((gy0 + gy1) / 2 - 180), 1.5, got)
+        self.assertLessEqual(abs((gx1 - gx0) - (x1 - x0) / 2), 2 if have_raqm() else 0.06 * (x1 - x0), (got, (x0, x1)))
+
+
+@unittest.skipUnless(S.HAVE_FFMPEG, "needs ffmpeg and ffprobe")
+class LowerThirdBox(unittest.TestCase):
+    """FIXES 3: the lower third's box covers BOTH lines (name and role), with Pillow and with drawtext. (mcp2's
+    1:1 frame showed the role line outside the box: the box was there, but its lower part lay over the
+    letterbox's black, where a 50 % black box can't be seen.)"""
+
+    def setUp(self):
+        self.tmp = S.scratch()
+
+    def check(self, fr):
+        blue = bbox(fr, is_col((0, 0, 255), 70))
+        white = bbox(fr, lambda p: min(p) > 200)
+        self.assertIsNotNone(blue)
+        self.assertIsNotNone(white)
+        # every white (text) pixel lies inside the box, with the padding around it
+        self.assertLessEqual(blue[0] + 4, white[0])
+        self.assertLessEqual(blue[1] + 4, white[1])
+        self.assertGreaterEqual(blue[2] - 4, white[2])
+        self.assertGreaterEqual(blue[3] - 4, white[3])
+        return blue, white
+
+    def doc(self):
+        gen = {"kind": "title", "text": "Ada Park", "subtitle": "Site Lead", "align": "lower_third",
+               "style": {"bg": "#0000ff"}}
+        return S.mkdoc([{"id": "t", "track": "t_o1", "media": None, "start": 0, "out": 6, "generator": gen}],
+                       bg="#808080", w=1080, h=1080)
+
+    @unittest.skipUnless(S.have_pillow(), "Pillow is not installed")
+    def test_pillow(self):
+        blue, white = self.check(frame_rgb(self.doc(), {}, 2))
+        # px at 1080 lines: a 64 px name, the box's bottom at 86 % of the height
+        self.assertTrue(abs(blue[3] - round(1080 * 0.86)) <= 1, blue)
+        self.assertTrue(abs(blue[0] - round(1080 * 0.06)) <= 1, blue)
+
+    @unittest.skipUnless(S.HAVE_FFMPEG and has_filter("drawtext"), "this ffmpeg has no drawtext")
+    def test_drawtext_one_box_like_pillow(self):
+        with mock.patch.object(titles, "have_pillow", lambda: False):
+            blue, _white = self.check(frame_rgb(self.doc(), {}, 2))
+        if S.have_pillow():  # the same block as Pillow's, within a few pixels (kerning: Pillow needs raqm)
+            want = bbox(frame_rgb(self.doc(), {}, 2), is_col((0, 0, 255), 70))
+            self.assertTrue(near_box(blue, want, 3 if have_raqm() else 8), (blue, want))
+
+
+class TitleLayoutFixture(unittest.TestCase):
+    """titles.layout() is what fixtures/title-layouts.json says (scripts/title-metrics.py wrote it); the preview's
+    shared/model/transform.ts titleLayout is checked against the same file (tests/model/transform.test.ts)."""
+
+    @unittest.skipUnless(S.have_pillow() and have_raqm(), "needs Pillow with raqm (kerning, as the fixture)")
+    def test_pillow_layout_matches_the_fixture(self):
+        cases = json.loads((Path(__file__).resolve().parent / "fixtures" / "title-layouts.json").read_text("utf-8"))
+        self.assertGreater(len(cases["cases"]), 40)
+        for c in cases["cases"]:
+            with self.subTest(c["name"]):
+                lay = titles.layout(c["generator"], c["width"], c["height"], c["height"] / 1080,
+                                    tuple(c["transform"]) if c["transform"] else None)
+                want = c["layout"]
+                if want is None:
+                    self.assertIsNone(lay)
+                    continue
+                self.assertEqual(list(lay["box"]), want["box"])
+                self.assertEqual([(t, top, lh) for t, _b, _fp, top, lh, _w in lay["lines"]],
+                                 [(ln["text"], ln["top"], ln["height"]) for ln in want["lines"]])
+
+    def test_metrics_measure_like_pillow(self):
+        """metrics.text_width (the drawtext path's widths) is Pillow's textlength with raqm, to 1/64 px a glyph."""
+        from cutrender import metrics
+
+        texts = ["Site week one", "AVATAR Tower", "Yard crew", "Élodie Ångström", "“Quoted” — 2026…", "(1/2) #3 @x"]
+        if not (S.have_pillow() and have_raqm()):
+            self.assertAlmostEqual(metrics.text_width("AV", "title", 2048), 2615, delta=1)  # kerned: A + V = 2829
+            return
+        from PIL import ImageFont
+
+        for role, name in (("title", "InterDisplay-SemiBold.ttf"), ("subtitle", "InterDisplay-Medium.ttf")):
+            for size in (13, 32, 64, 100):
+                f = ImageFont.truetype(str(titles.BUNDLED_FONT_DIR / name), size)
+                for t in texts:
+                    # Pillow positions each glyph to 1/64 px
+                    self.assertAlmostEqual(metrics.text_width(t, role, size), f.getlength(t), delta=len(t) / 64,
+                                           msg=(role, t))
 
 
 if __name__ == "__main__":

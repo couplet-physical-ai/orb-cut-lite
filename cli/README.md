@@ -67,14 +67,14 @@ with the same input. `[CUT]` may be left out when a current cut is set (`ocl use
 | --- | --- |
 | You | `whoami` · `key ls` (`keys`) · `key revoke KEY` |
 | Cuts | `cut ls [QUERY]` (`ls`) · `cut show [CUT]` (`show`) · `cut new NAME` (`new`) · `cut update [CUT]` (`rename`) · `cut rm CUT` |
-| Timeline | `edit [CUT] <op> …` · `edit [CUT] OPS.json\|-` · `undo [CUT]` · `doc get [CUT]` · `doc put [CUT] FILE\|-` |
+| Timeline | `edit [CUT] <op> …` · `edit [CUT] OPS.json\|-` · `undo [CUT]` · `redo [CUT]` · `doc get [CUT]` · `doc put [CUT] FILE\|-` |
 | Look | `frame [CUT] TIME` · `storyboard [CUT]` (`board`) · `who [CUT]` |
 | Versions | `version ls [CUT]` (`versions`) · `version show [CUT] N` · `version save [CUT] -m TEXT` (`save`) · `version restore [CUT] N` (`restore`) · `activity [CUT]` (`log`) · `chat [CUT]` |
 | Sharing | `share [CUT]` · `share add [CUT] EMAIL…` · `share access [CUT] edit\|view\|none` · `share rm [CUT] EMAIL…` · `people [QUERY]` |
 | Media | `media ls [CUT]` (`media`) · `media show [CUT] MEDIA` · `media upload [CUT] FILE…` (`upload`) · `media import [CUT] URL` (`import`) · `media rename [CUT] MEDIA NAME` · `media rm [CUT] MEDIA` · `media download [CUT] MEDIA` · `media frame [CUT] MEDIA --at T…` |
 | Exports | `render new [CUT]` (`export`, `render`) · `render show RENDER` · `render ls [CUT]` (`renders`) · `render cancel RENDER` · `render download RENDER` |
 | The cut's agent | `ask [CUT] PROMPT\|-` · `agent ls [CUT]` (`runs`) · `agent show RUN` · `agent cancel RUN` · `agent revert RUN` |
-| This CLI | `login` · `logout` · `use [CUT]` · `open [CUT]` · `mcp` · `tools` · `call TOOL '{…}'` · `guide` · `serve` · `help [COMMAND]` |
+| This CLI | `login` · `logout` · `use [CUT]` · `open [CUT]` · `redo [CUT]` · `mcp` · `tools` · `call TOOL '{…}'` · `guide` · `serve` · `help [COMMAND]` |
 
 Refs are typed as you see them; the server resolves them: a cut is an id, an 8+ character id
 prefix, its editor link or its exact name; clips are `c_…` ids, names, `V1@2s` (the clip on V1 at
@@ -92,18 +92,23 @@ Every input field is a flag, derived from the field's type (`shared/capabilities
 | text | `--name "Launch teaser"`; fields that allow it read files: `--prompt @brief.md`, `--description @-` (stdin); `@@x` is a literal `@x` |
 | number | `--width 640` (checked) |
 | time / position | `--at 2s`, `--by -1f` (digits are frames: `--at 90`; values may start with `-`) |
-| choice | `--preset lower-third` (`-` stands for `_`; a typo names the nearest choice) |
+| choice | `--preset lower-third`, `--position top-right` (`-` stands for `_`; a typo names the nearest choice) |
 | switch | `--ripple`, `--no-ripple` |
 | nullable | `--no-color` sends null (clears it) |
 | list | repeatable: `--tracks V1 --tracks A1` (or one JSON array) |
-| object / list of objects | JSON: `--style '{"size":72}'`, `@file.json`, `-`; each scalar property is also a flag: `--style-size 72 --style-color '#FFD000'` |
+| object / list of objects | JSON: `--style '{"size":72}'`, `@file.json`, `-`; each scalar property is also a flag: `--style-size 72 --style-color '#FFD000'`, `--transform-x 0.85` (short: `--x 0.85 --y 0.15`) |
 
 Positionals are another way to give fields; words are matched by what they look like (an
 existing file, an email, a URL, a time, a choice), so an optional CUT can be left out:
 `ocl frame 2s`, `ocl upload a.mp4 b.png`, `ocl share add ada@exowatt.com`. A trailing free-text
 argument takes the remaining words (`ocl new Q4 recap`, `ocl ask CUT tighten the intro`); quote
 to be sure. Global flags go anywhere: `--json`, `--url`, `--as`, `--yes/-y`, `--quiet/-q`,
-`--help/-h`, `--version/-v`. Commands that can wait take `--wait` and `--timeout SECONDS`.
+`--help/-h`, `--version/-v`. Commands that can wait take `--wait` and `--timeout SECONDS`; list
+commands take `--full` (`--wide`: no cell cut short on a terminal; pipes always get every character).
+
+Flags and JSON ops are the same fields: `--fade-in` is `fade_in`, `--at` is `start`,
+`--style-color` is `style.color`. `ocl edit <op> --help` marks each flag's `[JSON name]` and shows
+its first example as the JSON op it sends, ready for an `--ops` file.
 
 ## Editing
 
@@ -111,15 +116,18 @@ One op from flags (`ocl edit --help` lists all of them; `ocl edit <op> --help` s
 
 ```sh
 ocl use "Launch teaser"
-ocl edit add-clip ./logo.png --at 2s --duration 3s --track V2   # ./logo.png is uploaded first
+ocl edit add-clip ./logo.png --position top-right --scale 0.15 --at 2s --duration 3s --track V2   # uploaded first
+ocl edit add-clip music.wav --track A1 --at 0 --end end --target-lufs -16   # a music bed at -16 LUFS
 ocl edit title "Hello" --preset lower-third --subtitle "Exowatt" --at 0.5s
 ocl edit trim Intro --duration 8s --ripple
 ocl edit ripple-delete c_ab12 V1@0:12
-ocl edit set-clip Intro --fade-out 0.5s --volume 0.8
+ocl edit set-clip Intro --fade-out 0.5s --gain-db -6
+ocl edit set-clip Logo --x 0.85 --y 0.15 --scale 0.2    # or --position bottom-right --margin 0.06
 ocl edit transition c_cd34 --kind crossfade --duration 0.5s
 ocl edit split 4s                      # every track
 ocl edit add-scene 0s 8s --name "Cold open"
-ocl undo                               # your last batch (--batch ID for another)
+ocl undo                               # your last batch (--batch ID for another); again: the one before
+ocl redo                               # undo your newest undo
 ```
 
 Op names are the `cut_edit` ops in kebab case (`add-clip`, `set-clip`, `split-scene`, …) plus
@@ -140,7 +148,10 @@ ocl edit ops.json                     # (v0.1 form; also: ocl edit CUT ops.json,
 ```
 
 The whole document: `ocl doc get -o cut.json`, edit it, `ocl doc put cut.json --base-version N`
-(refused with `conflict`, exit 5, when someone changed the cut meanwhile).
+(refused with `conflict`, exit 5, when someone changed the cut meanwhile: the cut as it is now is
+saved as `cut.vM.json` and the error prints the exact `ocl doc put cut.vM.json --base-version M`
+to run once your change is redone in it). `ocl doc get --json` prints the doc and writes no file
+unless `-o` says where.
 
 ## Bytes: uploads, downloads, images
 
@@ -167,12 +178,19 @@ cancels the run).
 
 - Results go to stdout; progress, notes and errors to stderr. Progress, spinners and colour only
   on a terminal (`NO_COLOR` turns colour off), never with `--json` or `--quiet`.
-- `--json` prints exactly the tool's structured output (one JSON document; fields are only ever
-  added). Lists are keyed by resource: `{"cuts": […], "next_cursor": …}`. The CLI adds `file` /
+- `--json` prints exactly the tool's structured output: ONE JSON document on stdout for every
+  outcome, failures included (a failed export is `{"error": {…, "details": {"render": {…}}}}`;
+  fields are only ever added). Lists are keyed by resource: `{"cuts": […], "next_cursor": …}`. The CLI adds `file` /
   `files` where it saved something; `ocl upload --json` prints `{"uploads": [{"file", "media"}]}`;
   `ocl export --json` prints `{"render", "file", "name", "size"}`.
-- Errors: `ocl: <message>` and `Hint: <what to do next>` on stderr; with `--json` also
-  `{"error": {"code", "message", "hint", "status", "details", "retry_after"}}` on stdout.
+- Errors: `ocl: <message>` and `Hint: <what to do next>` on stderr, then what the error's details
+  list (each problem of a batch, candidates, the clips that use media, …); with `--json` also
+  `{"error": {"code", "message", "hint", "status", "details", "retry_after"}}` on stdout. The
+  server speaks MCP; the CLI says it in commands and flags (`share_get` -> `ocl share`,
+  `force: true` -> `--force`, `base_version` -> `--base-version`), generated from the registry.
+  `ocl call` shows the server's own words.
+- The exit code follows the innermost error code: a batch refused for one reason exits like that
+  reason (`ocl edit split 1.5` and `ocl frame 1.5` both exit 2, `bad_time`).
 - Nothing is interactive without a terminal: destructive commands (`cut rm`, `share rm`,
   `media rm`, `version restore`, `agent revert`, `key revoke`) ask on a terminal and need `--yes`
   otherwise. Browsers open only on a terminal (`OCL_NO_OPEN=1` never).

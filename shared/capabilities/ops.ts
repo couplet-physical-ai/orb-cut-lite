@@ -11,6 +11,8 @@
  * validated with the model's rules, any failure writes nothing.
  */
 import { z } from "zod";
+import { GAIN_DB_MAX, VOLUME_MAX } from "../model/loudness";
+import { POSITION_PRESETS, TRANSFORM_SCALE_MAX, TRANSFORM_SCALE_MIN } from "../model/transform";
 import { SPEED_MAX, SPEED_MIN } from "../model/types";
 import { AGENT_LIMITS } from "../protocol/agent";
 import { ChapterRef, ClipRef, ClipRefs, MarkerRef, SceneRef, TrackRef } from "./refs";
@@ -28,7 +30,21 @@ const Notes = z.string().max(5000);
 const Fit = z.enum(["contain", "cover", "fill"]).describe('framing: "cover" fills the frame (crops; the editor\'s "Fill"), "contain" fits inside (bars; "Fit"), "fill" stretches ("Stretch")');
 const Align = z.enum(["center", "lower_third", "top"]).describe("where the title sits: center (default), lower_third (with a box) or top");
 const Speed = z.number().min(SPEED_MIN).max(SPEED_MAX);
-const Volume = z.number().min(0).max(4).describe("1 = unchanged, 0.5 = half (−6 dB), 0 = silent, up to 4");
+const Volume = z.number().min(0).max(VOLUME_MAX).describe("linear gain: 1 = unchanged, 0.5 = −6 dB, 0 = silent, up to 16 (+24 dB)");
+const GainDb = z.number().min(-120).max(GAIN_DB_MAX).describe("the volume in dB instead (0 = unchanged, -6 = half, up to +24)");
+const TargetLufs = z.number().min(-70).max(0).describe("volume to reach this loudness, LUFS (e.g. -16; uses audio_levels)");
+/** D1: where a visual layer sits (shared/model/transform.ts) */
+const Transform = z
+  .strictObject({
+    x: z.number().min(0).max(1).optional().describe("centre, fraction of the width (0 left, 1 right; default 0.5)"),
+    y: z.number().min(0).max(1).optional().describe("centre, fraction of the height (0 top, 1 bottom; default 0.5)"),
+    scale: z.number().min(TRANSFORM_SCALE_MIN).max(TRANSFORM_SCALE_MAX).optional().describe("size, times the fitted size (default 1)"),
+  })
+  .nullable()
+  .describe("centre x/y (0..1) + scale; null = full frame again");
+const Placement = z.enum(POSITION_PRESETS).describe("corner, edge or centre for the layer (with margin, scale)");
+const Margin = z.number().min(0).max(0.5).describe("with position: edge gap, fraction of the short side (default 0.04)");
+const Scale = z.number().min(TRANSFORM_SCALE_MIN).max(TRANSFORM_SCALE_MAX).describe("layer size, times its fitted size (0.15 = a corner logo)");
 const Opacity = z.number().min(0).max(1).describe("0 (invisible) to 1 (opaque)");
 const NewId = z
   .string()
@@ -62,20 +78,27 @@ export const OP_SCHEMAS = {
       media: z.string().trim().min(1).max(300).optional().describe("the media to place: id, or exact file name (with or without extension); omit for a solid color clip"),
       solid: Color.optional().describe("add a full-frame solid color clip instead of media"),
       track: TrackRef.optional().describe("target track; default the first unlocked video track (audio: the first unlocked audio track)"),
-      start: Position.optional().describe('timeline start; default "append" (after the last clip on the target track)'),
+      start: Position.optional().describe('timeline start ("at" works too); default "append" (after the last clip on the target track)'),
       after: ClipRef.optional().describe("start exactly where this clip ends (instead of start)"),
       in: Time.optional().describe("source in point (time into the media); default 0"),
       out: Time.optional().describe("source out point (exclusive); default the media's end"),
       duration: Time.optional().describe("timeline length (instead of out); images and solids default to 5 s"),
+      end: Position.optional().describe('timeline end (exclusive) instead of duration, e.g. "end", "clip:Intro:end"'),
       mode: z.enum(["overwrite", "insert"]).optional().describe("overwrite (default) replaces what is under the new clip; insert pushes later clips right (the editor's Insert vs Overwrite)"),
-      fit: Fit.optional(),
+      fit: Fit.optional().describe('framing; default "contain" (letterbox), "cover" fills'),
       volume: Volume.optional(),
+      gain_db: GainDb.optional(),
+      target_lufs: TargetLufs.optional(),
       opacity: Opacity.optional(),
+      transform: Transform.optional(),
+      position: Placement.optional(),
+      margin: Margin.optional(),
+      scale: Scale.optional(),
       speed: Speed.optional().describe("playback speed 0.25-4 (1 = normal)"),
       name: Name.optional().describe("the clip's name on the timeline"),
       id: NewId.optional(),
     })
-    .describe('Place media (or a solid color) on a track. Insert/overwrite/append from the editor: mode "insert" | "overwrite", start "append".'),
+    .describe('Place media (or a solid color) on a track; position + scale place it (a corner logo: position "top_right", scale 0.15).'),
   title: z
     .strictObject({
       op: z.literal("title"),
@@ -85,14 +108,19 @@ export const OP_SCHEMAS = {
       align: Align.optional(),
       style: TitleStyle.optional(),
       backing: z.boolean().optional().describe("the editor's Backing toggle: a translucent dark box behind the text"),
-      start: Position.optional().describe("where the title starts on the timeline (a position; default 0)"),
+      start: Position.optional().describe('where the title starts ("at" works too; default 0)'),
       duration: Time.optional().describe("how long it shows (default 3 s)"),
       end: Position.optional().describe("timeline end (exclusive), instead of duration"),
       track: TrackRef.optional().describe("the overlay track to put it on (default the first overlay track, Titles; one is added when there is none)"),
+      placement: z.enum(["stack", "overwrite"]).optional().describe("stack (default): if the track is busy then, a free overlay track; overwrite: replace"),
+      transform: Transform.optional(),
+      position: Placement.optional(),
+      margin: Margin.optional(),
+      scale: Scale.optional(),
       name: Name.optional().describe("the clip's name on the timeline"),
       id: NewId.optional(),
     })
-    .describe("Add a text title clip (text, subtitle, position, color, box, size) on an overlay track."),
+    .describe("Add a title clip on an overlay track; position/scale place the text block anywhere. Never replaces another title unless placement is overwrite."),
   trim: z
     .strictObject({
       op: z.literal("trim"),
@@ -110,7 +138,7 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("move"),
       clips: ClipRefs,
-      start: Position.optional().describe("new start of the earliest moved clip"),
+      start: Position.optional().describe('new start of the earliest moved clip ("at" works too)'),
       by: SignedTime.optional().describe('relative move instead of start: "+1f" / "-1f" is the editor\'s nudge'),
       track: TrackRef.optional().describe("move to this track (same kind: visual or audio)"),
       track_shift: z.number().int().min(-20).max(20).optional().describe("move by this many tracks of the same kind instead of track: +1 = the track above on screen, -1 = below (the editor's Move to the track above/below)"),
@@ -147,9 +175,16 @@ export const OP_SCHEMAS = {
       clips: ClipRefs,
       speed: Speed.optional().describe("playback speed 0.25-4; the clip's length changes (later clips follow unless ripple: false)"),
       ripple: z.boolean().optional().describe("with speed: later clips follow the length change (default true)"),
+      media: z.string().trim().min(1).max(300).optional().describe("swap the media (id or name), keeping place, in point, speed, fades"),
       volume: Volume.optional(),
+      gain_db: GainDb.optional(),
+      target_lufs: TargetLufs.optional(),
       opacity: Opacity.optional(),
       fit: Fit.optional(),
+      transform: Transform.optional(),
+      position: Placement.optional(),
+      margin: Margin.optional(),
+      scale: Scale.optional().describe("layer size, times its fitted size; alone it keeps the clip's centre"),
       fade_in: Time.optional().describe("fade from black/silence over this long at the start (0 removes it)"),
       fade_out: Time.optional().describe("fade out over this long at the end (0 removes it)"),
       name: Name.optional().describe("rename the clip"),
@@ -161,7 +196,7 @@ export const OP_SCHEMAS = {
       style: TitleStyle.optional().describe("title clips: merged into the current style"),
       backing: z.boolean().optional().describe("title clips: the Backing toggle"),
     })
-    .describe("Change clip properties: speed, volume, opacity, framing, fades, name, label color, solid color, title text/style."),
+    .describe("Change clip properties (media, speed, sound, opacity, fit, placement, fades, name, color, title text/style)."),
   duplicate: z
     .strictObject({
       op: z.literal("duplicate"),
@@ -186,8 +221,14 @@ export const OP_SCHEMAS = {
       after: ClipRef.optional().describe("or: the OUTGOING clip; the transition goes into the next clip on its track"),
       kind: z.enum(["crossfade", "dip_black"]).describe("crossfade (dissolve) or dip_black (fade through black)"),
       duration: Time.optional().describe("how long the blend lasts (default 1 s; the editor's shortcut uses 0.5 s)"),
+      mode: z
+        .enum(["overlap", "extend"])
+        .optional()
+        .describe("overlap: later clips move earlier (cut shorter); extend: handles only, nothing moves"),
     })
-    .describe("Add or change a crossfade or dip to black between two touching clips on one track."),
+    .describe(
+      "Add or change a crossfade or dip to black between two touching clips on one track. No mode = the editor's rule: the incoming clip's head handle first (it starts earlier, its end stays), then the outgoing clip's tail handle (it runs longer); only what is still missing moves the incoming and later clips on its track earlier. overlap: no handles, the incoming and later clips move earlier (sync_lock: everything). extend: nothing moves, half from each clip's handle (fails, saying what each has, when short).",
+    ),
   remove_transition: z.strictObject({ op: z.literal("remove_transition"), clip: ClipRef.describe("the incoming clip") }).describe("Remove the transition into a clip."),
 
   // ------------------------------------------------------------ tracks
@@ -250,7 +291,7 @@ export const OP_SCHEMAS = {
       replace: z.boolean().optional().describe("replace all existing scenes and chapters"),
       name_from_clips: z.boolean().optional().describe("name each scene after its clip (default true, like the editor)"),
     })
-    .describe("One scene per clip of a track (the editor's Make scenes from the V1 cuts)."),
+    .describe("One scene per clip of a track (the editor's Make scenes from the V1 cuts). Boundaries sit on clip starts (at a transition: where the incoming clip starts); sync-locked ripple edits keep them there."),
   reorder_scene: z
     .strictObject({
       op: z.literal("reorder_scene"),
@@ -327,7 +368,7 @@ export interface OpInfo {
 
 export const OP_INFO: Record<OpName, OpInfo> = {
   add_clip: { status: "core", editor: ["edit.insert", "edit.overwrite", "edit.append", "bin drag to timeline", "generator: solid"], positionals: [{ field: "media", label: "MEDIA", optional: true }], flagAliases: { at: "start" } },
-  title: { status: "core", editor: ["bin: Titles presets", "generator inspector: text, subtitle, position, size, color, backing"], positionals: [{ field: "text", label: "TEXT" }], flagAliases: { at: "start" } },
+  title: { status: "core", editor: ["bin: Titles presets", "generator inspector: text, subtitle, layout, size, color, backing", "clip inspector: Position (preset pad, X, Y, Scale, Reset)"], positionals: [{ field: "text", label: "TEXT" }], flagAliases: { at: "start" } },
   trim: { status: "core", editor: ["clip.trimStart", "clip.trimEnd", "edge drag (select tool)", "ripple trim (trim tool)"], positionals: [{ field: "clip", label: "CLIP" }] },
   move: { status: "core", editor: ["clip drag", "clip.nudge", "clip.nudgeLeft", "clip.nudgeRight", "clip.trackUp", "clip.trackDown", "edit.cut + edit.paste"], positionals: [{ field: "clips", label: "CLIP", variadic: true }], flagAliases: { at: "start" } },
   split: { status: "core", editor: ["clip.split", "clip.splitAll", "blade tool"], positionals: [{ field: "at", label: "TIME" }, { field: "clips", label: "CLIP", variadic: true, optional: true }] },
@@ -335,7 +376,7 @@ export const OP_INFO: Record<OpName, OpInfo> = {
   delete_range: { status: "core", editor: ["edit.delete with in/out marks"], positionals: [{ field: "start", label: "START" }, { field: "end", label: "END" }] },
   set_clip: {
     status: "core",
-    editor: ["clip inspector: name, speed, opacity, framing, volume, fades", "fade handles", "clip.rename", "clip.setName", "generator inspector: solid color, title fields"],
+    editor: ["clip inspector: name, speed, opacity, framing, volume, fades", "clip inspector: Position (preset pad, X, Y, Scale, Reset)", "fade handles", "clip.rename", "clip.setName", "generator inspector: solid color, title fields"],
     positionals: [{ field: "clips", label: "CLIP", variadic: true }],
   },
   duplicate: { status: "core", editor: ["edit.duplicate", "edit.copy + edit.paste", "⌥-drag duplicate"], positionals: [{ field: "clips", label: "CLIP", variadic: true }] },
@@ -416,7 +457,16 @@ export const OP_HINTS: Record<string, string> = {
   solid: 'use {"op": "add_clip", "solid": "#14161B", "duration": "3s"}',
   color: 'a solid clip: {"op": "add_clip", "solid": …}; a clip\'s label: set_clip color; background: set_sequence background',
   speed: 'use {"op": "set_clip", "clips": [...], "speed": 2}',
-  volume: 'use {"op": "set_clip", "clips": [...], "volume": 0.5}',
+  volume: 'use {"op": "set_clip", "clips": [...], "volume": 0.5} (or gain_db, target_lufs)',
+  gain: 'use {"op": "set_clip", "clips": [...], "gain_db": -6}',
+  normalize: 'use {"op": "set_clip", "clips": [...], "target_lufs": -16}',
+  loudness: 'use {"op": "set_clip", "clips": [...], "target_lufs": -16}',
+  position: 'use {"op": "set_clip", "clips": [...], "position": "top_right", "scale": 0.15} (add_clip and title take them too)',
+  transform: 'use {"op": "set_clip", "clips": [...], "transform": {"x": 0.8, "y": 0.2, "scale": 0.3}}',
+  scale: 'use {"op": "set_clip", "clips": [...], "scale": 0.5}',
+  move_layer: 'use {"op": "set_clip", "clips": [...], "position": "top_left"} (or transform x/y)',
+  replace_media: 'use {"op": "set_clip", "clips": [...], "media": …}',
+  swap_media: 'use {"op": "set_clip", "clips": [...], "media": …}',
   mute: 'a track: {"op": "set_track", "track": …, "muted": true}; a clip: set_clip volume 0',
   opacity: 'use {"op": "set_clip", "clips": [...], "opacity": 0.5}',
   fit: 'use {"op": "set_clip", "clips": [...], "fit": "cover"}',

@@ -4,7 +4,7 @@
  * reader can address clips, and only non-default clip properties are listed (short is better
  * for a model). Pure.
  */
-import { sequenceDuration, trackClips } from "../../shared/model/doc";
+import { chapterRange, sequenceDuration, trackClips } from "../../shared/model/doc";
 import { CLIP_DEFAULTS, clipEnd, type Clip, type CutDoc, type CutMedia, type TitleGenerator } from "../../shared/model/types";
 import { normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import { durLabel, pct, tc, truncate } from "./format";
@@ -19,8 +19,12 @@ export interface TimelineTextOptions {
   to?: number;
   /** clip lines at most (the rest is summarized) */
   maxClips?: number;
+  /** only these tracks' clips (ids); the others print "(n clips, not shown)" */
+  tracks?: readonly string[];
 }
 
+const round4 = (v: number) => Math.round(v * 10000) / 10000;
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const range = (a: number, b: number, fps: number) => `${a}–${b} (${tc(a, fps)}–${tc(b, fps)}, ${durLabel(b - a, fps)})`;
 
 function clipLine(c: Clip, doc: CutDoc, media?: ReadonlyMap<string, CutMedia>): string {
@@ -44,6 +48,8 @@ function clipLine(c: Clip, doc: CutDoc, media?: ReadonlyMap<string, CutMedia>): 
   if (c.volume !== CLIP_DEFAULTS.volume) props.push(`volume ${pct(c.volume)}`);
   if (c.opacity !== CLIP_DEFAULTS.opacity) props.push(`opacity ${pct(c.opacity)}`);
   if (c.fit !== CLIP_DEFAULTS.fit) props.push(`fit ${c.fit}`);
+  // placement (D1): the layer's centre as a fraction of the frame and its scale (absent = full frame)
+  if (c.transform) props.push(`transform x ${round4(c.transform.x)} y ${round4(c.transform.y)} scale ${round4(c.transform.scale)}`);
   if (c.fade_in) props.push(`fade in ${c.fade_in} f`);
   if (c.fade_out) props.push(`fade out ${c.fade_out} f`);
   if (c.transition_in) props.push(`${c.transition_in.kind === "dip_black" ? "dip to black" : "crossfade"} in ${c.transition_in.frames} f`);
@@ -73,11 +79,14 @@ export function timelineText(doc: CutDoc, opts: TimelineTextOptions = {}): strin
   const dur = sequenceDuration(doc);
   const L: string[] = [];
   L.push(`Cut${opts.name ? ` “${opts.name}”` : ""}: ${doc.width}×${doc.height}, ${fps} fps, duration ${range(0, dur, fps)}, background ${doc.background}.`);
-  L.push(`Times are integer frames at ${fps} fps; ranges are [start, end) (end exclusive). Tracks are listed top layer first.`);
+  const counts = [plural(doc.clips.length, "clip"), plural(doc.scenes.length, "scene"), plural(doc.chapters.length, "chapter"), plural(doc.markers.length, "marker")];
+  L.push(`${counts.join(", ")}. Times are integer frames at ${fps} fps, labelled M:SS;FF ("0:02;15" = 2 s 15 f; the time grammar reads them back); ranges are [start, end) (end exclusive). Tracks are listed top layer first.`);
   const from = opts.from ?? 0;
   const to = opts.to ?? Number.POSITIVE_INFINITY;
   const filtered = opts.from !== undefined || opts.to !== undefined;
-  if (filtered) L.push(`Showing clips that overlap ${from}–${Number.isFinite(to) ? to : "end"}.`);
+  if (filtered) L.push(`Showing clips that overlap ${from}–${Number.isFinite(to) ? to : "end"} (${tc(from, fps)}–${Number.isFinite(to) ? tc(to, fps) : "end"}).`);
+  const only = opts.tracks ? new Set(opts.tracks) : null;
+  if (only) L.push(`Showing the clips of ${doc.tracks.filter((t) => only.has(t.id)).map((t) => t.name).join(", ") || "no track"} only.`);
   let budget = opts.maxClips ?? 400;
   L.push("");
   L.push("Tracks:");
@@ -86,8 +95,12 @@ export function timelineText(doc: CutDoc, opts: TimelineTextOptions = {}): strin
   for (const t of [...visual, ...audio]) {
     const all = trackClips(doc, t.id);
     const flags = [t.kind, t.muted ? "muted" : "", t.hidden ? "hidden" : "", t.locked ? "locked" : ""].filter(Boolean).join(", ");
+    if (only && !only.has(t.id)) {
+      L.push(`${t.name} (${t.id}, ${flags}): ${all.length ? `${plural(all.length, "clip")} (not shown)` : "empty"}`);
+      continue;
+    }
     const list = all.filter((c) => clipEnd(c) > from && c.start < to);
-    L.push(`${t.name} (${t.id}, ${flags}): ${all.length ? `${all.length} clip${all.length === 1 ? "" : "s"}` : "empty"}`);
+    L.push(`${t.name} (${t.id}, ${flags}): ${all.length ? plural(all.length, "clip") : "empty"}`);
     let shown = 0;
     for (const c of list) {
       if (budget <= 0) break;
@@ -100,12 +113,18 @@ export function timelineText(doc: CutDoc, opts: TimelineTextOptions = {}): strin
   if (doc.scenes.length) {
     L.push("");
     L.push("Scenes:");
-    for (const s of [...doc.scenes].sort((a, b) => a.start - b.start)) L.push(`  ${s.id} “${s.name}” ${range(s.start, s.end, fps)}${s.notes ? ` notes: ${truncate(s.notes, 120)}` : ""}`);
+    for (const s of [...doc.scenes].sort((a, b) => a.start - b.start)) {
+      const ch = doc.chapters.find((c) => c.scenes.includes(s.id));
+      L.push(`  ${s.id} “${s.name}” ${range(s.start, s.end, fps)}${ch ? ` in chapter “${ch.name}” (${ch.id})` : ""}${s.notes ? ` notes: ${truncate(s.notes, 120)}` : ""}`);
+    }
   }
   if (doc.chapters.length) {
     L.push("");
     L.push("Chapters:");
-    for (const ch of doc.chapters) L.push(`  ${ch.id} “${ch.name}”: scenes ${ch.scenes.join(", ")}`);
+    for (const ch of doc.chapters) {
+      const r = chapterRange(doc, ch);
+      L.push(`  ${ch.id} “${ch.name}” ${r ? range(r.start, r.end, fps) : "(no scenes)"}: scenes ${ch.scenes.join(", ")}`);
+    }
   }
   if (doc.markers.length) {
     L.push("");

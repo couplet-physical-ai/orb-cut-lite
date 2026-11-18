@@ -64,6 +64,8 @@ export function registerAgentRoutes(app: Hono<AppEnv>): void {
     const caller = requireCaller(c);
     const rid = uuidParam(c, "rid", "agent run");
     await visibleRun(rid, caller.email);
-    return c.json(await revertRun(rid, caller));
+    // the REST answer stays the run (+ kept/change); the docs are for the capability layer
+    const { before: _before, after: _after, ...run } = await revertRun(rid, caller);
+    return c.json(run);
   });
 }

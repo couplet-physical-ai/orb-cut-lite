@@ -389,7 +389,12 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   Sync lock); `cut_doc_put` / `version_restore` = `writeCutDocVersion`; each records one
   `edit_batches` row (the model ops it wrote) and answers its `batch_id`. `cut_undo` reverts one
   batch with `revertWrites` (field level: what someone changed since stays; `kept` lists it) as a
-  new batch (`undoes`), so undoing an undo redoes. Activity summaries end " (via MCP)" / " (via
+  new batch (`undoes`), so undoing an undo redoes. `batch: "last"` = the caller's newest batch that
+  is not undone and not a plain undo (undo depth even: an edit or a redo), `"redo"` = their newest
+  not-undone undo since their last edit (`server/capabilities/batches.ts` `findBatch`). Every write
+  answer (and dry run, undo, restore, version `since`) carries `changes` from
+  `shared/model/changes.ts` `changeReport(before, after, media)`: each touched clip / track /
+  scene / chapter / marker with id, action and before -> after. Activity summaries end " (via MCP)" / " (via
   CLI)" (`x-ocl-client: ocl/<v>` = CLI). `dry_run` (every editing write) builds and validates
   exactly as for real and writes, logs and records nothing.
 - **Idempotency** (`server/capabilities/idempotency.ts`, table `idempotency_keys`): scope = caller
@@ -410,12 +415,24 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   ≤ 2 GiB, 10 min, 30 s idle; video/audio/image only; runs in the background as an upload slot.
   `OCL_IMPORT_ALLOW_PRIVATE=1` lifts the address check in development/test only.
 - **Images**: `cut_frame`, `cut_storyboard` (`server/render/storyboard.ts`: frames through the
-  frame renderer, labels drawn as a title overlay, ffmpeg `tile`; placeholders for frames that
-  fail), `media_frame`, `media_get poster`: MCP image content (≤ 4 MB) + metadata.
+  frame renderer, label strips drawn BELOW each cell by `cutrender labels`, ffmpeg `tile`;
+  `cells[].layers` from `resolveFrame`; placeholders for frames that fail), `media_frame`,
+  `media_get poster`: MCP image content (≤ 4 MB) + metadata.
+- **Clip transform** (`shared/model/transform.ts`): `clip.transform = {x, y, scale}` (centre as a
+  fraction of the frame, scale of the fitted layer; absent = full frame, pixel-identical to before).
+  The preview (`resolve.ts` `Draw.transform` -> engine CSS) and the export (`render.py` overlay,
+  `titles.py` `layout`) place it identically; the title block's size comes from generated Inter
+  Display metrics (`scripts/title-metrics.py` -> `shared/model/title-metrics.ts`,
+  `renderer/cutrender/metrics.py`). Ops take `position` / `margin` / `scale` sugar (`presetTransform`).
+- **Loudness**: `media.audio_levels` `{lufs, peak_db, mean_db}` (probe `cutrender levels`, stored
+  by migration 0007); ops take `target_lufs` / `gain_db` (`shared/model/loudness.ts`); renders
+  report their mix's levels.
 
 **`server/mcp.ts`**: stateless Streamable HTTP at `/mcp` (POST only; GET/DELETE 405), a low-level
 SDK `Server` per request with `tools/list` (the 43 registry tools: strict input schema, an output
-schema that also admits the error envelope, annotations) and `tools/call` (`callCapability`; the
+schema that also admits the error envelope, annotations; at most `TOOLS_LIST_BUDGET` = 56 KiB, so
+cut_edit's ops are a generated one-line-per-op catalogue, `shared/capabilities/catalogue.ts`, and
+the ref/time grammar is stated once in its description) and `tools/call` (`callCapability`; the
 result's message + text + images as content, the data as `structuredContent`; failures `isError`
 with `{error: {code, message, hint?, status, details?, retry_after?}}`). `MCP_INSTRUCTIONS` at
 initialize; every answer carries `x-ocl-registry-version` (the CLI's "newer tools" notice). `EXOWATT_APP_HOSTNAMES` guards the Host header.
@@ -430,7 +447,7 @@ a transaction: no BEGIN/COMMIT, `CREATE INDEX CONCURRENTLY`, `VACUUM`, `ALTER TY
 (use text + a check constraint) or session `SET`. Run on server start
 (`MIGRATE_ON_START`, default on), as the platform pre-start hook (`node dist/server/migrate.js`),
 and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agent`,
-`0005_user_profile_source`, `0006_agent_surface`.
+`0005_user_profile_source`, `0006_agent_surface`, `0007_media_levels_uploads`, `0008_share_events`.
 
 ## Tests and local runs
 

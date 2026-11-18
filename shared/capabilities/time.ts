@@ -40,11 +40,28 @@ export const POSITION_HELP = `${TIME_HELP}; or "start", "end", "append" (end of 
 const timeString = z.string().trim().min(1).max(60);
 
 /** a point or a length: frames or a time string */
-export const Time = z.union([z.number().int().min(0), timeString]).describe(`A time: ${TIME_HELP}.`);
+export const Time = z.union([z.number().int().min(0), timeString]).describe('A time: frames (90) or "3s", "1.5s", "45f", "0:02", "0:02;15".');
 /** a delta that may be negative */
-export const SignedTime = z.union([z.number().int(), timeString]).describe(`A signed offset: ${SIGNED_HELP}.`);
+export const SignedTime = z.union([z.number().int(), timeString]).describe('A signed offset: "+12f", "-0.5s", -12 (frames).');
 /** a timeline position: a time, a keyword or an anchor */
-export const Position = z.union([z.number().int().min(0), z.string().trim().min(1).max(260)]).describe(`Where on the timeline: ${POSITION_HELP}.`);
+export const Position = z
+  .union([z.number().int().min(0), z.string().trim().min(1).max(260)])
+  .describe('Where: a time, "start", "end", "append", "playhead", or "clip:<ref>[:end]", "scene:…", "chapter:…", "marker:…", ± a time ("end - 2s").');
+
+/**
+ * The ref and time grammar, ONCE (tools/list keeps per-field text short and points here):
+ * cut_edit's description carries it (server/mcp.ts adds it when the registry text lacks it), and
+ * the docs and `ocl guide` quote it.
+ */
+export const REFS_AND_TIMES = [
+  "Refs and times (every tool):",
+  '- time: frames (90) or "3s", "1.5s", "45f", "1m30s", "0:02" (M:SS), "0:02;15" (M:SS;FF), "00:00:02:15"; a bare "1.5" is refused. ±time: "+12f", "-0.5s".',
+  '- position: a time, "start", "end", "append" (end of the target track), "playhead" (yours, in the open editor), or "clip:<ref>[:end]", "scene:<ref>[:end]", "chapter:<ref>[:end]", "marker:<ref>", each ± a time ("marker:Beat + 12f").',
+  '- clip: id ("c_…"), exact name, title text, or its media\'s name when one clip uses it; "V1@2s" (the clip on V1 at 2 s), "V1#3" (V1\'s 3rd clip), "@selection" (selected in your open editor).',
+  '- track: id, name ("V1", "Titles", "A1") or "#n". scene / chapter / marker: id, exact name, "#n" (n-th in time order) or "@<time>"; scenes and chapters also "@selection".',
+  "- cut: id, id prefix (8+), editor URL or exact (unique) name. media: id, id prefix (8+) or file name, with or without its extension.",
+  '- Output times are M:SS;FF ("0:19;07" = 19 s 7 f; "0:02" on whole seconds; H:MM:SS;FF past an hour) and read back exactly.',
+].join("\n");
 
 export type TimeInput = z.infer<typeof Time>;
 export type PositionInput = z.infer<typeof Position>;

@@ -33,7 +33,7 @@ export { STORYBOARD_LIMITS } from "./look";
  */
 // 1: the phase-1 registry (fe8683d, never served); 2: the first one served (v0.2): + cut_undo
 // `change`, `media_frame` times as --at in the CLI, per-tool `errors`.
-export const REGISTRY_VERSION = 2;
+export const REGISTRY_VERSION = 3;
 
 /** every capability, in documentation order */
 export const CAPABILITIES = [

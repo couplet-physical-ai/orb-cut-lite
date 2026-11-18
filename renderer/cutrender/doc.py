@@ -21,6 +21,9 @@ TRANSITIONS = ("crossfade", "dip_black")
 GENERATORS = ("title", "solid")
 ALIGNS = ("center", "lower_third", "top")
 SPEED_MIN, SPEED_MAX = 0.25, 4.0
+# cut-lite: clip.transform {x, y, scale} (shared/model/transform.ts): the layer's centre as a fraction of the
+# frame and a multiplier of its fitted size
+TRANSFORM_SCALE_MIN, TRANSFORM_SCALE_MAX = 0.05, 4.0
 MAX_FRAME = 2**31 - 1  # the cloud's integer columns and every client's int32 math
 _B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -311,6 +314,14 @@ def _clips(c, doc, tracks):
             c.err(f"{path}.fit", f"must be one of {', '.join(FITS)}")
         c.frame(clip, "fade_in", path, required=False)
         c.frame(clip, "fade_out", path, required=False)
+        tf = clip.get("transform")  # cut-lite: optional {x, y, scale}, each optional; other keys allowed
+        if tf is not None:
+            if not isinstance(tf, dict):
+                c.err(f"{path}.transform", "must be an object ({x, y, scale}) or null")
+            else:
+                c.number(tf, "x", f"{path}.transform", 0.0, 1.0)
+                c.number(tf, "y", f"{path}.transform", 0.0, 1.0)
+                c.number(tf, "scale", f"{path}.transform", TRANSFORM_SCALE_MIN, TRANSFORM_SCALE_MAX)
         tr = clip.get("transition_in")
         if tr is not None:
             if not isinstance(tr, dict):
@@ -448,6 +459,22 @@ def normalized(doc):
         c.setdefault("generator", None)
         c.setdefault("media", None)
     return d
+
+
+def transform_of(clip):
+    """cut-lite: a clip's transform as (x, y, scale) with the defaults (0.5, 0.5, 1) filled in and clamped to
+    the valid ranges, or None when the clip has none (the full-frame layout, pixel for pixel as before)."""
+    tf = clip.get("transform")
+    if not isinstance(tf, dict):
+        return None
+
+    def num(k, default, lo, hi):
+        v = tf.get(k)
+        v = float(v) if is_num(v) else default
+        return min(hi, max(lo, v))
+
+    return (num("x", 0.5, 0.0, 1.0), num("y", 0.5, 0.0, 1.0),
+            num("scale", 1.0, TRANSFORM_SCALE_MIN, TRANSFORM_SCALE_MAX))
 
 
 def media_ids(doc):

@@ -2,11 +2,14 @@
 import * as agent from "../../../shared/capabilities/agent";
 import { agentModelFrom, DEFAULT_AGENT_MODEL, type AgentRun } from "../../../shared/protocol/agent";
 import * as yd from "../../../shared/ydoc";
+import { normalizeDoc } from "../../../shared/model/doc";
+import { mediaContext } from "../../agent/edit";
+import { endOnce } from "../../agent/format";
 import { cancelRun, getAgentRun, revertRun, startRun, waitForRun } from "../../agent/runner";
 import { listRuns } from "../../agent/runs";
 import { readCutYDoc } from "../../collab";
 import { handler, needCut } from "../define";
-import { chatOut, runOut } from "../out";
+import { changeLinesText, changesOut, chatOut, runOut } from "../out";
 import { pageOf } from "../paging";
 
 const FINISHED = new Set(["done", "failed", "cancelled"]);
@@ -25,8 +28,8 @@ async function replyOf(run: AgentRun, steps: boolean): Promise<{ reply: string |
 
 function runLine(run: AgentRun): string {
   const head = `Agent run ${run.id}: ${run.status}${run.queue_position ? ` (${run.queue_position} ahead)` : ""}`;
-  if (run.status === "done") return `${head}${run.summary ? `: ${run.summary}` : ""}${run.edits ? ` (${run.edits} edit${run.edits === 1 ? "" : "s"})` : ""}.`;
-  if (run.status === "failed") return `${head}: ${run.error ?? "unknown error"}.`;
+  if (run.status === "done") return endOnce(`${head}${run.summary ? `: ${run.summary.replace(/[.!?]+$/, "")}` : ""}${run.edits ? ` (${run.edits} edit${run.edits === 1 ? "" : "s"})` : ""}`);
+  if (run.status === "failed") return endOnce(`${head}: ${(run.error ?? "unknown error").replace(/[.!?]+$/, "")}`);
   if (run.status === "cancelled") return `${head}.`;
   return `${head}; its reply appears in the cut's chat (agent_run_get with wait_seconds follows it).`;
 }
@@ -64,9 +67,19 @@ export const AGENT_HANDLERS = [
 
   handler(agent.agent_run_revert, async (input, ctx, r) => {
     const dry = !!input.dry_run;
+    // revertRun answers the live doc it reverted on and the doc after it (dry run: what it would write)
     const run = await revertRun(r.runId!, ctx.who, { dryRun: dry });
-    const change = run.change ?? (dry ? "" : "reverted");
-    const kept = run.kept ? ` (${run.kept} change${run.kept === 1 ? "" : "s"} left alone: someone changed ${run.kept === 1 ? "it" : "them"} since)` : "";
-    return { data: { run: runOut(run), written: !dry, dry_run: dry, change }, message: dry ? `Dry run: reverting run ${run.id} would change: ${change || "nothing"}${kept}.` : `Reverted agent run ${run.id}: ${change}${kept}.` };
+    const before = run.before ? normalizeDoc(run.before) : null;
+    const after = run.after ? normalizeDoc(run.after) : before;
+    const m = await mediaContext(run.cut_id);
+    const rep = before && after ? changesOut(before, after, m.media) : { changes: [], lines: [], change: "" };
+    const change = rep.change || run.change || (dry ? "" : "reverted");
+    const kept = run.kept ? ` (${run.kept} change${run.kept === 1 ? "" : "s"} left alone: someone changed ${run.kept === 1 ? "it" : "them"} since${run.kept_fields?.length ? `: ${run.kept_fields.slice(0, 6).join(", ")}${run.kept_fields.length > 6 ? ` and ${run.kept_fields.length - 6} more` : ""}` : ""})` : "";
+    const block = changeLinesText(rep.lines, dry ? "Changes it would make:" : "Changes:");
+    return {
+      data: { run: runOut(run), written: !dry, dry_run: dry, change, changes: rep.changes, kept: run.kept_fields ?? [] },
+      message: dry ? `Dry run: reverting run ${run.id} would change: ${change || "nothing"}${kept}.` : `Reverted agent run ${run.id}: ${change}${kept}.`,
+      ...(block ? { text: block } : {}),
+    };
   }),
 ];

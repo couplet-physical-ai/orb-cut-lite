@@ -1,7 +1,7 @@
 /** Versions, the activity feed and the agent thread. */
 import { z } from "zod";
 import { ADD, CHANGE, capability, cursor, cut, dryRun, idempotencyKey, limit, READ } from "./define";
-import { ChatOut, LogOut, PageOut, VersionOut } from "./outputs";
+import { ChangesOut, ChatOut, LogOut, PageOut, VersionOut } from "./outputs";
 import { VersionRef } from "./refs";
 
 export const version_list = capability({
@@ -10,7 +10,7 @@ export const version_list = capability({
   title: "List versions",
   summary: "List a cut's saved versions, newest first",
   description:
-    "The cut's saved versions, newest first: number, kind (auto: saved while people edit; manual: a document write or version_save; restore; import), who, when, and what changed. Read-only; paged.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 10}`.",
+    "The cut's saved versions, newest first: number, kind (auto, manual, restore, import), who, when, what changed. Paged.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 10}`.",
   input: z.strictObject({ cut, limit: limit(200, 25), cursor }),
   output: z.looseObject({ versions: z.array(VersionOut), ...PageOut }),
   annotations: READ,
@@ -27,13 +27,14 @@ export const version_get = capability({
   title: "Look at a version",
   summary: "Look at a saved version: its document, and what differs from the cut now",
   description:
-    "One saved version: who saved it, when, why; its length and counts; `since`, what changed between it and the live cut in words (what a restore would undo); and with include_doc its whole orb-cut/1 document. Read-only.\n\nExample: `{\"cut\": \"Launch teaser\", \"version\": 12}`.",
+    "One saved version: who, when, why, length, counts; `since` and `changes` (ids, before -> after): what changed between it and the live cut, what a restore would undo; include_doc adds its orb-cut/1 document.\n\nExample: `{\"cut\": \"Launch teaser\", \"version\": 12}`.",
   input: z.strictObject({ cut, version: VersionRef, include_doc: z.boolean().optional().describe("include the version's whole orb-cut/1 document (default false)") }),
   output: z.looseObject({
     version: VersionOut,
     duration_frames: z.number().int().describe("its length, frames"),
     counts: z.looseObject({ clips: z.number().int(), scenes: z.number().int(), chapters: z.number().int(), markers: z.number().int() }).describe("how many of each it has"),
     since: z.string().describe("what changed from this version to the live cut, in words (\"\" when they match)"),
+    changes: ChangesOut.describe("each change from this version (before) to the live cut (after)"),
     doc: z.record(z.string(), z.unknown()).optional().describe("with include_doc: its whole orb-cut/1 document"),
   }),
   annotations: READ,
@@ -50,9 +51,9 @@ export const version_save = capability({
   title: "Save a version",
   summary: "Save the cut as it is now as a named version (a checkpoint to come back to)",
   description:
-    "Save a version of the live timeline now, with your words as its summary (editor role): a checkpoint before a risky batch, restorable with version_restore. When nothing changed since the latest version it answers that version instead of making a copy (`created: false`). The editor saves versions automatically; this one is explicit.\n\nExample: `{\"cut\": \"Launch teaser\", \"summary\": \"before re-timing to the new music\"}`.",
+    "Save a version of the live timeline now, with your words as its summary (editor role): a checkpoint before a risky batch, restorable with version_restore. When nothing changed since the latest version it still saves a version with your summary (same timeline; `same_as` names the identical one), so the name is always there to find. The editor saves versions automatically; this one is explicit.\n\nExample: `{\"cut\": \"Launch teaser\", \"summary\": \"before re-timing to the new music\"}`.",
   input: z.strictObject({ cut, summary: z.string().trim().min(1).max(300).describe("what this version is, in words"), idempotency_key: idempotencyKey }),
-  output: z.looseObject({ version: VersionOut, created: z.boolean().describe("false: nothing changed since that version, so no copy was made") }),
+  output: z.looseObject({ version: VersionOut, created: z.boolean().describe("true when a version was saved (false only for a cut without a timeline)"), same_as: z.number().int().nullable().describe("the earlier version with the same timeline, when nothing changed since it; else null") }),
   annotations: ADD,
   role: "editor",
   errors: [],
@@ -66,9 +67,9 @@ export const version_restore = capability({
   title: "Restore a version",
   summary: "Restore a saved version: everyone's timeline changes to it at once (the restore is itself a new version)",
   description:
-    "Put the cut back to a saved version (editor role). Everyone's open editor changes at once; the current state is saved first, and the restore is a new version, so it can be undone by restoring the one before (or with cut_undo, batch_id). `dry_run` says what would change.\n\nExample: `{\"cut\": \"Launch teaser\", \"version\": 12}`.",
+    "Put the cut back to a saved version (editor role). Everyone's open editor changes at once; the current state is saved first, and the restore is a new version, so it can be undone by restoring the one before (or with cut_undo, batch_id). `dry_run` lists what would change (`changes`).\n\nExample: `{\"cut\": \"Launch teaser\", \"version\": 12}`.",
   input: z.strictObject({ cut, version: VersionRef, dry_run: dryRun, idempotency_key: idempotencyKey }),
-  output: z.looseObject({ written: z.boolean().describe("false for a dry run, or when nothing changed"), dry_run: z.boolean().describe("true: a dry run, nothing was written"), version: z.number().int().describe("the new version the restore made"), restored: z.number().int().describe("the version restored"), change: z.string().describe("what changed, in words"), batch_id: z.string().nullable() }),
+  output: z.looseObject({ written: z.boolean().describe("false for a dry run, or when nothing changed"), dry_run: z.boolean().describe("true: a dry run, nothing was written"), version: z.number().int().describe("the new version the restore made"), restored: z.number().int().describe("the version restored"), change: z.string().describe("what changed, in words"), changes: ChangesOut, batch_id: z.string().nullable() }),
   annotations: CHANGE,
   role: "editor",
   errors: [],
@@ -83,8 +84,8 @@ export const cut_activity = capability({
   title: "Read the activity feed",
   summary: "Read the cut's activity feed: who changed what, when (people, agents, MCP/CLI batches with their batch_id)",
   description:
-    "The cut's activity feed (the Versions panel's Activity tab), newest first: who (people, the agent on someone's behalf), what (\"trimmed “Intro” to 8 s\"), when; MCP/CLI writes carry their batch_id and whether they were undone (cut_undo). At most the last 500 entries. Read-only; paged; `since` returns only newer entries (poll with the newest id you saw).\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 20}`.",
-  input: z.strictObject({ cut, since: z.string().trim().max(100).optional().describe("only entries after this entry id (or ISO time)"), limit: limit(500, 50), cursor }),
+    "The cut's activity feed, newest first: who, what (\"trimmed “Intro” to 8 s\"), when; MCP/CLI writes carry their batch_id (and whether undone), agent edits their run_id; sharing changes too. Last 500 entries; paged; `since` (an entry id, batch_id, run id or ISO time) gives only newer ones.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 20}`.",
+  input: z.strictObject({ cut, since: z.string().trim().max(100).optional().describe("only newer entries than this entry id, batch_id, agent run id or ISO time"), limit: limit(500, 50), cursor }),
   output: z.looseObject({ entries: z.array(LogOut), ...PageOut }),
   annotations: READ,
   role: "viewer",
@@ -99,7 +100,7 @@ export const chat_list = capability({
   title: "Read the agent thread",
   summary: "Read the cut's shared agent thread: people's requests, the agent's replies and its steps",
   description:
-    "The cut's shared chat with its agent (the Agent panel), oldest first: people's requests, the agent's replies (streamed text while running), and its tool steps (\"Trimmed “Intro” to 8 s\"), each with its run_id. Posting into it means asking the agent: agent_ask. Read-only; `since` returns only newer messages; `run` only one run's.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 30}`.",
+    "The cut's chat with its agent, oldest first: requests, replies (streamed while running) and tool steps, each with its run_id; agent_ask posts. `since`: only newer; `run`: one run's.\n\nExample: `{\"cut\": \"Launch teaser\", \"limit\": 30}`.",
   input: z.strictObject({
     cut,
     run: z.string().trim().max(100).optional().describe("only this agent run's messages (id)"),

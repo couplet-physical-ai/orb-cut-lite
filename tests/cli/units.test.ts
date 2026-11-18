@@ -86,8 +86,8 @@ describe("helpers", () => {
     expect(bytes(512)).toBe("512 B");
     expect(bytes(300_000)).toBe("293 KB");
     expect(bytes(5 * 1024 ** 3)).toBe("5.0 GB");
-    expect(clock(90, 30)).toBe("0:03.0");
-    expect(clock(3723, 30)).toBe("2:04.1");
+    expect(clock(90, 30)).toBe("3.0 s");
+    expect(clock(795, 30)).toBe("26.5 s");
     expect(clock(null, 30)).toBe("-");
     expect(ago(new Date(Date.now() - 5 * 60_000).toISOString())).toBe("5 min ago");
     expect(table([["a", "bb"], ["ccc", "d"]], ["X", "Y"])).toEqual(["X    Y", "a    bb", "ccc  d"]);

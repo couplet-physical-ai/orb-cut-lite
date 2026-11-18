@@ -77,6 +77,11 @@ export const ClipOut = z.looseObject({
     .nullable()
     .describe("title clips: the text and its look"),
   solid: z.string().nullable().describe("solid clips: the fill color"),
+  transform: z
+    .object({ x: z.number(), y: z.number(), scale: z.number() })
+    .nullable()
+    .optional()
+    .describe("where the layer sits: centre x/y (0..1 of the frame), scale (x its fitted size); null = full frame"),
 });
 
 export const SceneOut = z.looseObject({ id: z.string().describe("s_…"), name: z.string(), start: z.number().int().describe("frames"), end: z.number().int().describe("frames, exclusive"), start_tc: z.string(), color: z.string(), notes: z.string(), chapter: z.string().nullable().describe("the chapter it belongs to (ch_…), or null") });
@@ -95,6 +100,15 @@ export const PresenceOut = z.looseObject({
   run_id: z.string().nullable().describe("agents: the run"),
 });
 
+/** measured loudness (R2, FIXES item 5) */
+export const AudioLevelsOut = z
+  .object({
+    lufs: z.number().nullable().describe("integrated loudness, LUFS (EBU R128; null: silent)"),
+    peak_db: z.number().nullable().describe("sample peak, dBFS"),
+    mean_db: z.number().nullable().describe("mean volume, dB"),
+  })
+  .nullable();
+
 export const MediaOut = z.looseObject({
   id: z.string().describe("the media id (UUID), for add_clip"),
   cut_id: z.string(),
@@ -112,6 +126,7 @@ export const MediaOut = z.looseObject({
   width: z.number().int().nullable().describe("picture width in px (video, image)"),
   height: z.number().int().nullable().describe("picture height in px"),
   has_audio: z.boolean().nullable().describe("it has a sound track"),
+  audio_levels: AudioLevelsOut.optional().describe("its sound's measured loudness (null: no audio or not measured yet); add_clip target_lufs uses it"),
   used_by: z.array(z.string()).describe("ids of the clips that use it"),
   created_by: z.string().describe("who added it (email)"),
   created_at: iso,
@@ -130,6 +145,7 @@ export const RenderOut = z.looseObject({
   error: z.string().nullable().describe("why it failed"),
   size: z.number().int().nullable().describe("the MP4's bytes, once ready"),
   duration_frames: z.number().int().nullable().describe("the export's length in frames"),
+  audio_levels: AudioLevelsOut.optional().describe("the mix's measured loudness, once ready"),
   watch_url: z.string().describe("the watch page (absolute; needs sign-in)"),
   by: PersonOut,
   created_at: iso,
@@ -169,10 +185,11 @@ export const LogOut = z.looseObject({
   run_id: z.string().nullable().describe("agent edits: the run"),
   batch_id: z.string().nullable().describe("MCP/CLI edits: pass to cut_undo"),
   undone: z.boolean().describe("that batch was undone (cut_undo)"),
+  undoes: z.string().nullable().optional().describe("an undo: the batch it undid (undoing an undo redoes it)"),
 });
 export const ChatOut = z.looseObject({ id: z.string(), role: z.enum(["user", "agent", "tool"]).describe("user (a person's request), agent (its reply) or tool (one of its steps)"), by: z.string(), name: z.string(), text: z.string(), at: iso, run_id: z.string().nullable(), status: z.string().describe("pending, streaming (still being written), done or error"), tool: z.string().nullable().describe("steps: which tool") });
 export const MemberOut = PersonOut.extend({ role: RoleOut, added_by: z.string().nullable().describe("who shared it with them"), added_at: iso.nullable() });
-export const KeyOut = z.looseObject({ id: z.string(), name: z.string(), prefix: z.string().describe("the start of the key (ocl_3fa9…), never the secret"), created_at: iso, last_used_at: iso.nullable().describe("within a minute"), revoked_at: iso.nullable().describe("set once revoked: it no longer works") });
+export const KeyOut = z.looseObject({ id: z.string(), name: z.string(), prefix: z.string().describe("the start of the key (ocl_3fa9…), never the secret"), created_at: iso, last_used_at: iso.nullable().describe("within a minute"), revoked_at: iso.nullable().describe("set once revoked: it no longer works"), current: z.boolean().optional().describe("true: the key making this call") });
 export const PersonHitOut = PersonOut.extend({ title: z.string().nullable().describe("job title (directory)"), department: z.string().nullable(), source: z.enum(["users", "bingo"]).describe("users: signed in here before; bingo: from the Exowatt directory") });
 
 /** a signed, single-object, expiring transfer URL */
@@ -185,8 +202,22 @@ export const TransferOut = z.looseObject({
   curl: z.string().describe('a ready command, e.g. curl -fT ./a.mp4 -H "content-type: video/mp4" "<url>"'),
 });
 
+/** one concrete change of a write (shared/model/changes.ts `Change`) */
+const ChangeRangeOut = z.looseObject({ start: z.number().int(), end: z.number().int(), track: z.string().optional(), in: z.number().int().optional(), out: z.number().int().optional() });
+export const ChangeOut = z.looseObject({
+  kind: z.enum(["clip", "track", "scene", "chapter", "marker", "sequence"]),
+  id: z.string(),
+  name: z.string(),
+  action: z.enum(["created", "removed", "moved", "trimmed", "extended", "retimed", "changed"]),
+  before: ChangeRangeOut.nullable().optional().describe("frames [start, end); clips add track and source in/out"),
+  after: ChangeRangeOut.nullable().optional(),
+  fields: z.array(z.looseObject({ field: z.string(), from: z.unknown(), to: z.unknown() })).optional().describe('other fields old -> new ("volume", "generator.text")'),
+  text: z.string().describe("one line with the id and before -> after"),
+});
+export const ChangesOut = z.array(ChangeOut).describe("every touched clip/track/scene/chapter/marker/sequence, complete");
+
 /** the per-op result lines of an edit */
-export const OpResultOut = z.looseObject({ index: z.number().int().describe("the op's place in the batch, from 0"), op: z.string(), summary: z.string().describe("what it did, past tense"), clips: z.array(z.string()).describe("clips it created or changed"), frame: nullable(z.number().int()).describe("where it happened"), changed: z.boolean().describe("false: it was already so") });
+export const OpResultOut = z.looseObject({ index: z.number().int().describe("the op's place in the batch, from 0"), op: z.string(), summary: z.string().describe("what it did, past tense"), clips: z.array(z.string()).describe("clips it created or changed"), frame: nullable(z.number().int()).describe("where it happened"), changed: z.boolean().describe("false: it was already so"), changes: ChangesOut.optional() });
 
 export const EditResultOut = z.looseObject({
   written: z.boolean().describe("false for dry runs and batches that changed nothing"),
@@ -194,6 +225,7 @@ export const EditResultOut = z.looseObject({
   batch_id: z.string().nullable().describe("pass to cut_undo to revert this batch; null when nothing was written"),
   summary: z.string().describe("the whole batch in words, as the activity feed shows it"),
   results: z.array(OpResultOut).describe("one line per op"),
+  changes: ChangesOut,
   clips: z.array(z.string()).describe("clips created or changed"),
   duration_frames: z.number().int().describe("the cut's length after the batch, frames"),
   duration_tc: z.string(),

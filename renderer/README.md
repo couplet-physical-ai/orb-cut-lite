@@ -18,6 +18,24 @@ system font is needed anywhere); `ORB_TITLE_FONT_DIR=/dir` uses that directory's
 Sans / Liberation Sans / DejaVu Sans (`fonts-dejavu-core` on the server). `ORB_FFMPEG=/path/to/ffmpeg` picks the ffmpeg (ffprobe is taken from beside it), else
 `ffmpeg` on `PATH`, else Homebrew's.
 
+## Layers and titles (what a frame shows)
+
+- Visual clips are layers, bottom track first, over `background`; `fit` (contain / cover / fill)
+  fits a picture to the frame.
+- `clip.transform = {x, y, scale}` (optional; absent or null = the full frame, exactly as
+  upstream): the fitted layer (a solid: the full frame; a title: its block) is scaled by `scale`
+  (0.05–4) about its centre and its centre put at `(x * width, y * height)` (x, y in 0–1; defaults
+  0.5, 0.5, 1). Opacity, fades and transitions apply as before.
+- Titles: `style.size` is pixels at 1080 lines (64 by default; a 720-line frame draws 2/3 of it);
+  the layout (wrap, line heights, padding, the lower third at 6 % / 86 %, `top` at 8 %) is
+  `titles.layout()`, the same as the editor's preview (shared/model/transform.ts `titleLayout`). A
+  lower third has a `rgba(0,0,0,.5)` box behind both lines unless `style.bg` says otherwise; on a
+  letterbox bar (black) that box can't be seen. With a transform, the block (the box rectangle) is
+  centred at x/y and scaled; `align` still picks the look.
+- `scripts/title-metrics.py` regenerates `cutrender/metrics.py` (the bundled fonts' widths, used
+  by the drawtext fallback), shared/model/title-metrics.ts and `tests/fixtures/title-layouts.json`
+  after a font change (`--check` says whether they are current; needs Pillow with raqm).
+
 ## Output protocol (all commands)
 
 - **stdout** is JSON only: one compact object (or, for `check`, one array) per line, UTF-8,
@@ -69,9 +87,12 @@ and what the server already knows (saves a probe per file):
 - `kind` is `video`, `image` or `audio`; `has_audio` / `has_video` booleans. Anything missing is
   probed. Extra keys are ignored. Paths may be relative to MEDIA.json's folder; absolute is best.
 - Files do not need an extension (uploads stored by id are fine).
-- `render` needs every media id a clip on a visible track uses; `frame` only those of the clips
-  that cover the requested frame. A missing id or file is one `error` naming all of them:
-  `the timeline uses media that is missing (not in the media table: m_a, m_b; files not found: /x)`.
+- `render` needs the media of every clip on a visible track that overlaps the rendered range (the
+  whole sequence, a `--chapter` or `--start/--end`: media used only outside a partial range is never
+  opened, cut-lite); `frame` only those of the clips that cover the requested frame. A missing id or
+  file is one `error` naming each media with its clips and the reason, e.g. `the renderer was not
+  given the media of 2 clips in frames 25-65 (media “red.mp4” (m_red) used by clip “c1” (c1): not in
+  the media table; …)`. An entry may carry `name` (the file name) for these messages.
 - `--media` may be left out when the document only has generator clips (titles, solids).
 
 **Units.** Timeline positions and a clip's `in`/`out` are frames at the **document's** fps (a
@@ -126,7 +147,9 @@ first event of the first step has `done: 0`; the last Rendering event has `done 
 
 `done`: `path` and `manifest` are absolute paths; `frames` the frame count; `width`/`height` the
 output size; `fps` the document's fps (as in the doc: a number); `seconds` the wall time;
-`range` `[start, end)` in timeline frames; `chapters`/`scenes` the manifest's counts.
+`range` `[start, end)` in timeline frames; `chapters`/`scenes` the manifest's counts;
+`audio_levels` (cut-lite) the measured loudness of the output's mix, as `levels` reports it
+(`null` when the output has no audio).
 
 The manifest (`orb-cut-render/1`), positions in output frames:
 
@@ -194,6 +217,30 @@ One line, a plain object (no `event` key):
 - `fps`: the video's average frame rate (rounded to 3 decimals), 30 for audio, **null for images**.
 - `width`/`height`: the displayed size (a 90°-rotated phone video reports portrait); null for
   audio. `duration_seconds`: 0 for images. `codec`: the first video (else audio) codec.
+
+### `levels` (cut-lite)
+
+```sh
+python3 -m cutrender levels FILE
+```
+
+One line, a plain object: `{"audio_levels": {"lufs": -23.1, "peak_db": -4.2, "mean_db": -27.9}, "has_audio": true}`.
+`lufs` is the integrated loudness (ffmpeg `ebur128`; `null` below the -70 LUFS gate, i.e. silence),
+`peak_db` the sample peak in dBFS and `mean_db` the mean volume in dB (`volumedetect`), each with
+one decimal. A file without audio (or an image) answers `{"audio_levels": null, "has_audio": false}`.
+The server stores it per media (`audio_levels`, used by `target_lufs`). Works on ffmpeg 5.1+.
+
+### `labels` (cut-lite)
+
+```sh
+python3 -m cutrender labels --spec SPEC.json      # or --spec - (stdin)
+```
+
+The storyboard's label strips, all in one process: SPEC is `{width, height, size, bg?, color?,
+labels: [{text, out}]}` (1..64 labels) and each label becomes a `width × height` PNG at `out`: the
+`bg` colour with the text left-aligned at `size` px in the bundled Inter Medium, cut with "…" when too
+long. Pillow draws it, else ffmpeg `drawtext`; with neither the strips are blank. Done line:
+`{"event":"done","labels":N,"width":W,"height":H,"text":true|false,"drawn_with":"pillow"|"drawtext"|null}`.
 
 ### `check`
 

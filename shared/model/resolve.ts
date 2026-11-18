@@ -31,6 +31,10 @@
  *                Brightness darkens the colour, not the alpha: a dip on an overlay track goes
  *                to black too.
  * - fit: contain (letterbox, centred) | cover (fill + crop, centred) | fill (stretch).
+ * - transform (cut-lite, shared/model/transform.ts): null = the full-frame layout above, exactly.
+ *   Else the layer (the picture fitted by `fit`, a solid's full frame, a title's text block) is
+ *   scaled by `scale` about its centre and its centre placed at (x * width, y * height); a title's
+ *   block is laid out as without a transform (its `align` picks the look), then centred and scaled.
  * - Audio media on a visual track draws nothing (it is heard); media not known here is a
  *   "missing" draw (the offline slate).
  * - Generators: only the kinds the CLI draws (RENDERED_GENERATORS: title, solid) are drawn; a
@@ -42,7 +46,8 @@
  * audio included; generators and images have none), gain = volume x fades x transition gain.
  */
 import { sceneAt, chapterOfScene, sequenceDuration } from "./doc";
-import { clipDuration, isVisualTrack, type Chapter, type Clip, type CutDoc, type CutMedia, type Fit, type Generator, type Scene, type TransitionKind } from "./types";
+import { clampTransform } from "./transform";
+import { clipDuration, isVisualTrack, type Chapter, type Clip, type ClipTransform, type CutDoc, type CutMedia, type Fit, type Generator, type Scene, type TransitionKind } from "./types";
 
 export type DrawKind = "video" | "image" | "generator" | "missing";
 
@@ -65,6 +70,8 @@ export interface Draw {
   /** compositing: always "over" for orb-cut/1 ("add" is reserved for generators that mix) */
   blend: "over" | "add";
   fit: Fit;
+  /** where the layer sits and its size (defaults filled in, clamped); null = full frame (no transform) */
+  transform: ClipTransform | null;
   /** clip-local frame */
   local: number;
   role: "main" | "outgoing" | "incoming";
@@ -256,6 +263,12 @@ function activeOn(list: { clip: Clip; start: number; end: number }[], frame: num
   return out.slice(-2);
 }
 
+/** a clip's transform for drawing: null when it has none (a non-object counts as none) */
+export function drawTransform(c: Pick<Clip, "transform">): ClipTransform | null {
+  const t = c.transform as unknown;
+  return t && typeof t === "object" && !Array.isArray(t) ? clampTransform(t as Partial<ClipTransform>) : null;
+}
+
 /** what a clip on a visual track draws; null: nothing (audio media there is heard, not seen, as the CLI renders it) */
 function drawKind(c: Clip, media?: MediaKindOf): DrawKind | null {
   if (c.media == null) return c.generator && RENDERED_GENERATORS.has(c.generator.kind) ? "generator" : null;
@@ -325,6 +338,7 @@ export function resolveFrame(docOrIndex: CutDoc | ResolveIndex, frame: number, m
             brightness: side.brightness,
             blend: "over",
             fit: c.fit ?? "contain",
+            transform: drawTransform(c),
             local: k,
             role,
             transition: tr,

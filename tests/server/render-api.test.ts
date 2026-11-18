@@ -287,6 +287,51 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     expect((await services.getRender(r.id))?.status).toBe("ready");
   });
 
+  it.skipIf(!tools)("partial exports (chapter, start/end; preview and final) only need the media inside their range; the mix's loudness is measured", async () => {
+    // red media 0-30 (Act 1), a blue solid 30-60 (Act 2): the server fetches no media for Act 2
+    const doc = small(
+      [
+        makeClip({ id: "c_red", track: "t_v1", media: red!.id, start: 0, in: 0, out: 30 }),
+        makeClip({ id: "c_blue", track: "t_v1", start: 30, in: 0, out: 30, generator: { kind: "solid", color: "#0000ff" } }),
+      ],
+      {
+        scenes: [
+          { id: "s1", name: "Red", start: 0, end: 30, color: "#5B8DEF" },
+          { id: "s2", name: "Blue", start: 30, end: 60, color: "#A3C95E" },
+        ],
+        chapters: [
+          { id: "ch1", name: "Act 1", scenes: ["s1"], color: "#6E8BFF" },
+          { id: "ch2", name: "Act 2", scenes: ["s2"], color: "#3FBF9A" },
+        ],
+      },
+    );
+    await setDoc(cutId, doc);
+    const asks = [
+      { preset: "final", chapter: "ch2" },
+      { preset: "preview", chapter: "ch2" },
+      { preset: "final", start: 30, end: 60 },
+      { preset: "preview", start: 35, end: 60 },
+    ];
+    for (const ask of asks) {
+      const created = await api<Render>(`/api/cuts/${cutId}/renders`, { method: "POST", as: alice, json: ask });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const done = await waitRender(created.body.id, (r) => r.status === "ready" || r.status === "failed");
+      expect(done.status, `${JSON.stringify(ask)}: ${done.error ?? ""}`).toBe("ready");
+      expect(done.duration_frames).toBe(ask.chapter ? 30 : 60 - ask.start!);
+      const file = join(work, `partial-${done.id}.mp4`);
+      writeFileSync(file, (await api(done.content_url!, { as: alice })).buf);
+      expect(countFrames(tools!, file)).toBe(done.duration_frames);
+      // nothing in range makes a sound: the mix is silent (no measurable loudness), but it was measured
+      expect(done.audio_levels).toMatchObject({ lufs: null });
+    }
+    // the chapter WITH the media renders too (the media is fetched), and its mix is measured
+    const act1 = await api<Render>(`/api/cuts/${cutId}/renders`, { method: "POST", as: alice, json: { preset: "preview", chapter: "ch1" } });
+    const done1 = await waitRender(act1.body.id, (r) => r.status === "ready" || r.status === "failed");
+    expect(done1.status, done1.error ?? "").toBe("ready");
+    expect(done1.duration_frames).toBe(30);
+    expect(Object.keys(done1.audio_levels ?? {}).sort()).toEqual(["lufs", "mean_db", "peak_db"]);
+  }, 180_000);
+
   it("validates: empty timeline 422, unknown chapter 400, bad range 400, media not ready 409", async () => {
     const cut = await createCut("Empty");
     const empty = await api<{ code: string }>(`/api/cuts/${cut}/renders`, { method: "POST", as: alice, json: { preset: "final" } });
@@ -300,9 +345,11 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     // a clip on media that is still uploading
     const d = await api<CreateMediaResponse>(`/api/cuts/${cut}/media`, { method: "POST", as: alice, json: { name: "x.mp4", size: 10, mime: "video/mp4" } });
     await setDoc(cut, small([makeClip({ id: "c_m", track: "t_v1", media: d.body.media.id, start: 0, in: 0, out: 30 })]));
-    const notReady = await api<{ code: string }>(`/api/cuts/${cut}/renders`, { method: "POST", as: alice, json: { preset: "final" } });
+    const notReady = await api<{ code: string; detail: string }>(`/api/cuts/${cut}/renders`, { method: "POST", as: alice, json: { preset: "final" } });
     expect(notReady.status).toBe(409);
     expect(notReady.body.code).toBe("media_not_ready");
+    // the message names the media (id) and the clips that use it
+    expect(notReady.body.detail).toContain(`“x.mp4” (${d.body.media.id}) is uploading, used by clip c_m`);
     const frame = await api<{ code: string }>(`/api/cuts/${cut}/frame?f=1`, { as: alice });
     expect(frame.status).toBe(409);
   });

@@ -47,6 +47,11 @@ Everyone in the cut sees new media appear and its progress live.
 inspector. A lower third has a dark box behind its text; a centred or top title has none (a soft
 shadow) unless you give it a background colour. Exports draw titles exactly like the viewer.
 
+**Position and scale**: select a clip (video, image, solid or title) and use **Position** in the
+Clip inspector: the 3 × 3 pad puts it in a corner, on an edge or in the centre; **X**, **Y** and
+**Scale** (percent) place it exactly; **Reset** puts it back to the full frame. A logo in the
+top-right corner at 15 % is one click and one number. Exports draw it exactly like the viewer.
+
 There is no button to delete media from the bin yet. An owner or editor can do it through the
 API (`DELETE /api/media/<id>`, see [REST API](api.md#media)); it refuses while clips use the media.
 

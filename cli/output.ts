@@ -122,13 +122,10 @@ export function bytes(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-/** frames at fps -> "1:05.2" / "0:08.0" */
+/** frames at fps -> "26.5 s" (the server's duration style: seconds with one decimal, never rounded to whole seconds) */
 export function clock(frames: number | null | undefined, fps: number | null | undefined): string {
   if (frames == null || !fps) return "-";
-  const s = frames / fps;
-  const m = Math.floor(s / 60);
-  const rest = s - m * 60;
-  return `${m}:${rest < 10 ? "0" : ""}${rest.toFixed(1)}`;
+  return `${(frames / fps).toFixed(1)} s`;
 }
 
 /** an ISO time -> "3 min ago" / "2 h ago" / "4 d ago" / "2026-10-01" */

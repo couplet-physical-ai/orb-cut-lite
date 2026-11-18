@@ -11,6 +11,7 @@
 import { mkdirSync } from "node:fs";
 import { delimiter } from "node:path";
 import { createInterface } from "node:readline";
+import type { AudioLevels } from "../../shared/model/types";
 import { config } from "../config";
 import { childEnv, humanMs, killGroup, spawnChild } from "../media/child";
 
@@ -187,6 +188,14 @@ export interface RenderDone {
   range: [number, number];
   chapters: number;
   scenes: number;
+  /** the mix's measured loudness (null when it could not be measured) */
+  audio_levels?: AudioLevels | null;
+}
+
+/** `levels FILE`: the measured loudness of a file's audio */
+export interface LevelsResult {
+  audio_levels: AudioLevels | null;
+  has_audio: boolean;
 }
 
 export interface FrameDone {

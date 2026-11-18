@@ -43,9 +43,15 @@ export const LOOK_HANDLERS = [
       rows: board.rows,
       mime: board.mime,
       bytes: board.bytes,
-      cells: board.cells.map((c) => ({ index: c.index, frame: c.frame, tc: c.tc, label: c.label, clips: c.clips, scene: c.scene, error: c.error })),
+      cells: board.cells.map((c) => ({ index: c.index, frame: c.frame, tc: c.tc, label: c.label, clips: c.clips, layers: c.layers ?? [], scene: c.scene, error: c.error })),
     };
-    const text = board.cells.map((c) => `${c.index + 1}. ${c.label}${c.error ? ` (placeholder: ${c.error})` : ""}`).join("\n");
+    // each cell: its label, then every layer drawn there (top first) so titles and overlays are named too
+    const layerText = (c: (typeof board.cells)[number]) => {
+      const ls = c.layers ?? [];
+      if (ls.length < 2) return "";
+      return ` [${ls.map((l) => `${l.track_name} ${l.name ? `“${l.name}”` : l.kind} (${l.clip})${l.transition ? ` ${l.transition.role}` : ""}`).join("; ")}]`;
+    };
+    const text = board.cells.map((c) => `${c.index + 1}. ${c.label}${layerText(c)}${c.error ? ` (placeholder: ${c.error})` : ""}`).join("\n");
     return {
       data,
       message: `Storyboard of “${cut.name}”: ${board.cells.length} frame${board.cells.length === 1 ? "" : "s"} in ${board.columns}×${board.rows} (${board.width}×${board.height})${failed ? `; ${failed} placeholder${failed === 1 ? "" : "s"}` : ""}.`,

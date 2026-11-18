@@ -56,8 +56,13 @@ export function durLabel(frames: number, fps: number): string {
   return durationLabel(frames, fps);
 }
 
-/** "00:00:02:15" */
+/** the one display format for a frame: "0:02;15" (= atLabel; the time grammar reads it back) */
 export function tc(frame: number, fps: number): string {
+  return timeLabel(frame, fps);
+}
+
+/** SMPTE "00:00:02:15", only where a timecode is explicitly asked for (exports, EDL-like text) */
+export function smpte(frame: number, fps: number): string {
   return timecode(frame, fps);
 }
 
@@ -91,6 +96,14 @@ export function joinPhrases(parts: string[], max = 4): string {
 
 export function truncate(s: string, n: number): string {
   return s.length <= n ? s : `${s.slice(0, Math.max(0, n - 1)).trimEnd()}…`;
+}
+
+/** a sentence that ends exactly once: "Added a title.." -> "Added a title."; adds "." when it has no end (null stays null) */
+export function endOnce<T extends string | null>(s: T): T {
+  if (s === null) return s;
+  const t = s.trim().replace(/\s*\.{2,}$/, ".").replace(/([!?])\.+$/, "$1");
+  if (!t) return t as T;
+  return (/[.!?…]$/.test(t) ? t : `${t}.`) as T;
 }
 
 export function capitalize(s: string): string {

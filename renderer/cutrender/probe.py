@@ -183,6 +183,57 @@ def probe(path):
     return out
 
 
+# cut-lite (FIXES item 5): measured loudness. ebur128 gives the integrated loudness (EBU R128, LUFS; -70 is
+# its absolute gate, so anything at or under it is "no measurable loudness": null), volumedetect the
+# sample peak (max_volume, dBFS) and the mean volume (dB). One decode of the first audio stream; ffmpeg
+# reads the file, nothing is held in memory.
+_LEVEL_RE = {
+    "lufs": re.compile(r"Integrated loudness:\s*\n\s*I:\s*(-?[\d.]+|-inf|nan)\s*LUFS"),
+    "peak_db": re.compile(r"max_volume:\s*(-?[\d.]+|-inf|nan)\s*dB"),
+    "mean_db": re.compile(r"mean_volume:\s*(-?[\d.]+|-inf|nan)\s*dB"),
+}
+LUFS_GATE = -70.0
+
+
+def _level(text, key):
+    m = _LEVEL_RE[key].search(text)
+    if not m:
+        return None
+    try:
+        v = float(m.group(1))
+    except ValueError:
+        return None
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    if key == "lufs" and v <= LUFS_GATE:
+        return None
+    return round(v, 1)
+
+
+def audio_levels(path, *, timeout=600):
+    """{lufs, peak_db, mean_db} of a file's first audio stream (each a number with one decimal, or None when
+    it can't be measured: silence has no loudness). None when the file has no audio stream."""
+    path = Path(path)
+    # framelog=verbose: the per-frame lines go to the verbose level (hidden at -v info), the summary stays at
+    # info. ("quiet" only exists in newer ffmpeg: 5.1, the server's Debian ffmpeg, refuses it.)
+    graph = "ebur128=framelog=verbose:peak=none,volumedetect"
+    cmd = [ffmpeg_exe(), "-hide_banner", "-nostats", "-nostdin", "-v", "info", "-i", str(path), "-map", "0:a:0",
+           "-vn", "-sn", "-dn", "-af", graph, "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+    except FileNotFoundError:
+        raise OrbError(f"{cmd[0]} is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise OrbError(f"measuring the loudness of {path.name} took longer than {timeout} s") from None
+    text = r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0:
+        if any(x in text for x in ("matches no streams", "does not contain any stream", "for option 'map'")):
+            return None
+        tail = text.strip().splitlines()[-3:]
+        raise OrbError(f"measuring the loudness of {path.name} failed: {' / '.join(tail) or r.returncode}")
+    return {k: _level(text, k) for k in ("lufs", "peak_db", "mean_db")}
+
+
 # cut-lite: audio posters draw the waveform in the bin's teal (web MediaThumb: rgba(126,224,195));
 # upstream used the brand orange 0xFF7212, which is the logo's only colour here
 WAVE_COLOR = "7EE0C3"

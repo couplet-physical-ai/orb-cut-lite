@@ -11,7 +11,7 @@ export const cut_list = capability({
   title: "List cuts",
   summary: "List the cuts you can open, newest activity first",
   description: [
-    "The cuts (video edits) you can open, newest activity first: id, name, your role, owner, length, who is in it now, the editor link. Read-only. Paged: pass next_cursor back as cursor until it is null. `query` filters by name (case-insensitive substring).",
+    "The cuts you can open, newest activity first: id, name, your role, owner, length, who is in it, the link. Paged; `query` filters by name.",
     "",
     'Example: `{"scope": "mine", "query": "teaser"}` -> "3d31b3c1-…  “Launch teaser”  owner · 0:42 · 2 people in it".',
   ].join("\n"),
@@ -41,7 +41,7 @@ export const cut_get = capability({
   title: "Read a cut",
   summary: "Read a cut: its details and its timeline (tracks, clips, titles, scenes, chapters, markers) with ids and times",
   description: [
-    "One cut as text and data: name, description, your role, owner, format (fps, size, background), length; every track (id, name, kind, muted/hidden/locked); every clip (id, track, [start, end) in frames and as \"0:02;15\", media and its name, source in/out, speed, volume, opacity, framing, fades, transition, title text/style, solid color, name, label color); scenes, chapters, markers; and who is in the cut now with their playheads. Read-only. This is the view to plan edits from: use its ids (or names, or \"V1@2s\") in cut_edit.",
+    "One cut as text and data: format, length, every track and clip (id, [start, end) in frames and \"0:02;15\", media, source in/out, every property), scenes, chapters, markers and who is in it now. Its ids go into cut_edit.",
     "",
     "`from` / `to` / `tracks` narrow the clips; `detail: \"summary\"` skips the clip list (cheap).",
     "",
@@ -90,7 +90,7 @@ export const cut_create = capability({
   title: "Create a cut",
   summary: "Create a new, empty cut (or one seeded from an orb-cut/1 document)",
   description: [
-    "Make a cut you own: a name, a format (the editor's New cut choices: 1920×1080, 1080×1920, 3840×2160; or any even width × height) and a frame rate (30, 24, 25, 60). It starts with tracks V1, V2, Titles and A1 and nothing on them. `doc` seeds it from a whole orb-cut/1 document instead (cut_doc_get's output; its clips may only use media you then upload into THIS cut, so usually only for titles, solids and structure). Returns the cut and its editor link.",
+    "Make a cut you own (a name, a format or even width × height, a frame rate), with empty tracks V1, V2, Titles and A1. New cuts are collaborative: everyone at Exowatt with the link can EDIT them (general_access \"edit\", the default); pass `general_access: \"view\"` or `\"none\"`, or use share_set later. `doc` seeds it from an orb-cut/1 document (its media must then be uploaded into THIS cut). Returns the cut and its editor link.",
     "",
     'Example: `{"name": "Launch teaser", "format": "1080x1920", "fps": 30}`.',
   ].join("\n"),
@@ -103,6 +103,7 @@ export const cut_create = capability({
     fps: z.number().int().min(1).max(240).optional().describe("frame rate (default 30; the editor offers 30, 24, 25, 60); fixed once clips exist"),
     background: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe("background color, #RRGGBB (default #000000)"),
     doc: z.record(z.string(), z.unknown()).optional().describe("a whole orb-cut/1 document to start from (overrides format/fps/background); validated, 422 invalid_doc when broken"),
+    general_access: z.enum(["edit", "view", "none"]).optional().describe("what everyone else at Exowatt gets: edit (default), view, or none (only people you share it with)"),
     idempotency_key: idempotencyKey,
   }),
   output: z.looseObject({ cut: CutOut }),
@@ -120,6 +121,7 @@ export const cut_create = capability({
   },
   examples: [
     { title: "A vertical cut", mcp: { name: "Launch teaser", format: "1080x1920" }, cli: 'ocl new "Launch teaser" --format 1080x1920 --use' },
+    { title: "A private cut (only people you share it with)", mcp: { name: "Board draft", general_access: "none" }, cli: 'ocl new "Board draft" --general-access none' },
     { title: "From a document", mcp: { name: "Copy of titles", doc: { schema: "orb-cut/1", "…": "…" } }, cli: 'ocl new "Copy of titles" --doc @titles.cut.json' },
   ],
   today: { cli: "ocl new" },

@@ -11,7 +11,7 @@ import { CapabilityError } from "../../shared/capabilities/errors";
 import { SERVER_DONE } from "../../shared/capabilities/status-server";
 import type { CapabilityDef } from "../../shared/capabilities/types";
 import { handlerFor, implementedCapabilities, inputErrors, rewriteLegacyArgs } from "../../server/capabilities/dispatch";
-import { errorResult, mcpTools, successResult } from "../../server/mcp";
+import { annotationsOf, descriptionOf, errorResult, mcpTools, successResult } from "../../server/mcp";
 
 const caps = CAPABILITIES as readonly CapabilityDef[];
 
@@ -29,11 +29,12 @@ describe("the server's MCP tools", () => {
     for (const t of tools) {
       const def = caps.find((c) => c.name === t.name)!;
       expect(t.title).toBe(def.title);
-      expect(t.description).toBe(def.description);
+      expect(t.description?.startsWith(def.description)).toBe(true);
+      expect(t.description).toBe(descriptionOf(def));
       expect(t.inputSchema.type).toBe("object");
       expect((t.inputSchema as { additionalProperties?: unknown }).additionalProperties, `${t.name} input is strict`).toBe(false);
       expect(JSON.stringify(t.inputSchema)).not.toContain("$schema");
-      expect(t.annotations).toEqual({ title: def.title, readOnlyHint: def.annotations.readOnly, destructiveHint: def.annotations.destructive, idempotentHint: def.annotations.idempotent, openWorldHint: def.annotations.openWorld });
+      expect(t.annotations).toEqual(annotationsOf(def));
       expect(t.outputSchema?.type).toBe("object");
     }
     // no legacy names in the list

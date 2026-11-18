@@ -122,7 +122,7 @@ export async function toCut(cut: CutRow, role: Role): Promise<Cut> {
  * Create a cut owned by `caller` (POST /api/cuts and MCP `cut_create`): `doc` seeds it (validated,
  * 422 when broken; default `emptyDoc()`); `imported` marks the first version as an import.
  */
-export async function createCut(caller: Caller, p: { name: string; description?: string; doc: unknown; imported: boolean }): Promise<CutRow> {
+export async function createCut(caller: Caller, p: { name: string; description?: string; doc: unknown; imported: boolean; general_access?: "edit" | "view" | "none" }): Promise<CutRow> {
   let doc: CutDoc = emptyDoc();
   if (p.doc) {
     doc = normalizeDoc(p.doc as CutDoc);
@@ -136,12 +136,14 @@ export async function createCut(caller: Caller, p: { name: string; description?:
   } catch {
     /* leave the cache empty */
   }
-  const row = await one<CutRow>(`insert into cuts (name, description, owner_email, duration_frames, fps) values ($1, $2, $3, $4, $5) returning *`, [
+  // general access defaults to "edit" (collaborative by design; the column's default)
+  const row = await one<CutRow>(`insert into cuts (name, description, owner_email, duration_frames, fps, general_access) values ($1, $2, $3, $4, $5, coalesce($6, 'edit')) returning *`, [
     p.name,
     p.description ?? "",
     caller.email,
     duration,
     typeof doc.fps === "number" ? doc.fps : null,
+    p.general_access ?? null,
   ]);
   await seedCutState(row.id, doc, { name: row.name, description: row.description });
   await snapshotCut(row.id, { kind: p.imported ? "import" : "auto", summary: p.imported ? "imported the cut" : "created the cut", by: { email: caller.email, name: caller.name } }).catch(warn("first version"));
@@ -157,6 +159,19 @@ const warn = (what: string) => (err: unknown) => {
   console.warn(`[cuts] ${what}:`, (err as Error).message);
   return null;
 };
+
+/** the words for general access in the activity feed */
+export const ACCESS_PHRASE = { edit: "everyone at Exowatt can edit", view: "everyone at Exowatt can view", none: "only the people listed can open it" } as const;
+
+/**
+ * A sharing change in the cut's activity feed (who can open it is part of its history, not of its
+ * timeline): a `share_events` row that cut_activity merges in by time. Not a Y.Doc log entry: those
+ * summarize the next version ("moved C"), which sharing must not. Best effort: the change itself
+ * already happened.
+ */
+export async function logShare(cutId: string, caller: Caller, summary: string): Promise<void> {
+  await query(`insert into share_events (cut_id, by_email, by_name, summary) values ($1, $2, $3, $4)`, [cutId, caller.email.toLowerCase(), caller.name, summary]).catch(warn("activity entry for a sharing change"));
+}
 
 /** a JSON body of at most `limit` bytes (413 above), validated with `schema` (400) */
 async function readBoundedJson<T>(c: Context, schema: ZodType<T>, limit: number): Promise<T> {
@@ -421,7 +436,10 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     if (!changedInfo && !changedAccess) return c.json(await toCut(cut, role));
     const row = await one<CutRow>(`update cuts set name = $2, description = $3, general_access = $4, updated_at = now() where id = $1 returning *`, [id, name, description, access]);
     if (changedInfo) await setCutInfo(id, { name, description });
-    if (changedAccess) await refreshCutAccess(id);
+    if (changedAccess) {
+      await refreshCutAccess(id);
+      await logShare(id, caller, `set general access to ${access}: ${ACCESS_PHRASE[access]}`);
+    }
     return c.json(await toCut(row, role));
   });
 
@@ -451,6 +469,7 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
     const changes = ("members" in body ? body.members : [body]).map((m) => ({ email: m.email.trim().toLowerCase(), role: m.role as Role }));
     for (const m of changes) if (!emailAllowed(m.email)) throw apiError(400, `${m.email} is not an Exowatt address.`, { code: "bad_email" });
     const touched = new Set<string>();
+    const said: string[] = [];
     const updated = await tx(async (q) => {
       const cut = await maybeOne<CutRow>(`select * from cuts where id = $1 and archived_at is null for update`, [id], q);
       if (!cut) throw apiError(404, "No such cut.", { code: "not_found" });
@@ -481,8 +500,10 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
           cut.owner_email = m.email;
           touched.add(previous);
           touched.add(m.email);
+          said.push(`handed the cut to ${m.email} (${previous} is an editor now)`);
           continue;
         }
+        if (row?.role !== m.role) said.push(row ? `made ${m.email} ${m.role === "editor" ? "an editor" : "a viewer"} (was ${row.role === "editor" ? "an editor" : "a viewer"})` : `shared the cut with ${m.email} as ${m.role === "editor" ? "an editor" : "a viewer"}`);
         await query(
           `insert into cut_members (cut_id, email, role, added_by) values ($1, $2, $3, $4)
            on conflict (cut_id, email) do update set role = excluded.role`,
@@ -494,6 +515,7 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
       return one<CutRow>(`select * from cuts where id = $1`, [id], q);
     });
     if (touched.size) await refreshCutAccess(id, [...touched]);
+    if (said.length) await logShare(id, caller, said.join("; "));
     return c.json(await membersOf(updated));
   });
 
@@ -520,6 +542,7 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
       if (!gone.length) throw apiError(404, `${target} is not a member of this cut.`, { code: "not_member" });
     });
     await refreshCutAccess(id, [target]);
+    await logShare(id, caller, self ? "left the cut" : `removed ${target} from the cut`);
     return c.body(null, 204);
   });
 
