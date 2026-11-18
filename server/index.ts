@@ -1,7 +1,7 @@
 /**
  * Orb Cut Lite server: one Node process, one port (PORT, default 8000).
  *   HTTP       Hono app (server/app.ts): /api/*, /mcp, /preview, the SPA (dist/web)
- *   WebSocket  /collab -> Hocuspocus (server/collab.ts)
+ *   WebSocket  /collab (and /api/collab, the same socket for Bearer keys) -> Hocuspocus (server/collab.ts)
  * Migrations run first (idempotent; MIGRATE_ON_START=0 skips), then WORK_DIR is created
  * (server/workdir.ts). SIGTERM/SIGINT stop agent runs (each closes its chat message; queued runs
  * wait for the next boot), persist pending Y.Doc stores and close cleanly.

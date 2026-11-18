@@ -23,7 +23,8 @@ services:
   - postgres
   - minio
 
-# Hocuspocus serves collaborative sessions at /collab.
+# Hocuspocus serves collaborative sessions at /collab, and the same socket at /api/collab: the
+# edge passes a personal key's `Authorization: Bearer` past SSO only under /api (Orb Cut Lite for Mac).
 websockets: true
 surfaces: [http, mcp]
 mcp:
@@ -43,8 +44,13 @@ auth:
   # /transfer/* are signed, expiring, single-object URLs (`curl -T` uploads and downloads with no
   # session): the app checks the signature and the signer's current role on every request
   # (server/transfer.ts); a bad or expired token gets 403, never data.
+  # /api/desktop/exchange is where Orb Cut Lite for Mac trades the one-time code from its browser
+  # sign-in for its key: the app has no session yet, the code in the JSON body is the credential
+  # (single use, valid 120 s, bound to the app's PKCE verifier and state, rate limited per address
+  # and per server; server/routes/desktop.ts). Every bad code gets the same 400, never data.
   allow_paths_unauthenticated:
     - /api/openapi.json
+    - /api/desktop/exchange
     - /install.sh
     - /pwa/*
     - /transfer/*

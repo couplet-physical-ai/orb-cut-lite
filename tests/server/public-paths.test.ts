@@ -3,7 +3,9 @@
  * caller: /api/health (liveness; 503 only when the database is down, never 401), /preview (the
  * catalog card) and /api/openapi.json. Everything else under /api still needs a caller. Signed
  * transfer URLs (/transfer/*, app-manifest allow_paths_unauthenticated) carry their own credential:
- * a forged or expired token is 403, never 401 and never the SPA. No database.
+ * a forged or expired token is 403, never 401 and never the SPA. So does the Mac app's code
+ * exchange (POST /api/desktop/exchange: the code in the body is the credential; a bad one is 400
+ * `invalid_code`, never 401), while making a code still needs a caller. No database.
  */
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -83,7 +85,16 @@ describe("public paths in production", () => {
     expect(other.headers.get("content-type")).toMatch(/json/);
   });
 
-  it("app-manifest.yml lets /transfer/* past the platform's sign-in", () => {
+  it("POST /api/desktop/exchange answers without a session (a bad code is 400 invalid_code); /api/desktop/codes needs a caller", async () => {
+    const post = (path: string, body: unknown) => app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await post("/api/desktop/exchange", { code: "not-a-code", state: "s".repeat(16), verifier: "v".repeat(43) });
+    expect(r.status).toBe(400);
+    expect(await r.json()).toMatchObject({ code: "invalid_code" });
+    expect((await post("/api/desktop/codes", { state: "s".repeat(16), challenge: "c".repeat(43), port: 4321, device: "Mac" })).status).toBe(401);
+    expect((await app.request("/api/keys/self", { method: "DELETE" })).status).toBe(401);
+  });
+
+  it("app-manifest.yml lets /transfer/* and the Mac app's code exchange past the platform's sign-in", () => {
     const manifest = readFileSync(new URL("../../app-manifest.yml", import.meta.url), "utf8");
     const block = manifest.split("allow_paths_unauthenticated:")[1] ?? "";
     const paths: string[] = [];
@@ -94,5 +105,8 @@ describe("public paths in production", () => {
     }
     expect(paths).toContain("/api/openapi.json");
     expect(paths).toContain("/transfer/*");
+    expect(paths).toContain("/api/desktop/exchange");
+    // exactly the exchange: making codes and everything else under /api/desktop needs SSO
+    expect(paths.filter((p) => p.startsWith("/api/desktop"))).toEqual(["/api/desktop/exchange"]);
   });
 });

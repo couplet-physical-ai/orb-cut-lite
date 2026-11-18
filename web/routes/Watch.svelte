@@ -1,15 +1,18 @@
 <script lang="ts">
   /**
    * /w/:rid: watch a finished export. A clean player, the chapters from its manifest (click to
-   * jump), and Download. Shows the progress while it is still rendering.
+   * jump), and Download (into ~/Downloads through the app inside Orb Cut Lite for Mac). Shows the
+   * progress while it is still rendering.
    */
   import { onMount } from "svelte";
   import type { Render } from "../../shared/protocol";
   import AppHeader from "../components/AppHeader.svelte";
   import CopyButton from "../components/CopyButton.svelte";
+  import DesktopDownloadStatus from "../components/DesktopDownloadStatus.svelte";
   import ProgressBar from "../cut/components/ProgressBar.svelte";
   import BayIcon from "../cut/bay/BayIcon.svelte";
   import { api, ApiFailure, withAs } from "../lib/api";
+  import { desktop, exportFileName, type DesktopDownloadHandle } from "../lib/desktop.svelte";
   import { bytes, clockDuration, stamp } from "../lib/format";
   import { renderDone, renderFraction, renderLine } from "../lib/status";
 
@@ -41,7 +44,23 @@
 
   onMount(() => {
     void load();
+    return () => dl?.stop();
   });
+
+  /** the Mac app's download of this export (desktop mode only) */
+  let dl = $state<DesktopDownloadHandle | null>(null);
+
+  function desktopDownload() {
+    if (!render?.download_url || dl?.busy) return;
+    dl?.stop();
+    dl = desktop.download(render.download_url, exportFileName(cutName));
+  }
+
+  function onDownloadClick(e: MouseEvent) {
+    if (!desktop.isDesktop) return; // the web: the browser downloads the link
+    e.preventDefault();
+    desktopDownload();
+  }
   // still rendering: check again now and then
   $effect(() => {
     if (!render || renderDone(render)) return;
@@ -123,9 +142,10 @@
             <div class="acts">
               {#if cutName}<a class="btn sm ghost" href="/c/{render.cut_id}">Open the cut</a>{/if}
               <CopyButton text={watchLink} label="Copy link" />
-              {#if render.download_url}<a class="btn sm primary" href={withAs(render.download_url)} download><BayIcon name="import" size={14} />Download</a>{/if}
+              {#if render.download_url}<a class="btn sm primary" href={withAs(render.download_url)} download onclick={onDownloadClick}><BayIcon name="import" size={14} />Download</a>{/if}
             </div>
           </div>
+          {#if dl}<div class="dlrow"><DesktopDownloadStatus handle={dl} onretry={desktopDownload} /></div>{/if}
         </div>
 
         {#if marks.length}
@@ -230,6 +250,10 @@
   .acts .btn {
     gap: 6px;
     text-decoration: none;
+  }
+  .dlrow {
+    margin: 10px 0 0 auto;
+    max-width: 420px;
   }
   .chapters {
     border-radius: var(--r-md);

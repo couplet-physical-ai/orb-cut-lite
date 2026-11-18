@@ -1,6 +1,9 @@
 /**
  * Live collaboration: Hocuspocus on the app's own HTTP server at `/collab` (ws, noServer
- * upgrade), one Y.Doc per cut (document name `cut:<uuid>`, layout in shared/ydoc.ts).
+ * upgrade), one Y.Doc per cut (document name `cut:<uuid>`, layout in shared/ydoc.ts). The same
+ * socket answers at `/api/collab` (`COLLAB_API_PATH`): the platform edge passes a personal key's
+ * `Authorization: Bearer` past SSO only under /api, so the Mac app and scripts connect there;
+ * everything below applies to both paths alike.
  *
  * - Origin: a browser upgrade from another site (`Origin` not this app's host, or `Sec-Fetch-Site`
  *   other than same-origin/none; server/http.ts `crossSiteReason`) gets a 403 before anything
@@ -88,6 +91,7 @@ import { emptyDoc, sequenceDuration } from "../shared/model/doc";
 import type { CutDoc } from "../shared/model/types";
 import { sanitizeClientAwareness, type ParticipantKind } from "../shared/protocol/awareness";
 import {
+  COLLAB_API_PATH,
   COLLAB_CLOSE,
   COLLAB_LIMITS,
   COLLAB_PATH,
@@ -1169,13 +1173,16 @@ function reject(socket: Duplex, status: number, text: string): void {
   socket.destroy();
 }
 
-/** true when this upgrade is for us (`/collab` or `/collab/...`) */
+/**
+ * true when this upgrade is for us: `/collab` or `/collab/...`, and the same socket at
+ * `/api/collab` (`COLLAB_API_PATH`: the edge lets a Bearer key through only under /api)
+ */
 export function isCollabUpgrade(req: IncomingMessage): boolean {
   const path = (req.url ?? "").split("?")[0];
-  return path === COLLAB_PATH || path.startsWith(`${COLLAB_PATH}/`);
+  return [COLLAB_PATH, COLLAB_API_PATH].some((p) => path === p || path.startsWith(`${p}/`));
 }
 
-/** handle an HTTP upgrade for /collab: authenticate, then hand the socket to Hocuspocus */
+/** handle an HTTP upgrade for /collab (or /api/collab, identical): authenticate, then hand the socket to Hocuspocus */
 export async function handleCollabUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
   if (shuttingDown) return reject(socket, 503, "Service Unavailable");
   const headers = nodeHeaders(req);

@@ -14,7 +14,7 @@ and the OpenAPI document is at <https://orb-cut-lite.apps.exowatt.com/api/openap
 - **Body size**: request bodies under `/api` and `/mcp` are capped at 9 MB (413 `too_large`,
   also for chunked bodies), except the raw upload.
 - **Browsers on other sites are refused**: a `POST`, `PUT`, `PATCH` or `DELETE` (and the `/collab`
-  WebSocket) whose `Origin` is not Orb Cut Lite itself, or whose `Sec-Fetch-Site` is `same-site` or
+  and `/api/collab` WebSocket) whose `Origin` is not Orb Cut Lite itself, or whose `Sec-Fetch-Site` is `same-site` or
   `cross-site`, is 403 `cross_site`. Scripts, the `ocl` CLI and MCP clients send neither header
   and are not affected (only `Origin` and `Sec-Fetch-Site` count, never `Sec-Fetch-Mode`).
 - **Times** are ISO-8601 UTC strings; **timeline positions** are integer frames at the cut's fps.
@@ -22,8 +22,8 @@ and the OpenAPI document is at <https://orb-cut-lite.apps.exowatt.com/api/openap
   show. 400 bad input, 401 not signed in, 403 role too low (or `cross_site`), 404 unknown or not
   visible to you, 409 conflict, 413 too large (`too_large`), 415 unsupported media type, 416 bad
   Range, 422 invalid cut doc (`errors` lists the findings), 429 busy (`too_many_runs` for the
-  agent, `busy` for uploads, with `Retry-After`), 503 a dependency is down, 507 server short of
-  disk space.
+  agent, `busy` for uploads, `too_many_codes` / `rate_limited` for the Mac app's sign-in, with
+  `Retry-After`), 503 a dependency is down, 507 server short of disk space.
 - **Roles**: owner > editor > viewer. A cut you cannot open answers 404, not 403.
 
 ```bash
@@ -145,11 +145,29 @@ ripple) is shifted back from where it is now, so a later trim or move by someone
 | `GET /api/keys` | signed in | your keys (revoked included), newest first |
 | `POST /api/keys` | signed in with SSO | `{name}` -> 201 `{key, secret}`; the secret is shown once |
 | `DELETE /api/keys/:id` | signed in with SSO | 204, revokes; live `/collab` connections opened with the key close at once (4403) |
+| `DELETE /api/keys/self` | a personal key | 204, revokes the key the request is made with (its live connections close, 4403); a sign-in session gets 400 `not_a_key` |
+
+### Orb Cut Lite for Mac sign-in
+
+The Mac app gets its own personal key through the browser, PKCE style: the key never appears in
+a URL.
+
+| Endpoint | Role | Answer |
+| --- | --- | --- |
+| `POST /api/desktop/codes` | signed in with SSO (a key gets 403 `key_cannot_manage_keys`) | `{state, challenge, port, device}` -> 201 `{code, redirect_url, expires_at}`: a one-time code valid 120 s and the redirect back to the app, always `http://127.0.0.1:<port>/auth/callback?code=…&state=…`; 10 codes per person per 10 minutes (429 `too_many_codes`) |
+| `POST /api/desktop/exchange` | none: the code is the credential | `{code, state, verifier}` -> 201 `{secret, key, email, name}`; the key is named `Orb Cut Lite for Mac (<device>)` and replaces the Mac's previous one; 400 `invalid_code` for any code that is unknown, used, expired or does not match the state and verifier; 409 `too_many_keys`; 429 `rate_limited` |
+
+`state` is 16 to 128 characters of `A-Z a-z 0-9 _ -`; `challenge` is
+`base64url(sha256(verifier))` without padding (43 characters); `verifier` is 43 to 128 characters
+of `A-Z a-z 0-9 . _ ~ -`; `port` is 1024 to 65535; `device` is the Mac's name, 1 to 64 characters
+without control characters. A code works once, even when the exchange fails.
 
 ## Live document
 
 Each cut is a Yjs document served by Hocuspocus over a WebSocket at `/collab`, document name
-`cut:<cut id>`, with the same auth as the API. Viewers connect read-only. Write the timeline
+`cut:<cut id>`, with the same auth as the API. The same socket answers at `/api/collab`: connect
+there with `Authorization: Bearer ocl_…` (the platform passes a personal key through only under
+`/api`). Viewers connect read-only. Write the timeline
 through the API (`PUT /doc`) or MCP (`cut_edit`) rather than through the socket unless you use
 the repo's `shared/ydoc.ts`, which keeps the layout and the activity log right.
 

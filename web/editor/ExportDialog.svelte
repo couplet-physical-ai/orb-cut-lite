@@ -2,19 +2,22 @@
   /**
    * Export: a preset (Preview 960 px / Final full size), what to render (whole cut, a chapter, or
    * the in/out range), Start; live progress for everyone (the Y.Doc `jobs` entry of the render,
-   * else the render row), and the cut's past renders with Download and Copy watch link.
+   * else the render row), and the cut's past renders with Download and Copy watch link. Inside
+   * Orb Cut Lite for Mac, Download saves into ~/Downloads through the app, with progress.
    */
   import { onMount } from "svelte";
   import { chapterRange } from "../../shared/model";
   import { timecode } from "../../shared/model/time";
   import type { CutDoc } from "../../shared/model/types";
   import type { Render, RenderPreset } from "../../shared/protocol";
+  import DesktopDownloadStatus from "../components/DesktopDownloadStatus.svelte";
   import Dialog from "../components/Dialog.svelte";
   import PersonAvatar from "../components/PersonAvatar.svelte";
   import ProgressBar from "../cut/components/ProgressBar.svelte";
   import BayIcon from "../cut/bay/BayIcon.svelte";
   import type { BayController } from "../cut/bay/controller.svelte";
   import { api, ApiFailure, withAs } from "../lib/api";
+  import { desktop, exportFileName, type DesktopDownloadHandle } from "../lib/desktop.svelte";
   import { ago, bytes, clockDuration } from "../lib/format";
   import type { YjsCutSession } from "../lib/session.svelte";
   import { renderDone, renderFraction, renderLine } from "../lib/status";
@@ -63,8 +66,28 @@
   onMount(() => {
     void load();
     const t = setInterval(() => (now = Date.now()), 15_000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      for (const d of Object.values(downloads)) d.stop();
+    };
   });
+
+  /** Mac app downloads by render id (the app keeps downloading when the dialog closes) */
+  let downloads = $state<Record<string, DesktopDownloadHandle>>({});
+
+  function desktopDownload(r: Render) {
+    if (!r.download_url) return;
+    const cur = downloads[r.id];
+    if (cur?.busy) return;
+    cur?.stop();
+    downloads[r.id] = desktop.download(r.download_url, exportFileName(session.cut?.name));
+  }
+
+  function onDownloadClick(e: MouseEvent, r: Render) {
+    if (!desktop.isDesktop) return; // the web: the browser downloads the link
+    e.preventDefault();
+    desktopDownload(r);
+  }
 
   const jobs = $derived(new Map(session.jobStates.filter((j) => j.kind === "render").map((j) => [j.id, j])));
   const renderJobsKey = $derived([...jobs.values()].map((j) => `${j.id}:${j.state}`).join(","));
@@ -239,12 +262,13 @@
                 {/if}
                 <span class="faint"> · {r.by.name.split(" ")[0]}, {ago(r.finished_at ?? r.created_at, now)}</span>
               </span>
+              {#if downloads[r.id]}<DesktopDownloadStatus handle={downloads[r.id]} onretry={() => desktopDownload(r)} />{/if}
             </div>
             {#if r.status === "ready"}
               <div class="acts">
                 <a class="qbtn sm" href={r.watch_url || `/w/${r.id}`} target="_blank" rel="noopener">Watch</a>
                 <button class="qbtn sm" onclick={() => copyWatch(r)}>{copied === r.id ? "Copied" : "Copy link"}</button>
-                {#if r.download_url}<a class="qbtn sm icon" href={withAs(r.download_url)} download title="Download the mp4" aria-label="Download"><BayIcon name="import" size={14} /></a>{/if}
+                {#if r.download_url}<a class="qbtn sm icon" href={withAs(r.download_url)} download title="Download the mp4" aria-label="Download" onclick={(e) => onDownloadClick(e, r)}><BayIcon name="import" size={14} /></a>{/if}
               </div>
             {/if}
           </li>

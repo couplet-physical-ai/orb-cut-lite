@@ -25,6 +25,13 @@ import type { ParticipantKind } from "./awareness";
 /** WebSocket path of the Hocuspocus server (same origin). */
 export const COLLAB_PATH = "/collab";
 
+/**
+ * The same socket under `/api` (identical handler, auth and limits). The platform edge passes
+ * `Authorization: Bearer ocl_…` past SSO only for `/api/*`, so a personal key (the Mac app,
+ * scripts) reaches the live doc here; the web app keeps `COLLAB_PATH`.
+ */
+export const COLLAB_API_PATH = "/api/collab";
+
 const DOC_PREFIX = "cut:";
 
 /** `cut:<uuid>` */

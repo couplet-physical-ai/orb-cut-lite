@@ -23,7 +23,11 @@
     "test:pooled": "node scripts/with-pgbouncer.mjs vitest run",
     "test:watch": "vitest",
     "test:renderer": "sh scripts/test-renderer.sh \"${PYTHON:-python3}\"",
-    "docs:gen": "tsx scripts/gen-docs.ts"
+    "docs:gen": "tsx scripts/gen-docs.ts",
+    "desktop:build": "npm run build && tauri build --target aarch64-apple-darwin --bundles app",
+    "desktop:dev": "npm run build && cargo run --manifest-path desktop/Cargo.toml",
+    "desktop:test": "cargo test --manifest-path desktop/Cargo.toml -j 6 && cargo clippy --manifest-path desktop/Cargo.toml --all-targets -j 6 -- -D warnings",
+    "release:mac": "bash scripts/release-mac.sh"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.9.0",
@@ -45,6 +49,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@tauri-apps/cli": "^2.12.6",
     "@types/node": "^22.20.5",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",

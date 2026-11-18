@@ -5,6 +5,7 @@
  */
 import type { CutDoc } from "../model/types";
 import type { AgentRun, CreateAgentRunRequest } from "./agent";
+import type { CreateDesktopCodeRequest, CreateDesktopCodeResponse, DesktopExchangeRequest, DesktopExchangeResponse } from "./desktop";
 import type { ApiKey, CreateApiKeyRequest, CreateApiKeyResponse } from "./keys";
 import type {
   CreateCutRequest,
@@ -31,6 +32,7 @@ export * from "./media";
 export * from "./renders";
 export * from "./agent";
 export * from "./keys";
+export * from "./desktop";
 export * from "./awareness";
 export * from "./collab";
 
@@ -106,7 +108,15 @@ export interface ApiEndpoints {
   // personal API keys
   "GET /api/keys": E<never, ApiKey[]>;
   "POST /api/keys": E<CreateApiKeyRequest, CreateApiKeyResponse>;
+  /** a key caller revokes the key it calls with (the Mac app's sign-out); anyone else 400 `not_a_key` */
+  "DELETE /api/keys/self": E<never, NoContent>;
   "DELETE /api/keys/:id": E<never, NoContent>;
+
+  // Orb Cut Lite for Mac: the browser sign-in (shared/protocol/desktop.ts)
+  /** SSO (or dev) caller: a one-time code for the app's loopback redirect */
+  "POST /api/desktop/codes": E<CreateDesktopCodeRequest, CreateDesktopCodeResponse>;
+  /** no session (the code is the credential): the code + PKCE verifier -> a personal key */
+  "POST /api/desktop/exchange": E<DesktopExchangeRequest, DesktopExchangeResponse>;
 }
 
 export type Endpoint = keyof ApiEndpoints;
@@ -155,7 +165,10 @@ export const ENDPOINTS = [
   "POST /api/agent/runs/:rid/revert",
   "GET /api/keys",
   "POST /api/keys",
+  "DELETE /api/keys/self",
   "DELETE /api/keys/:id",
+  "POST /api/desktop/codes",
+  "POST /api/desktop/exchange",
 ] as const satisfies readonly Endpoint[];
 
 // compile-time: ENDPOINTS lists every key of ApiEndpoints
