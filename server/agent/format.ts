@@ -1,49 +1,53 @@
 /**
  * Small, shared wording helpers for the agent and MCP: times as people read them, clip labels,
- * and parsing the time strings the model writes ("2s", "75f", "00:00:02:15").
+ * and reading the time strings the model writes (the shared grammar: shared/capabilities/time.ts).
  */
-import { durationLabel, parseTimecode, shortTime, timecode } from "../../shared/model/time";
+import { CapabilityError, type ErrorCode } from "../../shared/capabilities/errors";
+import { parseTime, TIME_HELP as SHARED_TIME_HELP, timeLabel } from "../../shared/capabilities/time";
+import { durationLabel, timecode } from "../../shared/model/time";
 import type { Clip, CutMedia } from "../../shared/model/types";
 
 /** a frame count or a time string; resolved with the doc's fps */
 export type TimeInput = number | string;
 
-/** a request the agent can fix: shown to the model (and MCP callers) as is */
-export class OpFail extends Error {}
+/**
+ * A request the agent can fix: shown to the model (and MCP callers) as is. `code` (a capability
+ * error code: bad_time, not_found, ambiguous_ref, not_in_cut), `hint` and `nearest` travel to
+ * `OpError`; without a code the batch error is plain `invalid_edit`.
+ */
+export class OpFail extends Error {
+  code?: ErrorCode;
+  hint?: string;
+  nearest?: string[];
+  constructor(message: string, extra: { code?: ErrorCode; hint?: string; nearest?: string[] } = {}) {
+    super(message);
+    this.name = "OpFail";
+    if (extra.code) this.code = extra.code;
+    if (extra.hint) this.hint = extra.hint;
+    if (extra.nearest?.length) this.nearest = extra.nearest;
+  }
+}
 
-export const TIME_HELP = 'frames (an integer) or a string: "2s" / "2.5s" seconds, "48f" frames, or timecode "00:00:02:00" (HH:MM:SS:FF)';
+/** the time grammar in one line (for tool descriptions and the agent's prompt) */
+export const TIME_HELP = SHARED_TIME_HELP;
 
 /**
- * Timeline (or source) frames for a number of frames or a time string. Non-integer numbers are
- * refused (seconds are written as strings: "2.5s"). `signed` accepts "+…"/"-…" deltas.
+ * Timeline (or source) frames for a number of frames or a time string, read with the shared
+ * grammar (`parseTime`: "0:02" is 2 s, "1.5" is refused). `signed` accepts "+…"/"-…" deltas.
+ * Throws `OpFail` (code bad_time, the grammar in the hint).
  */
 export function toFrames(v: TimeInput, fps: number, what: string, opts: { signed?: boolean } = {}): number {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v) || !Number.isInteger(v)) throw new OpFail(`${what}: ${v} is not a whole number of frames; write seconds as a string like "${v}s".`);
-    if (v < 0 && !opts.signed) throw new OpFail(`${what} can't be negative (${v}).`);
-    return v;
+  try {
+    return parseTime(v, fps, { signed: opts.signed, what });
+  } catch (err) {
+    if (err instanceof CapabilityError) throw new OpFail(err.message, { code: err.body.code, hint: err.body.hint });
+    throw err;
   }
-  let s = String(v).trim().toLowerCase();
-  let sign = 1;
-  if (opts.signed && /^[+-]/.test(s)) {
-    if (s[0] === "-") sign = -1;
-    s = s.slice(1).trim();
-  }
-  s = s
-    .replace(/\s*(?:secs?|seconds?)$/, "s")
-    .replace(/\s*(?:frames?|fr)$/, "f")
-    .replace(/^(\d+(?:\.\d+)?)\s+s$/, "$1s");
-  // "2.5" would read as timecode SS.FF (2 s 5 frames): ambiguous for a model, so refuse it
-  if (/^\d+\.\d+$/.test(s)) throw new OpFail(`${what}: "${v}" is ambiguous; write "${s}s" for seconds or a whole number of frames.`);
-  const f = parseTimecode(s, fps);
-  if (f === null || !Number.isFinite(f)) throw new OpFail(`${what}: can't read "${v}" as a time; use ${TIME_HELP}.`);
-  return sign * f;
 }
 
 /** "0:02" on whole seconds, else "0:02;15" (frames after the semicolon) */
 export function atLabel(frame: number, fps: number): string {
-  const r = Math.max(1, Math.round(fps));
-  return shortTime(frame, fps, frame % r !== 0);
+  return timeLabel(frame, fps);
 }
 
 /** "2 s", "0.5 s", "1 min 12 s"; under a tenth of a second, frames ("1 frame", "2 frames"), never "0 s" */

@@ -1272,8 +1272,9 @@ export function deleteScenes(doc: CutDoc, ids: Iterable<string>): Edit | null {
  * One scene per clip of a track (default: the bottom-most visible video track with clips).
  * `replace` removes every scene and chapter first; otherwise only the time no scene covers
  * gets new scenes. Overlapping clips (transitions) cut at the incoming clip's start.
+ * `plainNames` names them "Scene N" instead of after their clips.
  */
-export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: boolean; nameOf?: (c: Clip) => string | undefined } = {}): Edit | null {
+export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: boolean; nameOf?: (c: Clip) => string | undefined; plainNames?: boolean } = {}): Edit | null {
   const track =
     (opts.trackId && doc.tracks.find((t) => t.id === opts.trackId)) ||
     doc.tracks.find((t) => t.kind === "video" && !t.hidden && doc.clips.some((c) => c.track === t.id)) ||
@@ -1300,7 +1301,7 @@ export function autoScenes(doc: CutDoc, opts: { trackId?: string; replace?: bool
     );
     for (const [x, y] of free) {
       if (y - x < 1) continue;
-      const name = uniqueSceneName(d.doc, opts.nameOf?.(c) || c.name || `Scene ${k + 1}`);
+      const name = uniqueSceneName(d.doc, (opts.plainNames ? "" : opts.nameOf?.(c) || c.name) || `Scene ${k + 1}`);
       const id = newId("scene", { has: (q) => !!d.get("scenes", q) });
       const idx = d.list("scenes").filter((s) => s.start < x).length;
       d.add("scenes", { id, name, start: x, end: y, color: SCENE_COLORS[k % SCENE_COLORS.length], notes: "" }, idx);

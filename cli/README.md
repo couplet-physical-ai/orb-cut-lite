@@ -1,8 +1,15 @@
-# `ocl`: Orb Cut Lite from the terminal
+# `ocl`: Orb Cut Lite from the terminal and from agents
 
-`orb-cut-lite` (also installed as `ocl`) talks to the hosted editor at
-`https://orb-cut-lite.apps.exowatt.com` with your personal key, and runs the whole editor on your
-machine with `ocl serve`.
+`orb-cut-lite` (also installed as `ocl`) does everything the editor does, from a shell or an
+agent: cuts, media (uploads, imports, downloads), every timeline edit, titles, scenes, frames and
+storyboards, exports, versions and undo, sharing, the cut's own agent. It talks to the hosted
+editor at `https://orb-cut-lite.apps.exowatt.com` with your personal key, and runs the whole editor
+on your machine with `ocl serve`.
+
+Agents: `ocl guide` prints the agent guide (workflow, recipes, the time grammar and refs);
+`ocl --help` lists every command; `ocl <command> --help` shows its arguments, every flag with its
+type and choices, examples and the JSON it prints. The full reference is
+[docs/reference/cli.md](../docs/reference/cli.md).
 
 ## Install
 
@@ -24,42 +31,103 @@ The hosted app and the release feed are reachable only on the Exowatt network (o
 
 ## Sign in
 
+Make a personal key at `<server>/settings/keys`, then either keep it in the environment (agents,
+CI) or save it once:
+
 ```sh
-ocl login        # opens <server>/settings/keys: create a key, paste it (not echoed)
+export OCL_KEY=ocl_…          # agents and scripts: nothing else to do
+ocl login                     # people: prompts for the key (not echoed) on a terminal
+pbpaste | ocl login           # or pipe it; with OCL_KEY set, `ocl login` saves that one
 ocl whoami
-ocl logout       # forget it here (revoke it on the keys page to kill it)
+ocl logout                    # forget it here (revoke it on the keys page to kill it)
 ```
 
-The key is checked with `GET /api/me` and saved in `~/.config/orb-cut-lite/config.json` (mode
-0600; `$XDG_CONFIG_HOME` is honoured). Never the macOS keychain. `ORB_CUT_LITE_KEY` in the
-environment wins over the saved key (CI, scripts).
+`ocl login` never prompts without a terminal. The key is checked (`GET /api/me`) and saved in
+`~/.config/orb-cut-lite/config.json` (mode 0600 in a 0700 directory; `$XDG_CONFIG_HOME` and
+`OCL_CONFIG_DIR` are honoured), never in the macOS keychain, never printed. Keys are never flags
+(argv shows in `ps`).
 
-## Commands
+Which server and which key, first match wins:
 
-| Command | What it does |
+| | Order |
 | --- | --- |
-| `ocl open [CUT]` | Open the editor, or a cut, in the browser |
-| `ocl ls [--scope all\|mine\|shared]` | The cuts you can open: name, your role, length, last change, id |
-| `ocl show CUT` | A cut's timeline as the agent sees it: tracks, clips with ids and frames, scenes, chapters, markers |
-| `ocl new NAME [-d TEXT] [--open]` | Make an empty cut |
-| `ocl upload CUT FILE... [--wait]` | Stream video, audio or images into the cut's bin (progress bar; `--wait` until processed) |
-| `ocl edit CUT OPS.json\|- [--dry-run]` | Apply a batch of edit ops to the live timeline, atomically, as you |
-| `ocl ask CUT "PROMPT"\|- [--opus] [--wait]` | Give the cut's agent a task; `--wait` streams its reply and tool calls (Ctrl-C cancels the run) |
-| `ocl export CUT [--final] [--chapter C] [--start T --end T] [-o FILE] [--no-wait]` | Render a frame-exact MP4, show progress, download it (Ctrl-C cancels) |
-| `ocl frame CUT FRAME [-o x.jpg] [-w PX]` | One composited timeline frame as a JPEG |
-| `ocl mcp` | The exact MCP config for phi and Claude Code, with your key |
-| `ocl serve [...]` | Run the editor locally (below) |
+| Server | `--url` > `OCL_URL` > `ORB_CUT_LITE_URL` > `ocl login --default` > the hosted app |
+| Key | `OCL_KEY` > `ORB_CUT_LITE_KEY` > the key saved for that server |
+| Dev identity (local servers) | `--as EMAIL` (wins over keys) > `OCL_AS` > `ORB_CUT_LITE_AS` > the `ocl serve` user |
+| Cut, when a command's CUT is left out | CUT / `--cut` > `OCL_CUT` > `ocl use` |
 
-`CUT` is a cut id, a unique id prefix (`3d31b3c1`), a cut URL, or the cut's exact name. Times
-are frames (`120`) or strings (`2s`, `2.5s`, `48f`, `00:00:02:00`). Read commands take `--json`.
-`--url URL` (or `ORB_CUT_LITE_URL`) points at another server, e.g. a local `ocl serve`;
-`ocl login --url URL --default` makes it the default.
+## The command tree
 
-### Edit ops
+Every capability of the app is one command, generated from the registry the MCP tools come from
+(`shared/capabilities`), so the CLI and MCP never drift: each command is one MCP `tools/call`
+with the same input. `[CUT]` may be left out when a current cut is set (`ocl use CUT` or
+`OCL_CUT`). Short aliases (v0.1 names) in parentheses.
 
-`ocl edit` sends the same ops the in-app agent and MCP `cut_edit` use: a JSON array or
-`{"ops": [...]}`, applied in order, all or nothing, validated by the editor's own rules, shown live
-to everyone as one change under your name.
+| Group | Commands |
+| --- | --- |
+| You | `whoami` · `key ls` (`keys`) · `key revoke KEY` |
+| Cuts | `cut ls [QUERY]` (`ls`) · `cut show [CUT]` (`show`) · `cut new NAME` (`new`) · `cut update [CUT]` (`rename`) · `cut rm CUT` |
+| Timeline | `edit [CUT] <op> …` · `edit [CUT] OPS.json\|-` · `undo [CUT]` · `doc get [CUT]` · `doc put [CUT] FILE\|-` |
+| Look | `frame [CUT] TIME` · `storyboard [CUT]` (`board`) · `who [CUT]` |
+| Versions | `version ls [CUT]` (`versions`) · `version show [CUT] N` · `version save [CUT] -m TEXT` (`save`) · `version restore [CUT] N` (`restore`) · `activity [CUT]` (`log`) · `chat [CUT]` |
+| Sharing | `share [CUT]` · `share add [CUT] EMAIL…` · `share access [CUT] edit\|view\|none` · `share rm [CUT] EMAIL…` · `people [QUERY]` |
+| Media | `media ls [CUT]` (`media`) · `media show [CUT] MEDIA` · `media upload [CUT] FILE…` (`upload`) · `media import [CUT] URL` (`import`) · `media rename [CUT] MEDIA NAME` · `media rm [CUT] MEDIA` · `media download [CUT] MEDIA` · `media frame [CUT] MEDIA --at T…` |
+| Exports | `render new [CUT]` (`export`, `render`) · `render show RENDER` · `render ls [CUT]` (`renders`) · `render cancel RENDER` · `render download RENDER` |
+| The cut's agent | `ask [CUT] PROMPT\|-` · `agent ls [CUT]` (`runs`) · `agent show RUN` · `agent cancel RUN` · `agent revert RUN` |
+| This CLI | `login` · `logout` · `use [CUT]` · `open [CUT]` · `mcp` · `tools` · `call TOOL '{…}'` · `guide` · `serve` · `help [COMMAND]` |
+
+Refs are typed as you see them; the server resolves them: a cut is an id, an 8+ character id
+prefix, its editor link or its exact name; clips are `c_…` ids, names, `V1@2s` (the clip on V1 at
+2 s), `V1#3`; tracks `V1`, `Titles`, `#2`; scenes/markers by name, `#n`, `@<time>`; media by id or
+file name. Times: frames (`90`), `3s`, `1.5s`, `45f`, `0:02` (M:SS), `0:02;15` (M:SS;FF),
+`00:00:02:15`, anchors `clip:Intro:end+0.5s`, `scene:#2`, `marker:Beat`, `end`, `playhead`.
+
+## How flags work
+
+Every input field is a flag, derived from the field's type (`shared/capabilities/cli.ts`), so
+`ocl <command> --help` always matches what is parsed:
+
+| Field type | On the command line |
+| --- | --- |
+| text | `--name "Launch teaser"`; fields that allow it read files: `--prompt @brief.md`, `--description @-` (stdin); `@@x` is a literal `@x` |
+| number | `--width 640` (checked) |
+| time / position | `--at 2s`, `--by -1f` (digits are frames: `--at 90`; values may start with `-`) |
+| choice | `--preset lower-third` (`-` stands for `_`; a typo names the nearest choice) |
+| switch | `--ripple`, `--no-ripple` |
+| nullable | `--no-color` sends null (clears it) |
+| list | repeatable: `--tracks V1 --tracks A1` (or one JSON array) |
+| object / list of objects | JSON: `--style '{"size":72}'`, `@file.json`, `-`; each scalar property is also a flag: `--style-size 72 --style-color '#FFD000'` |
+
+Positionals are another way to give fields; words are matched by what they look like (an
+existing file, an email, a URL, a time, a choice), so an optional CUT can be left out:
+`ocl frame 2s`, `ocl upload a.mp4 b.png`, `ocl share add ada@exowatt.com`. A trailing free-text
+argument takes the remaining words (`ocl new Q4 recap`, `ocl ask CUT tighten the intro`); quote
+to be sure. Global flags go anywhere: `--json`, `--url`, `--as`, `--yes/-y`, `--quiet/-q`,
+`--help/-h`, `--version/-v`. Commands that can wait take `--wait` and `--timeout SECONDS`.
+
+## Editing
+
+One op from flags (`ocl edit --help` lists all of them; `ocl edit <op> --help` shows one):
+
+```sh
+ocl use "Launch teaser"
+ocl edit add-clip ./logo.png --at 2s --duration 3s --track V2   # ./logo.png is uploaded first
+ocl edit title "Hello" --preset lower-third --subtitle "Exowatt" --at 0.5s
+ocl edit trim Intro --duration 8s --ripple
+ocl edit ripple-delete c_ab12 V1@0:12
+ocl edit set-clip Intro --fade-out 0.5s --volume 0.8
+ocl edit transition c_cd34 --kind crossfade --duration 0.5s
+ocl edit split 4s                      # every track
+ocl edit add-scene 0s 8s --name "Cold open"
+ocl undo                               # your last batch (--batch ID for another)
+```
+
+Op names are the `cut_edit` ops in kebab case (`add-clip`, `set-clip`, `split-scene`, …) plus
+editor verbs: `ripple-delete`, `lift`, `insert`, `overwrite`, `append`, `blade`, `nudge`,
+`crossfade`, `dip-black`. A media argument that is a local file (`./a.mp4`, `/x/y.png`, `~/z.mov`,
+or a file here when the bin has no media of that name) is uploaded, processed and placed by id.
+
+A batch (atomic: all or nothing, one change under your name, one undo):
 
 ```sh
 cat > ops.json <<'EOF'
@@ -67,15 +135,72 @@ cat > ops.json <<'EOF'
  {"op": "title", "text": "Hello", "start": "0s", "duration": "2s"},
  {"op": "trim", "clip": "clip.mp4", "duration": "8s", "ripple": true}]
 EOF
-ocl edit "Launch teaser" ops.json --dry-run   # describe the result, write nothing
-ocl edit "Launch teaser" ops.json
+ocl edit --ops @ops.json --dry-run    # describe the result, write nothing
+ocl edit ops.json                     # (v0.1 form; also: ocl edit CUT ops.json, … | ocl edit -)
 ```
 
-Ops: `add_clip`, `title`, `trim`, `move`, `split`, `delete`, `delete_range`, `set_clip`,
-`transition`, `remove_transition`, `add_track`, `set_track`, `remove_track`, `add_scene`,
-`set_scene`, `delete_scenes`, `scenes_from_clips`, `group_chapter`, `set_chapter`,
-`ungroup_chapter`, `add_marker`, `set_marker`, `delete_markers`, `set_sequence`. Their fields are
-the `cut_edit` tool's input schema (see `docs/mcp.md`).
+The whole document: `ocl doc get -o cut.json`, edit it, `ocl doc put cut.json --base-version N`
+(refused with `conflict`, exit 5, when someone changed the cut meanwhile).
+
+## Bytes: uploads, downloads, images
+
+Bytes never go through MCP: commands get a short-lived signed URL from the server and move the
+bytes directly.
+
+- `ocl upload [CUT] FILE…` checks every file first, then streams each one to its signed URL with
+  the exact `content-length` (never read into memory; a progress bar on a terminal), retries
+  `busy` after its Retry-After, and with `--wait` waits until each is processed.
+  `--url-only --name N --size BYTES` prints the signed URL for an upload you do yourself.
+- `ocl export`, `ocl render download RENDER`, `ocl media download MEDIA [--part proxy|poster]`
+  save the file (`-o FILE`, a directory, or `-o -` for stdout; existing files need `--force`);
+  `--url-only` prints the signed URL instead (it needs no key; keep it private).
+- `ocl frame`, `ocl storyboard`, `ocl media frame`, `ocl media show --poster` write images to
+  `-o` (default names like `frame-60.jpg`, `storyboard-<cut>.jpg`, numbered when several).
+- `ocl import [CUT] URL` has the server fetch a public https URL; `--data @logo.b64` sends small
+  files inline.
+
+`ocl export` queues the render, follows its progress, downloads the MP4 and prints its path;
+`--no-wait` only queues it. Ctrl-C while it waits cancels the render (and `ocl ask --wait`
+cancels the run).
+
+## Output, errors and exit codes
+
+- Results go to stdout; progress, notes and errors to stderr. Progress, spinners and colour only
+  on a terminal (`NO_COLOR` turns colour off), never with `--json` or `--quiet`.
+- `--json` prints exactly the tool's structured output (one JSON document; fields are only ever
+  added). Lists are keyed by resource: `{"cuts": […], "next_cursor": …}`. The CLI adds `file` /
+  `files` where it saved something; `ocl upload --json` prints `{"uploads": [{"file", "media"}]}`;
+  `ocl export --json` prints `{"render", "file", "name", "size"}`.
+- Errors: `ocl: <message>` and `Hint: <what to do next>` on stderr; with `--json` also
+  `{"error": {"code", "message", "hint", "status", "details", "retry_after"}}` on stdout.
+- Nothing is interactive without a terminal: destructive commands (`cut rm`, `share rm`,
+  `media rm`, `version restore`, `agent revert`, `key revoke`) ask on a terminal and need `--yes`
+  otherwise. Browsers open only on a terminal (`OCL_NO_OPEN=1` never).
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | ok |
+| 1 | unexpected (a server error or a bug): report it |
+| 2 | usage or input: fix the command (unknown flag, bad JSON, bad time, missing argument, `--yes` needed) |
+| 3 | not found, or a name matches several (`details.candidates`) |
+| 4 | not signed in, or your role is too low |
+| 5 | the state refuses it: stale version, invalid edit, media in use |
+| 6 | a size, type or storage limit |
+| 7 | busy or unreachable: retry later (also: off the network/VPN, the sign-in page answered) |
+| 8 | `--wait` gave up (`--timeout`) while the job goes on |
+| 130 | cancelled (Ctrl-C) |
+
+## Anything else: `ocl tools`, `ocl call`
+
+`ocl tools` lists the server's MCP tools and marks the ones this `ocl` has no command for (a
+newer server). `ocl call TOOL '<json>'` (or `@file`, or `-`) calls any of them with raw
+arguments and prints its output, with the same errors and exit codes. On a terminal `ocl` says
+once when the server's registry is newer than its own.
+
+```sh
+ocl call cut_get '{"cut": "Launch teaser", "detail": "summary"}' --json
+ocl call cut_storyboard '{"cut": "Launch teaser", "per": "scene"}' -o board.jpg
+```
 
 ## `ocl serve`: the editor on your machine
 
@@ -105,19 +230,33 @@ ocl serve             # http://127.0.0.1:8790, opens the browser
 
 | What | Where |
 | --- | --- |
-| Settings and keys | `~/.config/orb-cut-lite/config.json` (`OCL_CONFIG_DIR` overrides) |
-| Local editor data | see `ocl serve` above |
-| Server | `--url`, `ORB_CUT_LITE_URL` |
-| Key | `ORB_CUT_LITE_KEY` |
-| Dev identity (local servers) | `--as EMAIL`, `ORB_CUT_LITE_AS` |
+| Settings, keys, the current cut per server | `~/.config/orb-cut-lite/config.json` (`OCL_CONFIG_DIR` overrides) |
+| Server | `--url`, `OCL_URL`, `ORB_CUT_LITE_URL` |
+| Key | `OCL_KEY`, `ORB_CUT_LITE_KEY` |
+| Current cut | `OCL_CUT`, `ocl use` |
+| Dev identity (local servers) | `--as EMAIL`, `OCL_AS`, `ORB_CUT_LITE_AS` |
 | Browser | `$BROWSER`; `OCL_NO_OPEN=1` never opens one |
+| Agent guide | `<install>/docs/agents.md` (`ocl guide`, `ocl guide --path`) |
+| Local editor data | see `ocl serve` above |
 | Renderer tools | `OCL_PYTHON`, `ORB_FFMPEG` (the Homebrew wrappers pin both) |
+
+Every request carries `x-ocl-client: ocl/<version>`: the server records CLI changes as
+"(via CLI)" in the activity feed.
 
 ## Development
 
 ```sh
 npx tsx cli/bin.ts --help                 # run from source
-npx vitest run tests/cli                  # tests (a mock server; no network)
+npx vitest run tests/cli                  # tests: a mock server generated from the registry (no network)
 npx tsc --noEmit -p cli/tsconfig.json
 node packaging/build.mjs --out /tmp/ocl   # the installable tree (see packaging/README.md)
 ```
+
+Layout: `main.ts` finds the command (generated ones from `shared/capabilities/cli.ts`
+`commandSpecs` / `opCommandSpecs`, local ones from `local-commands.ts` + `commands/`), `argv.ts`
+parses, `positionals.ts` matches words to arguments, `values.ts` types values, `run.ts` builds the
+input and runs it (transfers, waiting, images), `edit.ts` is the `ocl edit` sugar, `mcp.ts` the MCP
+client, `transfer.ts` the signed-URL byte movers, `help.ts` the generated help, `present.ts` the
+human output. Tests: `tests/cli/mock-mcp.ts` answers every registry tool, validating inputs and
+outputs with the registry's schemas; `tests/cli/examples.test.ts` runs every CLI example in the
+registry against it.

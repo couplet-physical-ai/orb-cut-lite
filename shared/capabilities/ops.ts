@@ -1,12 +1,11 @@
 /**
- * The timeline edit vocabulary of `cut_edit` (MCP), `ocl edit` (CLI) and, once worker A switches
- * server/agent/ops.ts to import it, the in-app agent: ONE set of ops for all three.
+ * The timeline edit vocabulary of `cut_edit` (MCP), `ocl edit` (CLI) and the in-app agent
+ * (server/agent/ops.ts imports and re-exports these schemas): ONE set of ops for all three.
  *
- * - The 24 `core` ops are the ones server/agent/ops.ts implements today (same names, same
- *   fields; descriptions now use the shared time and ref grammar).
- * - `pending` fields extend a core op; `new` ops are not implemented yet. Worker A implements them
- *   on the model's edit builders (shared/model/edits.ts) and flips `status` / empties `pending`
- *   (tests/capabilities/parity.test.ts keeps this honest against the server's OP_SCHEMAS).
+ * - Every op is `core`: server/agent/ops.ts implements all 31 on the model's edit builders
+ *   (shared/model/edits.ts), with the shared time grammar (time.ts) and refs (resolve.ts).
+ * - A later field that is not implemented yet goes in `pending` and says "(PENDING)" in its
+ *   description; a later op starts as `new` (tests/capabilities/parity.test.ts keeps this honest).
  *
  * A batch is atomic: ops apply in order (each sees the previous one's result), the result is
  * validated with the model's rules, any failure writes nothing.
@@ -37,8 +36,8 @@ const NewId = z
   .describe("optional id for the new clip (c_…), so later ops in the same batch can refer to it");
 const TitleStyle = z
   .strictObject({
-    color: Color.optional().describe("text color"),
-    bg: Color.nullable().optional().describe("background box color; null removes it (PENDING: null)"),
+    color: Color.optional().describe("text color (#RRGGBB)"),
+    bg: Color.nullable().optional().describe("background box color; null removes it"),
     size: z.number().min(8).max(400).optional().describe("text size in px at 1080 lines (default 64; the editor's Title preset uses 72, Caption 48)"),
   })
   .describe("title style: text color, background box, size");
@@ -82,14 +81,14 @@ export const OP_SCHEMAS = {
       op: z.literal("title"),
       text: z.string().trim().min(1).max(300).describe("the title text"),
       subtitle: z.string().trim().max(300).optional().describe("a second, smaller line"),
-      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets: title (center, 72), lower_third (name + role, boxed), caption (top, 48); explicit align/style win (PENDING)"),
+      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets: title (center, 72), lower_third (name + role, boxed), caption (top, 48); explicit align/style win"),
       align: Align.optional(),
       style: TitleStyle.optional(),
-      backing: z.boolean().optional().describe("the editor's Backing toggle: a translucent dark box behind the text (PENDING)"),
-      start: Position.optional().describe("default 0"),
-      duration: Time.optional().describe("default 3 s"),
-      end: Time.optional().describe("timeline end (exclusive), instead of duration"),
-      track: TrackRef.optional().describe("default the first overlay (Titles) track; one is added when there is none"),
+      backing: z.boolean().optional().describe("the editor's Backing toggle: a translucent dark box behind the text"),
+      start: Position.optional().describe("where the title starts on the timeline (a position; default 0)"),
+      duration: Time.optional().describe("how long it shows (default 3 s)"),
+      end: Position.optional().describe("timeline end (exclusive), instead of duration"),
+      track: TrackRef.optional().describe("the overlay track to put it on (default the first overlay track, Titles; one is added when there is none)"),
       name: Name.optional().describe("the clip's name on the timeline"),
       id: NewId.optional(),
     })
@@ -99,8 +98,8 @@ export const OP_SCHEMAS = {
       op: z.literal("trim"),
       clip: ClipRef,
       edge: z.enum(["start", "end"]).optional().describe("which edge to move (with `to` or `by`)"),
-      to: Time.optional().describe("timeline frame for that edge (the editor's trim to playhead)"),
-      by: SignedTime.optional().describe('move that edge by this much: "+12f" later, "-0.5s" earlier (PENDING)'),
+      to: Position.optional().describe('timeline frame for that edge ("playhead" is the editor\'s trim to playhead)'),
+      by: SignedTime.optional().describe('move that edge by this much: "+12f" later, "-0.5s" earlier'),
       duration: Time.optional().describe("new timeline length (moves the end edge)"),
       in: Time.optional().describe("new source in point (moves the start edge)"),
       out: Time.optional().describe("new source out point (moves the end edge)"),
@@ -114,14 +113,14 @@ export const OP_SCHEMAS = {
       start: Position.optional().describe("new start of the earliest moved clip"),
       by: SignedTime.optional().describe('relative move instead of start: "+1f" / "-1f" is the editor\'s nudge'),
       track: TrackRef.optional().describe("move to this track (same kind: visual or audio)"),
-      track_shift: z.number().int().min(-20).max(20).optional().describe("move by this many tracks of the same kind instead of track: +1 = the track above on screen, -1 = below (the editor's Move to the track above/below) (PENDING)"),
+      track_shift: z.number().int().min(-20).max(20).optional().describe("move by this many tracks of the same kind instead of track: +1 = the track above on screen, -1 = below (the editor's Move to the track above/below)"),
       magnetic: z.boolean().optional().describe("close the gap left behind and insert at the target (one source track only)"),
     })
     .describe("Move clips in time and/or to another track (also nudge). Without magnetic, clips at the target are overwritten."),
   split: z
     .strictObject({
       op: z.literal("split"),
-      at: Time.describe(`the frame to cut at`),
+      at: Position.describe("the frame to cut at"),
       clips: ClipRefs.optional().describe("only these clips; default every unlocked clip under the frame on every track (the editor's Split all tracks)"),
       tracks: z.array(TrackRef).min(1).max(50).optional().describe("only clips on these tracks"),
     })
@@ -136,8 +135,8 @@ export const OP_SCHEMAS = {
   delete_range: z
     .strictObject({
       op: z.literal("delete_range"),
-      start: Time,
-      end: Time,
+      start: Position,
+      end: Position,
       ripple: z.boolean().optional().describe("close the gap; default false"),
       tracks: z.array(TrackRef).min(1).max(50).optional().describe("only these tracks; default all unlocked tracks"),
     })
@@ -147,7 +146,7 @@ export const OP_SCHEMAS = {
       op: z.literal("set_clip"),
       clips: ClipRefs,
       speed: Speed.optional().describe("playback speed 0.25-4; the clip's length changes (later clips follow unless ripple: false)"),
-      ripple: z.boolean().optional().describe("with speed: later clips follow the length change (default true) (PENDING)"),
+      ripple: z.boolean().optional().describe("with speed: later clips follow the length change (default true)"),
       volume: Volume.optional(),
       opacity: Opacity.optional(),
       fit: Fit.optional(),
@@ -155,12 +154,12 @@ export const OP_SCHEMAS = {
       fade_out: Time.optional().describe("fade out over this long at the end (0 removes it)"),
       name: Name.optional().describe("rename the clip"),
       color: Color.nullable().optional().describe("label color on the timeline; null clears it"),
-      solid: Color.optional().describe("solid color clips: the fill color (PENDING)"),
+      solid: Color.optional().describe("solid color clips: the fill color"),
       text: z.string().trim().min(1).max(300).optional().describe("title clips: new text"),
       subtitle: z.string().trim().max(300).optional().describe("title clips: second line (\"\" removes it)"),
-      align: Align.optional().describe("title clips"),
+      align: Align.optional().describe("title clips: where the title sits (center, lower_third, top)"),
       style: TitleStyle.optional().describe("title clips: merged into the current style"),
-      backing: z.boolean().optional().describe("title clips: the Backing toggle (PENDING)"),
+      backing: z.boolean().optional().describe("title clips: the Backing toggle"),
     })
     .describe("Change clip properties: speed, volume, opacity, framing, fades, name, label color, solid color, title text/style."),
   duplicate: z
@@ -176,7 +175,7 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("roll"),
       clip: ClipRef.describe("the clip AFTER the edit point; the clip before it on the same track must touch it"),
-      to: Time.optional().describe("new frame of the edit point"),
+      to: Position.optional().describe("new frame of the edit point"),
       by: SignedTime.optional().describe("move the edit point by this much instead"),
     })
     .describe("Roll an edit: move the cut between two touching clips, one gets longer and the other shorter, the total stays (the Trim tool on a cut)."),
@@ -186,18 +185,18 @@ export const OP_SCHEMAS = {
       clip: ClipRef.optional().describe("the INCOMING clip (the later one) the transition leads into"),
       after: ClipRef.optional().describe("or: the OUTGOING clip; the transition goes into the next clip on its track"),
       kind: z.enum(["crossfade", "dip_black"]).describe("crossfade (dissolve) or dip_black (fade through black)"),
-      duration: Time.optional().describe("default 1 s (the editor's shortcut uses half a second)"),
+      duration: Time.optional().describe("how long the blend lasts (default 1 s; the editor's shortcut uses 0.5 s)"),
     })
     .describe("Add or change a crossfade or dip to black between two touching clips on one track."),
   remove_transition: z.strictObject({ op: z.literal("remove_transition"), clip: ClipRef.describe("the incoming clip") }).describe("Remove the transition into a clip."),
 
   // ------------------------------------------------------------ tracks
-  add_track: z.strictObject({ op: z.literal("add_track"), kind: TrackKind.describe("video, overlay (titles) or audio"), name: Name.optional().describe("default V2, Titles 2, A2, …") }).describe("Add a track."),
+  add_track: z.strictObject({ op: z.literal("add_track"), kind: TrackKind.describe("video, overlay (titles) or audio"), name: Name.optional().describe("the track's name (default the next free one: V2, Titles 2, A2, …)") }).describe("Add a track."),
   set_track: z
     .strictObject({
       op: z.literal("set_track"),
       track: TrackRef,
-      name: Name.optional().describe("rename"),
+      name: Name.optional().describe("a new name"),
       muted: z.boolean().optional().describe("mute its audio"),
       hidden: z.boolean().optional().describe("hide its picture"),
       locked: z.boolean().optional().describe("lock it (no edits touch it)"),
@@ -207,7 +206,7 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("remove_track"),
       track: TrackRef,
-      with_clips: z.boolean().optional().describe("also delete its clips (the editor's delete track); default false: refuse while it has clips (PENDING)"),
+      with_clips: z.boolean().optional().describe("also delete its clips (the editor's delete track); default false: refuse while it has clips"),
     })
     .describe("Remove a track (an empty one, or with its clips when with_clips)."),
   move_track: z
@@ -222,7 +221,7 @@ export const OP_SCHEMAS = {
 
   // ------------------------------------------------------------ story
   add_scene: z
-    .strictObject({ op: z.literal("add_scene"), start: Time, end: Time, name: Name.optional().describe("default Scene N"), color: Color.optional() })
+    .strictObject({ op: z.literal("add_scene"), start: Position, end: Position, name: Name.optional().describe("its name (default Scene N)"), color: Color.optional() })
     .describe("Mark a scene over [start, end) (the editor's New scene from in/out)."),
   split_scene: z
     .strictObject({
@@ -235,21 +234,21 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("set_scene"),
       scene: SceneRef,
-      name: Name.optional().describe("rename it"),
+      name: Name.optional().describe("a new name"),
       color: Color.optional(),
-      notes: Notes.optional().describe("free notes"),
-      start: Time.optional(),
-      end: Time.optional(),
-      roll: z.boolean().optional().describe("with start/end: a neighbour scene sharing that boundary moves with it (the editor's edge drag); default false: stop at the neighbour (PENDING)"),
+      notes: Notes.optional().describe("notes shown in the Story panel (free text)"),
+      start: Position.optional(),
+      end: Position.optional(),
+      roll: z.boolean().optional().describe("with start/end: a neighbour scene sharing that boundary moves with it (the editor's edge drag); default false: stop at the neighbour"),
     })
     .describe("Rename, recolor, annotate or re-range a scene."),
-  delete_scenes: z.strictObject({ op: z.literal("delete_scenes"), scenes: z.array(SceneRef).min(1).max(200).describe("the scenes") }).describe("Delete scene markings (the clips stay)."),
+  delete_scenes: z.strictObject({ op: z.literal("delete_scenes"), scenes: z.array(SceneRef).min(1).max(200).describe('which scenes (refs: id, name, "#2", "@0:12")') }).describe("Delete scene markings (the clips stay)."),
   scenes_from_clips: z
     .strictObject({
       op: z.literal("scenes_from_clips"),
-      track: TrackRef.optional().describe("default the first video track (V1)"),
+      track: TrackRef.optional().describe("whose clips become scenes (default the first video track, V1)"),
       replace: z.boolean().optional().describe("replace all existing scenes and chapters"),
-      name_from_clips: z.boolean().optional().describe("name each scene after its clip (default true, like the editor) (PENDING)"),
+      name_from_clips: z.boolean().optional().describe("name each scene after its clip (default true, like the editor)"),
     })
     .describe("One scene per clip of a track (the editor's Make scenes from the V1 cuts)."),
   reorder_scene: z
@@ -260,10 +259,10 @@ export const OP_SCHEMAS = {
     })
     .describe("Move a scene, with everything in it, to another place in the story (the Story panel's drag)."),
   group_chapter: z
-    .strictObject({ op: z.literal("group_chapter"), scenes: z.array(SceneRef).min(1).max(200).describe("the first and last (or all) scenes; every scene between joins"), name: Name.optional().describe("default Chapter N"), color: Color.optional() })
+    .strictObject({ op: z.literal("group_chapter"), scenes: z.array(SceneRef).min(1).max(200).describe("the first and last (or all) scenes; every scene between joins"), name: Name.optional().describe("its name (default Chapter N)"), color: Color.optional() })
     .describe("Group consecutive scenes into a chapter."),
   set_chapter: z
-    .strictObject({ op: z.literal("set_chapter"), chapter: ChapterRef, name: Name.optional().describe("rename it"), color: Color.optional(), notes: Notes.optional().describe("free notes") })
+    .strictObject({ op: z.literal("set_chapter"), chapter: ChapterRef, name: Name.optional().describe("a new name"), color: Color.optional(), notes: Notes.optional().describe("notes shown in the Story panel (free text)") })
     .describe("Rename, recolor or annotate a chapter."),
   ungroup_chapter: z.strictObject({ op: z.literal("ungroup_chapter"), chapters: z.array(ChapterRef).min(1).max(100).describe("the chapters") }).describe("Remove chapters (their scenes stay)."),
   reorder_chapter: z
@@ -276,18 +275,18 @@ export const OP_SCHEMAS = {
   move_range: z
     .strictObject({
       op: z.literal("move_range"),
-      start: Time,
-      end: Time,
-      to: Position.describe("where the section should start; outside [start, end)"),
+      start: Position,
+      end: Position,
+      to: Position.describe("where it goes, as a frame of the timeline now: the section lands just before what is at `to` (outside (start, end))"),
     })
-    .describe("Move a section of the timeline (clips on every unlocked track, scenes, markers) so it starts at `to`; what lies between shifts the other way."),
+    .describe("Move a section of the timeline (clips on every unlocked track, scenes, markers) to another place; what lies between closes up behind it."),
 
   // ------------------------------------------------------------ markers
-  add_marker: z.strictObject({ op: z.literal("add_marker"), at: Time, name: Name.optional().describe("default Marker N"), color: Color.optional() }).describe("Drop a marker at a frame."),
+  add_marker: z.strictObject({ op: z.literal("add_marker"), at: Position, name: Name.optional().describe("its name (default Marker N)"), color: Color.optional() }).describe("Drop a marker at a frame."),
   set_marker: z
-    .strictObject({ op: z.literal("set_marker"), marker: MarkerRef, at: Time.optional().describe("move it (nudge: the next frame)"), name: Name.optional().describe("rename it"), color: Color.nullable().optional().describe("null clears it") })
+    .strictObject({ op: z.literal("set_marker"), marker: MarkerRef, at: Position.optional().describe("move it (nudge: the next frame)"), name: Name.optional().describe("a new name"), color: Color.nullable().optional().describe("null clears it") })
     .describe("Move, rename or recolor a marker."),
-  delete_markers: z.strictObject({ op: z.literal("delete_markers"), markers: z.array(MarkerRef).min(1).max(200).describe("the markers") }).describe("Delete markers."),
+  delete_markers: z.strictObject({ op: z.literal("delete_markers"), markers: z.array(MarkerRef).min(1).max(200).describe('which markers (refs: id, name, "#2", "@0:12")') }).describe("Delete markers."),
 
   // ------------------------------------------------------------ sequence
   set_sequence: z
@@ -312,11 +311,11 @@ export const EditOpsSchema = z.array(EditOpSchema).min(1).max(AGENT_LIMITS.maxOp
 // ---------------------------------------------------------------- status and CLI sugar
 
 export interface OpInfo {
-  /** core: server/agent/ops.ts implements it today; new: worker A adds it */
+  /** core: server/agent/ops.ts implements it; new: declared, not implemented yet */
   status: "core" | "new";
-  /** fields (or "field=value" behaviours) of a core op that are not implemented yet */
+  /** fields (or "field=value" behaviours) of a core op that are not implemented yet (none today) */
   pending?: string[];
-  /** a behaviour change worker A makes to a core op (parity with the editor) */
+  /** a behaviour change made to an op for parity with the editor */
   change?: string;
   /** the editor actions it covers (web/cut/bay builtin ids, inspector fields, gestures) */
   editor: string[];
@@ -328,37 +327,36 @@ export interface OpInfo {
 
 export const OP_INFO: Record<OpName, OpInfo> = {
   add_clip: { status: "core", editor: ["edit.insert", "edit.overwrite", "edit.append", "bin drag to timeline", "generator: solid"], positionals: [{ field: "media", label: "MEDIA", optional: true }], flagAliases: { at: "start" } },
-  title: { status: "core", pending: ["preset", "backing"], editor: ["bin: Titles presets", "generator inspector: text, subtitle, position, size, color, backing"], positionals: [{ field: "text", label: "TEXT" }], flagAliases: { at: "start" } },
-  trim: { status: "core", pending: ["by"], editor: ["clip.trimStart", "clip.trimEnd", "edge drag (select tool)", "ripple trim (trim tool)"], positionals: [{ field: "clip", label: "CLIP" }] },
-  move: { status: "core", pending: ["track_shift"], editor: ["clip drag", "clip.nudge", "clip.nudgeLeft", "clip.nudgeRight", "clip.trackUp", "clip.trackDown", "edit.cut + edit.paste"], positionals: [{ field: "clips", label: "CLIP", variadic: true }], flagAliases: { at: "start" } },
+  title: { status: "core", editor: ["bin: Titles presets", "generator inspector: text, subtitle, position, size, color, backing"], positionals: [{ field: "text", label: "TEXT" }], flagAliases: { at: "start" } },
+  trim: { status: "core", editor: ["clip.trimStart", "clip.trimEnd", "edge drag (select tool)", "ripple trim (trim tool)"], positionals: [{ field: "clip", label: "CLIP" }] },
+  move: { status: "core", editor: ["clip drag", "clip.nudge", "clip.nudgeLeft", "clip.nudgeRight", "clip.trackUp", "clip.trackDown", "edit.cut + edit.paste"], positionals: [{ field: "clips", label: "CLIP", variadic: true }], flagAliases: { at: "start" } },
   split: { status: "core", editor: ["clip.split", "clip.splitAll", "blade tool"], positionals: [{ field: "at", label: "TIME" }, { field: "clips", label: "CLIP", variadic: true, optional: true }] },
   delete: { status: "core", editor: ["edit.delete", "edit.rippleDelete", "edit.lift", "edit.cut"], positionals: [{ field: "clips", label: "CLIP", variadic: true }] },
   delete_range: { status: "core", editor: ["edit.delete with in/out marks"], positionals: [{ field: "start", label: "START" }, { field: "end", label: "END" }] },
   set_clip: {
     status: "core",
-    pending: ["solid", "backing", "ripple", "style.bg=null"],
     editor: ["clip inspector: name, speed, opacity, framing, volume, fades", "fade handles", "clip.rename", "clip.setName", "generator inspector: solid color, title fields"],
     positionals: [{ field: "clips", label: "CLIP", variadic: true }],
   },
-  duplicate: { status: "new", editor: ["edit.duplicate", "edit.copy + edit.paste", "⌥-drag duplicate"], positionals: [{ field: "clips", label: "CLIP", variadic: true }] },
-  roll: { status: "new", editor: ["roll edit (trim tool on a cut)"], positionals: [{ field: "clip", label: "CLIP" }] },
+  duplicate: { status: "core", editor: ["edit.duplicate", "edit.copy + edit.paste", "⌥-drag duplicate"], positionals: [{ field: "clips", label: "CLIP", variadic: true }] },
+  roll: { status: "core", editor: ["roll edit (trim tool on a cut)"], positionals: [{ field: "clip", label: "CLIP" }] },
   transition: { status: "core", editor: ["clip.crossfade", "clip.dipBlack", "clip inspector: transition kind and length"], positionals: [{ field: "clip", label: "CLIP", optional: true }] },
   remove_transition: { status: "core", editor: ["clip.removeTransition"], positionals: [{ field: "clip", label: "CLIP" }] },
   add_track: { status: "core", editor: ["track.addVideo", "track.addOverlay", "track.addAudio"], positionals: [{ field: "kind", label: "KIND" }] },
   set_track: { status: "core", editor: ["track header: rename, mute, hide, lock"], positionals: [{ field: "track", label: "TRACK" }] },
-  remove_track: { status: "core", pending: ["with_clips"], editor: ["track header: delete track"], positionals: [{ field: "track", label: "TRACK" }] },
-  move_track: { status: "new", editor: ["(model only: moveTrack; the web has no track drag yet)"], positionals: [{ field: "track", label: "TRACK" }] },
+  remove_track: { status: "core", editor: ["track header: delete track"], positionals: [{ field: "track", label: "TRACK" }] },
+  move_track: { status: "core", editor: ["(model only: moveTrack; the web has no track drag yet)"], positionals: [{ field: "track", label: "TRACK" }] },
   add_scene: { status: "core", editor: ["scene.new"], positionals: [{ field: "start", label: "START" }, { field: "end", label: "END" }] },
-  split_scene: { status: "new", editor: ["scene.atPlayhead"], positionals: [{ field: "at", label: "TIME" }] },
-  set_scene: { status: "core", pending: ["roll"], editor: ["scene inspector: name, start, end, color, notes", "scene.setName", "scene edge drag"], positionals: [{ field: "scene", label: "SCENE" }] },
+  split_scene: { status: "core", editor: ["scene.atPlayhead"], positionals: [{ field: "at", label: "TIME" }] },
+  set_scene: { status: "core", editor: ["scene inspector: name, start, end, color, notes", "scene.setName", "scene edge drag"], positionals: [{ field: "scene", label: "SCENE" }] },
   delete_scenes: { status: "core", editor: ["scene inspector: remove scene", "edit.delete on scenes"], positionals: [{ field: "scenes", label: "SCENE", variadic: true }] },
-  scenes_from_clips: { status: "core", pending: ["name_from_clips"], editor: ["scene.auto"], positionals: [] },
-  reorder_scene: { status: "new", editor: ["story panel: drag a scene"], positionals: [{ field: "scene", label: "SCENE" }] },
+  scenes_from_clips: { status: "core", editor: ["scene.auto"], positionals: [] },
+  reorder_scene: { status: "core", editor: ["story panel: drag a scene"], positionals: [{ field: "scene", label: "SCENE" }] },
   group_chapter: { status: "core", editor: ["chapter.group"], positionals: [{ field: "scenes", label: "SCENE", variadic: true }] },
   set_chapter: { status: "core", editor: ["chapter inspector: name, color, notes", "chapter.setName"], positionals: [{ field: "chapter", label: "CHAPTER" }] },
   ungroup_chapter: { status: "core", editor: ["chapter.ungroup", "chapter.ungroupIds", "chapter inspector: ungroup"], positionals: [{ field: "chapters", label: "CHAPTER", variadic: true }] },
-  reorder_chapter: { status: "new", editor: ["story panel: drag a chapter"], positionals: [{ field: "chapter", label: "CHAPTER" }] },
-  move_range: { status: "new", editor: ["(model: moveRange, what scene/chapter drags do)"], positionals: [{ field: "start", label: "START" }, { field: "end", label: "END" }] },
+  reorder_chapter: { status: "core", editor: ["story panel: drag a chapter"], positionals: [{ field: "chapter", label: "CHAPTER" }] },
+  move_range: { status: "core", editor: ["(model: moveRange, what scene/chapter drags do)"], positionals: [{ field: "start", label: "START" }, { field: "end", label: "END" }] },
   add_marker: { status: "core", editor: ["marker.add"], positionals: [{ field: "at", label: "TIME" }] },
   set_marker: { status: "core", editor: ["marker inspector: name, time, color", "marker drag", "marker nudge", "marker.setName"], positionals: [{ field: "marker", label: "MARKER" }] },
   delete_markers: { status: "core", editor: ["marker inspector: remove", "edit.delete on markers"], positionals: [{ field: "markers", label: "MARKER", variadic: true }] },

@@ -101,8 +101,6 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const serve: Command = {
   name: "serve",
-  summary: "Run the whole editor locally (native PostgreSQL, your data folder)",
-  usage: "ocl serve [--port 8790] [--database-url URL] [--user EMAIL] [--lan] [--data-dir DIR] [--no-open] [--check]",
   details: [
     `Database: ${DEFAULT_DATABASE_URL} unless --database-url (or ORB_CUT_LITE_DATABASE_URL); created on first`,
     "run. Never Docker: install PostgreSQL natively (macOS: brew install postgresql@17 && brew services start postgresql@17).",
@@ -112,15 +110,6 @@ export const serve: Command = {
     "The agent works when LLM_GATEWAY_URL + LLM_API_KEY (or ANTHROPIC_API_KEY) are set in the environment.",
     "--check only checks this machine (exit 1 when something required is missing; PostgreSQL is reported).",
   ].join("\n"),
-  options: {
-    port: { type: "string", short: "p", arg: "<port>", help: `port (default ${DEFAULT_PORT})` },
-    "database-url": { type: "string", arg: "<url>", help: `PostgreSQL URL (default ${DEFAULT_DATABASE_URL})` },
-    user: { type: "string", arg: "<email>", help: "who you are in the editor (default: git config user.email)" },
-    lan: { type: "boolean", help: "listen on the local network; guests join with ?as=their@email" },
-    "data-dir": { type: "string", arg: "<dir>", help: "where media and scratch files go" },
-    "no-open": { type: "boolean", help: "don't open the browser" },
-    check: { type: "boolean", help: "check this machine and exit" },
-  },
   async run(ctx, args) {
     const env = ctx.env;
     const port = Number(str(args, "port") ?? env.ORB_CUT_LITE_PORT ?? DEFAULT_PORT);

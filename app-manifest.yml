@@ -30,7 +30,7 @@ mcp:
   path: /mcp
   port: 8000
   visibility: internal
-  description: "Orb Cut Lite: list cuts, read a cut's timeline, and edit it (add, trim, move, split clips, titles, transitions, scenes) as yourself, live with everyone else in the cut"
+  description: "Orb Cut Lite: list, read and edit cuts as yourself, live with everyone else in the cut (clips, titles, transitions, scenes, undo); upload, import and download media through signed URLs; render and download exports; versions, sharing and storyboards"
 
 auth:
   enabled: true
@@ -40,10 +40,14 @@ auth:
   # (`curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh` has no session) and the
   # PWA files (browsers fetch the web app manifest and its icons without cookies). None of them
   # carries data, and the app answers all of them anonymously.
+  # /transfer/* are signed, expiring, single-object URLs (`curl -T` uploads and downloads with no
+  # session): the app checks the signature and the signer's current role on every request
+  # (server/transfer.ts); a bad or expired token gets 403, never data.
   allow_paths_unauthenticated:
     - /api/openapi.json
     - /install.sh
     - /pwa/*
+    - /transfer/*
 api:
   openapi_path: /api/openapi.json
   gateway: contributors

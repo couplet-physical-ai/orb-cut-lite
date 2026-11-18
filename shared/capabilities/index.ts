@@ -31,7 +31,9 @@ export { STORYBOARD_LIMITS } from "./look";
  * Bumped whenever a tool or a field is added, renamed or removed (whoami reports it; the CLI warns
  * when the server's is newer than the one it was built with: use `ocl call` for the new tools).
  */
-export const REGISTRY_VERSION = 1;
+// 1: the phase-1 registry (fe8683d, never served); 2: the first one served (v0.2): + cut_undo
+// `change`, `media_frame` times as --at in the CLI, per-tool `errors`.
+export const REGISTRY_VERSION = 2;
 
 /** every capability, in documentation order */
 export const CAPABILITIES = [
@@ -122,7 +124,7 @@ export function cliShapes(c: CapabilityDef): CliShape[] {
 export const MCP_INSTRUCTIONS = [
   "Orb Cut Lite is Exowatt's collaborative, frame-accurate video editor. A cut is a timeline (tracks of clips at an integer fps) that people and agents edit live together; everything you do shows up live for everyone in it, under your name.",
   "Start: cut_list (or cut_create), then cut_get to read the timeline (ids, frames, \"0:02;15\" times) and media_list for the bin. SEE the cut with cut_frame (one frame) or cut_storyboard (a labelled grid of frames).",
-  "Add media: media_upload (signed PUT URL), media_import (an https URL, or small base64 data); then media_get with wait_seconds until ready.",
+  "Add media: media_upload gives a signed URL: PUT the file's bytes to it with exactly the returned headers and NO Authorization header (or run the returned curl); media_import takes a public https URL or small base64 data. Then media_get with wait_seconds until ready.",
   "Edit with cut_edit: atomic batches of ops (add_clip, title, trim, move, split, delete, set_clip, duplicate, transition, tracks, scenes, chapters, markers, set_sequence). Refs are ids, exact names or \"V1@2s\"; times are frames or strings (\"2s\", \"0:02;15\", \"clip:Intro:end\"). dry_run checks a batch; cut_undo reverts a batch by its batch_id.",
   "Export with render_create (wait_seconds) and render_download (a signed URL). Share with share_set. Hand a whole task to the cut's own agent with agent_ask.",
   "Errors carry a code, a hint and details (valid values, nearest matches): read them and retry with the fix.",

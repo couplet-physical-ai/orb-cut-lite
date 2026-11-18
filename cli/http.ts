@@ -1,41 +1,96 @@
 /**
- * HTTP for the CLI: JSON calls (fetch), streamed uploads (node:http, real backpressure and a
- * content-length), streamed downloads to a temp file renamed into place. Errors become `CliError`s
- * with a next step: not signed in, the SSO edge answering instead of the app, off the network, …
+ * HTTP for the CLI: JSON calls (fetch) with the CLI's headers (`x-ocl-client: ocl/<version>`, the
+ * caller's auth), and the error model every command shares. A failure is a `CliError`: a message
+ * fit for the terminal plus the registry's error body (code, hint, details), so `--json` prints
+ * `{"error": {…}}` and the exit code follows the code (shared/capabilities/errors.ts). Network
+ * failures and the SSO edge answering instead of the app come with a next step.
  */
-import { createReadStream, createWriteStream } from "node:fs";
-import { rename, rm } from "node:fs/promises";
-import { request as httpRequest, type IncomingMessage } from "node:http";
-import { request as httpsRequest } from "node:https";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { ERROR_CODES, EXIT_CODES, REST_CODE_MAP, codeForStatus, exitCodeFor, type ErrorCode } from "../shared/capabilities/errors";
+import type { CapabilityErrorBody } from "../shared/capabilities/types";
 import { isLoopback } from "./config";
+import { VERSION } from "./version";
 
-/** an error with a message fit for the terminal; `exit` is the process exit code */
+/** `x-ocl-client`: the server records `via: cli` for requests that carry it */
+export const CLIENT_HEADER = { "x-ocl-client": `ocl/${VERSION}` } as const;
+
+export interface CliErrorOptions {
+  code?: ErrorCode;
+  /** the process exit code (default: from the code) */
+  exit?: number;
+  hint?: string;
+  details?: Record<string, unknown>;
+  status?: number;
+  retry_after?: number;
+}
+
+const CODE_FOR_EXIT: Record<number, ErrorCode> = { 1: "internal", 2: "invalid_input", 3: "not_found", 4: "unauthenticated", 5: "conflict", 6: "too_large", 7: "unavailable" };
+
+/** an error with a message fit for the terminal; `exit` is the process exit code, `code` the registry's error code */
 export class CliError extends Error {
-  constructor(
-    message: string,
-    readonly exit = 1,
-  ) {
+  readonly code: ErrorCode;
+  readonly exit: number;
+  readonly hint?: string;
+  readonly details?: Record<string, unknown>;
+  readonly status: number;
+  readonly retryAfter?: number;
+
+  constructor(message: string, opts: CliErrorOptions | number = {}) {
     super(message);
+    const o: CliErrorOptions = typeof opts === "number" ? { exit: opts, code: CODE_FOR_EXIT[opts] } : opts;
+    this.code = o.code ?? (o.exit !== undefined ? (CODE_FOR_EXIT[o.exit] ?? "internal") : "internal");
+    this.exit = o.exit ?? exitCodeFor(this.code);
+    this.hint = o.hint;
+    this.details = o.details;
+    this.status = o.status ?? (ERROR_CODES[this.code]?.status ?? 500);
+    this.retryAfter = o.retry_after;
+  }
+
+  /** the registry's error body (`--json` prints `{"error": body}`) */
+  body(): CapabilityErrorBody {
+    return {
+      code: this.code,
+      message: this.message,
+      status: this.status,
+      ...(this.hint ? { hint: this.hint } : {}),
+      ...(this.details ? { details: this.details } : {}),
+      ...(this.retryAfter !== undefined ? { retry_after: this.retryAfter } : {}),
+    };
+  }
+
+  /** from a server's `{error: {...}}` (MCP structuredContent, transfer answers) */
+  static fromBody(b: Partial<CapabilityErrorBody> & { message?: string }, fallback = "The server refused the request."): CliError {
+    const raw = typeof b.code === "string" ? b.code : "internal";
+    const code = (raw in ERROR_CODES ? raw : (REST_CODE_MAP[raw] ?? (typeof b.status === "number" ? codeForStatus(b.status) : "internal"))) as ErrorCode;
+    return new CliError(typeof b.message === "string" && b.message ? b.message : fallback, {
+      code,
+      exit: exitCodeFor(code),
+      ...(typeof b.hint === "string" && b.hint ? { hint: b.hint } : {}),
+      ...(b.details && typeof b.details === "object" ? { details: b.details as Record<string, unknown> } : {}),
+      ...(typeof b.status === "number" ? { status: b.status } : {}),
+      ...(typeof b.retry_after === "number" ? { retry_after: b.retry_after } : {}),
+    });
   }
 }
 
+/** the command line is wrong (exit 2) */
 export class UsageError extends CliError {
-  constructor(message: string) {
-    super(message, 2);
+  constructor(message: string, hint?: string, details?: Record<string, unknown>) {
+    super(message, { code: "invalid_input", exit: EXIT_CODES.usage, ...(hint ? { hint } : {}), ...(details ? { details } : {}) });
   }
 }
 
+/** an HTTP error answer from the app's REST/MCP endpoints */
 export class ApiError extends CliError {
   constructor(
-    readonly status: number,
+    readonly httpStatus: number,
     readonly detail: string,
-    readonly code: string | null,
-    readonly body: unknown,
+    readonly restCode: string | null,
+    readonly responseBody: unknown,
     message = detail,
+    opts: CliErrorOptions = {},
   ) {
-    super(message);
+    const code = (restCode && restCode in ERROR_CODES ? restCode : restCode && REST_CODE_MAP[restCode] ? REST_CODE_MAP[restCode] : codeForStatus(httpStatus)) as ErrorCode;
+    super(message, { code, status: httpStatus || undefined, ...opts });
   }
 }
 
@@ -49,6 +104,9 @@ export interface RequestOptions {
 type FetchLike = typeof fetch;
 
 export class Api {
+  /** called with every response's headers (the registry version notice reads them) */
+  onResponse?: (headers: Headers) => void;
+
   constructor(
     readonly base: string,
     private readonly auth: Record<string, string>,
@@ -65,8 +123,9 @@ export class Api {
     return u.toString();
   }
 
+  /** every request's headers: the client marker and the caller's auth */
   headers(extra: Record<string, string> = {}): Record<string, string> {
-    return { "user-agent": "orb-cut-lite-cli", ...this.auth, ...extra };
+    return { "user-agent": `orb-cut-lite-cli/${VERSION}`, ...CLIENT_HEADER, ...this.auth, ...extra };
   }
 
   /** a raw response (2xx only; anything else throws an ApiError) */
@@ -85,9 +144,10 @@ export class Api {
       if ((err as Error).name === "AbortError") throw err;
       throw networkError(this.base, err);
     }
+    this.onResponse?.(res.headers);
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location") ?? "";
-      throw new ApiError(res.status, "redirect", "sso", null, ssoMessage(this.base, this.signedIn, loc));
+      throw ssoError(this.base, this.signedIn, loc, res.status);
     }
     if (!res.ok) throw await apiError(this.base, res, this.signedIn);
     return res;
@@ -100,13 +160,13 @@ export class Api {
     const text = await res.text();
     const type = res.headers.get("content-type") ?? "";
     if (!type.includes("json")) {
-      if (/^\s*</.test(text)) throw new CliError(ssoMessage(this.base, this.signedIn, ""));
-      throw new CliError(`Unexpected answer from ${this.base}${path} (${type || "no content type"}).`);
+      if (/^\s*</.test(text)) throw ssoError(this.base, this.signedIn, "", res.status);
+      throw new CliError(`Unexpected answer from ${this.base}${path} (${type || "no content type"}).`, { code: "internal" });
     }
     try {
       return JSON.parse(text) as T;
     } catch {
-      throw new CliError(`The server sent invalid JSON for ${method} ${path}.`);
+      throw new CliError(`The server sent invalid JSON for ${method} ${path}.`, { code: "internal" });
     }
   }
 
@@ -117,79 +177,11 @@ export class Api {
   post<T>(path: string, body?: unknown): Promise<T> {
     return this.json<T>("POST", path, { body: body ?? {} });
   }
-
-  /**
-   * PUT a file's bytes, streamed (never buffered) with a content-length. `onProgress(sent)` is
-   * called as chunks leave. Resolves with the JSON answer.
-   */
-  async putFile<T>(path: string, file: string, size: number, contentType: string, onProgress?: (sent: number) => void): Promise<T> {
-    const url = new URL(this.url(path));
-    const send = url.protocol === "https:" ? httpsRequest : httpRequest;
-    const headers = this.headers({ "content-type": contentType, "content-length": String(size), accept: "application/json" });
-    return new Promise<T>((resolve, reject) => {
-      const req = send(url, { method: "PUT", headers }, (res: IncomingMessage) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("error", reject);
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          const status = res.statusCode ?? 0;
-          if (status >= 300 && status < 400) return reject(new ApiError(status, "redirect", "sso", null, ssoMessage(this.base, this.signedIn, String(res.headers.location ?? ""))));
-          let body: unknown = null;
-          try {
-            body = text ? JSON.parse(text) : null;
-          } catch {}
-          if (status < 200 || status >= 300) return reject(errorFromBody(this.base, status, body, this.signedIn));
-          resolve(body as T);
-        });
-      });
-      req.on("error", (err) => reject(networkError(this.base, err)));
-      let sent = 0;
-      const count = new Transform({
-        transform(chunk: Buffer, _enc, cb) {
-          sent += chunk.length;
-          onProgress?.(sent);
-          cb(null, chunk);
-        },
-      });
-      pipeline(createReadStream(file), count, req).catch((err: Error) => {
-        req.destroy();
-        reject(err instanceof CliError ? err : new CliError(`Upload of ${file} failed: ${err.message}`));
-      });
-    });
-  }
-
-  /**
-   * GET binary content into `dest` (streamed through `dest.part`, renamed when complete).
-   * Returns the bytes written.
-   */
-  async download(path: string, dest: string, onProgress?: (done: number, total: number) => void, query?: RequestOptions["query"]): Promise<number> {
-    const res = await this.fetch("GET", path, { query });
-    if (!res.body) throw new CliError(`Empty answer for ${path}.`);
-    const total = Number(res.headers.get("content-length") ?? 0) || 0;
-    let done = 0;
-    const count = new Transform({
-      transform(chunk: Buffer, _enc, cb) {
-        done += chunk.length;
-        onProgress?.(done, total);
-        cb(null, chunk);
-      },
-    });
-    const part = `${dest}.part`;
-    try {
-      await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream<Uint8Array>), count, createWriteStream(part));
-      await rename(part, dest);
-    } catch (err) {
-      await rm(part, { force: true });
-      throw err instanceof CliError ? err : new CliError(`Download to ${dest} failed: ${(err as Error).message}`);
-    }
-    return done;
-  }
 }
 
 // ---------------------------------------------------------------- errors
 
-function hostOf(base: string): string {
+export function hostOf(base: string): string {
   try {
     return new URL(base).host;
   } catch {
@@ -197,47 +189,65 @@ function hostOf(base: string): string {
   }
 }
 
+/** the server can't be reached: exit 7 (retry later) with what to check */
 export function networkError(base: string, err: unknown): CliError {
   const e = err as { code?: string; cause?: { code?: string; message?: string }; message?: string };
   const code = e?.cause?.code ?? e?.code ?? "";
   const host = hostOf(base);
+  const fail = (message: string, hint?: string) => new CliError(message, { code: "unavailable", exit: EXIT_CODES.retry, status: 0, details: { reason: "network", ...(code ? { error: code } : {}) }, ...(hint ? { hint } : {}) });
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
-    if (/\.exowatt\.com$/i.test(host.replace(/:\d+$/, ""))) return new CliError(`Can't reach ${host}: it is only reachable on the Exowatt network (office or VPN).`);
-    return new CliError(`Can't resolve ${host} (${code}).`);
+    if (/\.exowatt\.com$/i.test(host.replace(/:\d+$/, ""))) return fail(`Can't reach ${host}: it is only reachable on the Exowatt network (office or VPN).`, "Connect to the VPN, or point at another server with --url / OCL_URL.");
+    return fail(`Can't resolve ${host} (${code}).`, "Check the server URL (--url / OCL_URL).");
   }
   if (code === "ECONNREFUSED") {
-    if (isLoopback(base)) return new CliError(`Nothing is listening at ${base}. Start a local editor with \`ocl serve\`, or drop --url to use ${hostOf("https://orb-cut-lite.apps.exowatt.com")}.`);
-    return new CliError(`${host} refused the connection.`);
+    if (isLoopback(base)) return fail(`Nothing is listening at ${base}. Start a local editor with \`ocl serve\`, or drop --url to use ${hostOf("https://orb-cut-lite.apps.exowatt.com")}.`);
+    return fail(`${host} refused the connection.`, "Retry in a minute; check the server URL (--url / OCL_URL).");
   }
-  if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") return new CliError(`Timed out connecting to ${host}.`);
-  if (code.startsWith("ERR_TLS") || code.includes("CERT")) return new CliError(`TLS error talking to ${host} (${code}).`);
-  return new CliError(`Can't reach ${host}: ${e?.cause?.message ?? e?.message ?? String(err)}`);
+  if (code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") return fail(`Timed out connecting to ${host}.`, "Retry; check that you are on the network.");
+  if (code.startsWith("ERR_TLS") || code.includes("CERT")) return fail(`TLS error talking to ${host} (${code}).`);
+  return fail(`Can't reach ${host}: ${e?.cause?.message ?? e?.message ?? String(err)}`);
 }
 
-function ssoMessage(base: string, signedIn: boolean, location: string): string {
+/**
+ * The platform's sign-in page answered instead of the app. Without credentials: not signed in
+ * (exit 4). With a key: the edge did not pass it through (exit 7, like the network: off the
+ * network/VPN, a proxy, or a key the edge refuses).
+ */
+export function ssoError(base: string, signedIn: boolean, location: string, status: number): CliError {
   const sso = /oauth2|accounts\.google|sign_in|login/i.test(location);
-  if (signedIn) return `The Exowatt sign-in page answered instead of Orb Cut Lite: ${hostOf(base)} did not accept your key${sso ? "" : ` (redirect to ${location || "?"})`}. Check it with \`ocl whoami\`, or create a new one with \`ocl login\`.`;
-  return `Not signed in to ${hostOf(base)}: run \`ocl login\` (it asks for a personal key from ${base}/settings/keys).`;
+  if (!signedIn) {
+    return new CliError(`Not signed in to ${hostOf(base)}: the Exowatt sign-in page answered.`, { code: "unauthenticated", exit: EXIT_CODES.denied, status: status || 401, hint: `Run \`ocl login\` (a personal key from ${base}/settings/keys), or set OCL_KEY.`, details: { reason: "sso_edge" } });
+  }
+  return new CliError(`The Exowatt sign-in page answered instead of Orb Cut Lite: ${hostOf(base)} did not let your key through${sso || !location ? "" : ` (redirect to ${location})`}.`, {
+    code: "unavailable",
+    exit: EXIT_CODES.retry,
+    status: status || 401,
+    hint: `Check you are on the Exowatt network (office or VPN); check the key with \`ocl whoami\`, or make a new one at ${base}/settings/keys and run \`ocl login\` (or set OCL_KEY).`,
+    details: { reason: "sso_edge" },
+  });
 }
 
-async function apiError(base: string, res: Response, signedIn: boolean): Promise<ApiError> {
+async function apiError(base: string, res: Response, signedIn: boolean): Promise<CliError> {
   let body: unknown = null;
   const text = await res.text().catch(() => "");
   try {
     body = text ? JSON.parse(text) : null;
   } catch {}
+  if (body === null && /^\s*</.test(text) && (res.status === 401 || res.status === 403)) return ssoError(base, signedIn, "", res.status);
   return errorFromBody(base, res.status, body, signedIn);
 }
 
-function errorFromBody(base: string, status: number, body: unknown, signedIn: boolean): ApiError {
-  const b = (body && typeof body === "object" ? body : {}) as { detail?: unknown; code?: unknown };
+/** an error answer (REST `{detail, code}` or the registry's `{error: {…}}`) as a CliError */
+export function errorFromBody(base: string, status: number, body: unknown, signedIn: boolean): CliError {
+  const b = (body && typeof body === "object" ? body : {}) as { detail?: unknown; code?: unknown; error?: unknown; hint?: unknown };
+  if (b.error && typeof b.error === "object") return CliError.fromBody({ status, ...(b.error as Partial<CapabilityErrorBody>) });
   const detail = typeof b.detail === "string" ? b.detail : `HTTP ${status}`;
   const code = typeof b.code === "string" ? b.code : null;
+  const retry = typeof (b as { retry_after?: unknown }).retry_after === "number" ? ((b as { retry_after: number }).retry_after as number) : undefined;
   if (status === 401) {
-    const msg = signedIn
-      ? `${hostOf(base)} did not accept your credentials (${detail}). If the key was revoked, run \`ocl login\` again.`
-      : `Not signed in to ${hostOf(base)}: run \`ocl login\` (it asks for a personal key from ${base}/settings/keys).`;
-    return new ApiError(status, detail, code, body, msg);
+    const msg = signedIn ? `${hostOf(base)} did not accept your credentials (${detail}).` : `Not signed in to ${hostOf(base)}.`;
+    const hint = signedIn ? "If the key was revoked, make a new one and run `ocl login` again (or set OCL_KEY)." : `Run \`ocl login\` (a personal key from ${base}/settings/keys), or set OCL_KEY.`;
+    return new ApiError(status, detail, code ?? "unauthenticated", body, msg, { hint });
   }
-  return new ApiError(status, detail, code, body, detail);
+  return new ApiError(status, detail, code, body, detail, { ...(typeof b.hint === "string" ? { hint: b.hint } : {}), ...(retry !== undefined ? { retry_after: retry } : {}) });
 }

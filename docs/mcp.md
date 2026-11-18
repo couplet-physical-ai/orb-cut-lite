@@ -5,6 +5,10 @@ connected to it reads and edits cuts as you, with your role on each cut: what yo
 read, what you can edit it can edit. Its edits show up live for everyone in the cut, under your
 name, with "(via MCP)" in the activity feed.
 
+This page is the setup. How to work with the tools, with recipes, is the
+[agent guide](agents.md); every tool's exact input and output is in the
+[MCP tools reference](reference/mcp.md).
+
 ## 1. Make a personal key
 
 Open <https://orb-cut-lite.apps.exowatt.com/settings/keys> (**Keys** in the header of Home).
@@ -55,70 +59,63 @@ claude mcp add --transport http orb-cut-lite https://orb-cut-lite.apps.exowatt.c
 }
 ```
 
-Then ask your agent something like "list my Orb Cut Lite cuts" to check it works.
+Any variable name works; the [agent guide](agents.md#connect) uses `OCL_KEY`, which `ocl` also
+reads. In phi, MCP tools are reached through codemode unless the entry sets `"exposure"` to
+`"deferred"` or `"direct"`.
 
-The server is stateless Streamable HTTP: it answers `POST /mcp` with JSON and has no sessions
-(`GET` answers 405). Request bodies are capped at 9 MB. Calls from a browser page on another site
-are refused (403 `cross_site`); MCP clients send no `Origin` and are not affected.
+Then call the `whoami` tool, or ask your agent "list my Orb Cut Lite cuts", to check it works.
 
-## Tools
+## How the server behaves
 
-| Tool | Needs | What it does |
-| --- | --- | --- |
-| `cut_list` | signed in | the cuts you can open (`scope`: all, mine, shared), newest activity first, with your role; paged (`limit` up to 100, `cursor`) |
-| `cut_get` | viewer | one cut's timeline as text plus ids: tracks, clips with frames and timecode, scenes, chapters, markers, duration, who is in the cut now; optional `from` / `to` |
-| `cut_media` | viewer | the media bin: id, name, kind, length, size, audio, status |
-| `cut_frame` | viewer | one composited timeline frame as a JPEG (what an export shows), `width` 64 to 1280 |
-| `cut_edit` | editor | a batch of edit operations, applied in order and all or nothing; `dry_run` previews; `idempotency_key` makes retries safe |
-| `cut_render` | editor | queue an MP4 export (`preview` or `final`; whole cut, `start`/`end`, or `chapter`) |
-| `cut_render_status` | viewer | a render's status, progress, and download path when ready |
-| `cut_ask_agent` | viewer | ask the cut's own [agent](agent.md) (`sonnet` or `opus`); it edits with your role; `wait_seconds` up to 120 |
+- Stateless Streamable HTTP: it answers `POST /mcp` with JSON and has no sessions (`GET`
+  answers 405). Request bodies are capped at 9 MB. There is no OAuth: the bearer key is the
+  whole sign-in.
+- Calls from a browser page on another site are refused (403 `cross_site`); MCP clients send no
+  `Origin` and are not affected.
+- Tool names are `<resource>_<verb>` (`cut_edit`, `media_upload`, `render_create`). Each tool
+  declares its input schema, its output schema and the MCP annotations (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`), so a client can ask before destructive
+  calls.
+- A result carries one human line of text, the data as `structuredContent`, and images for the
+  tools that look at frames. A failure is a normal result with `isError: true`, a `code`, a
+  `hint` that says what to do next, and `details` (valid values, nearest names); see
+  [Errors, times and refs](reference/errors.md).
+- Writes are audited in the server log: who, which tool, which cut, the outcome, an audit id.
+  The arguments are not logged.
+- Files never travel inside MCP calls: uploads and downloads go through short-lived signed URLs
+  (`media_upload`, `media_download`, `render_download`), except small inline imports.
+- The v0.1 names `cut_media`, `cut_render`, `cut_render_status` and `cut_ask_agent`, and the
+  `cut_id` argument, still work; `tools/list` shows only the current names.
 
-Writes (`cut_edit`, `cut_render`, `cut_ask_agent`) are audited in the server log: who, which
-tool, which cut, the outcome, an audit id. The arguments are not logged.
+## The tools
 
-## Edit operations (`cut_edit`)
-
-Times are integer frames at the cut's fps, or strings: `"2s"`, `"2.5s"`, `"48f"`, or timecode
-`"00:00:02:00"`. A position can also be `"append"` (after the last clip on the target track),
-`"end"` (the end of the sequence); `"playhead"` works only for the in-app agent (MCP calls
-have no playhead). References take ids (`c_…`, `t_v1`, `s_…`,
-`ch_…`, `k_…`) or exact names (`V1`, `Titles`, `A1`). Clips are `[start, end)`: the end frame is
-not part of the clip. A batch holds 1 to 50 operations. On any error nothing is written and the
-errors say what to fix.
-
-| `op` | What it does |
+| Group | Tools |
 | --- | --- |
-| `add_clip` | place a media item (or a `solid` colour) on a track; `start` or `after`, `in` / `out` or `duration`, `mode` overwrite or insert, `fit`, `volume`, `opacity`, `speed`, `name`, `id` |
-| `title` | a text title on an overlay track; `text`, `subtitle`, `align` (center, lower_third, top), `style` (color, bg, size), `start`, `duration` or `end` |
-| `trim` | move a clip edge: `edge` + `to`, or `duration`, `in`, `out`; `ripple` to move later clips |
-| `move` | move clips to `start` or `by` an offset, and/or to another `track`; `magnetic` closes the gap and inserts |
-| `split` | blade at a frame, all clips under it or only `clips` / `tracks` |
-| `delete` | remove clips (the media stays in the bin); `ripple` closes the gaps |
-| `delete_range` | clear `[start, end)`, cutting clips that cross it; `ripple`, `tracks` |
-| `set_clip` | speed, volume, opacity, fit, fades, name, label colour; title text, subtitle, align, style |
-| `transition` | `crossfade` or `dip_black` between two touching clips on one track (default 1 s) |
-| `remove_transition` | remove the transition into a clip |
-| `add_track` | add a `video`, `overlay` or `audio` track |
-| `set_track` | rename, mute, hide or lock a track |
-| `remove_track` | remove an empty track |
-| `add_scene` | mark a scene over `[start, end)` |
-| `set_scene` | rename, recolour, annotate or re-range a scene |
-| `delete_scenes` | delete scene markings (the clips stay) |
-| `scenes_from_clips` | one scene per clip of a track; `replace` clears existing scenes and chapters |
-| `group_chapter` | group consecutive scenes into a chapter |
-| `set_chapter` | rename, recolour or annotate a chapter |
-| `ungroup_chapter` | remove chapters (their scenes stay) |
-| `add_marker` | a marker at a frame |
-| `set_marker` | move or rename a marker |
-| `delete_markers` | delete markers |
-| `set_sequence` | background colour any time; fps, width and height only while the cut has no clips |
+| You and keys | `whoami`, `key_list`, `key_revoke` |
+| Cuts | `cut_list`, `cut_get`, `cut_create`, `cut_update`, `cut_delete` |
+| Editing | `cut_edit` (31 [edit ops](reference/ops.md)), `cut_undo`, `cut_doc_get`, `cut_doc_put` |
+| Seeing | `cut_frame`, `cut_storyboard`, `cut_presence`, `media_frame` |
+| History | `version_list`, `version_get`, `version_save`, `version_restore`, `cut_activity`, `chat_list` |
+| Sharing | `share_get`, `share_set`, `share_remove`, `people_search` |
+| Media | `media_list`, `media_get`, `media_upload`, `media_import`, `media_update`, `media_delete`, `media_download` |
+| Exports | `render_create`, `render_get`, `render_list`, `render_cancel`, `render_download` |
+| The in-app agent | `agent_ask`, `agent_run_list`, `agent_run_get`, `agent_run_cancel`, `agent_run_revert` |
 
-Example: trim a clip to 8 seconds, closing the gap, then put a title over its first 3 seconds.
+Every tool, with its fields, outputs, examples and errors: [MCP tools](reference/mcp.md). The
+same tools from a terminal: [The command line](cli.md).
+
+## Edits in one paragraph
+
+`cut_edit` takes a batch of 1 to 50 ops, applies them in order and all or nothing, checks the
+result with the editor's own rules, and shows it to everyone as one change. Times are frames or
+strings (`"2s"`, `"0:02;15"`, `"clip:Intro:end"`); clips, tracks, scenes and markers are named by
+id, exact name or `"V1@2s"`. `dry_run: true` previews; `idempotency_key` makes a retry safe; the
+answer's `batch_id` is what `cut_undo` reverts. Example: trim a clip to 8 seconds, closing the
+gap, then put a lower third over its first 3 seconds.
 
 ```json
 {
-  "cut_id": "5b0c1f2e-…",
+  "cut": "Launch teaser",
   "ops": [
     { "op": "trim", "clip": "Intro", "duration": "8s", "ripple": true },
     { "op": "title", "text": "Austin HQ", "align": "lower_third", "start": 0, "duration": "3s" }
@@ -127,14 +124,19 @@ Example: trim a clip to 8 seconds, closing the gap, then put a title over its fi
 }
 ```
 
-Run it with `dry_run: true` first to see what it would do, then again without it.
+Run it with `dry_run: true` first to see what it would do, then again without it. All the ops:
+[Edit ops](reference/ops.md).
 
 ## Errors you may see
 
-- "You are a viewer of “Name”; only editors can do that.": ask the owner for edit access.
-- "No cut … that you can open": the id is wrong, or the cut is not shared with you; `cut_list`
+- `forbidden` ("You are a viewer of “Name”; only editors can do that."): ask the owner for edit
+  access.
+- `not_found` for a cut: the id or name is wrong, or the cut is not shared with you; `cut_list`
   lists yours.
-- "Nothing was written. Fix these and try again: …": a `cut_edit` batch failed validation.
-- HTTP 401 from `/mcp`: the key is missing, mistyped or revoked.
-- `cut_ask_agent` failing with "You already have 3 agent requests waiting or running": each person
-  can have three at once (on any cut); wait for one to finish or cancel one.
+- `invalid_edit` ("Nothing was written. Fix these and try again: …"): a `cut_edit` batch failed
+  validation; `details.errors` names the op and the fix.
+- HTTP 401 from `/mcp`, or `unauthenticated`: the key is missing, mistyped or revoked.
+- `too_many_runs` from `agent_ask`: each person can have three agent requests waiting or running
+  at once (on any cut); wait for one to finish or cancel one.
+
+All codes and what to do about them: [Errors, times and refs](reference/errors.md).

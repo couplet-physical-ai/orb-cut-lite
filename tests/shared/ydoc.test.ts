@@ -17,6 +17,7 @@ import {
   readJobs,
   readLog,
   repairCutDoc,
+  sameJson,
   setJob,
   touchesLog,
   touchesTimeline,
@@ -117,6 +118,16 @@ describe("ydoc: round trip", () => {
 });
 
 describe("ydoc: minimal writes", () => {
+  it("a value whose keys come back reordered (Postgres jsonb, a version restore) is not a change", () => {
+    const base = doc([clip({ id: "c_t", start: 0, out: 60, media: null, generator: { kind: "title", text: "Hi", subtitle: "there", align: "lower_third" } })]);
+    const y = fresh(base);
+    expect(sameJson({ kind: "title", text: "Hi", subtitle: "there", align: "lower_third" }, { align: "lower_third", kind: "title", subtitle: "there", text: "Hi" })).toBe(true);
+    expect(sameJson({ a: 1, b: [1, 2] }, { b: [2, 1], a: 1 })).toBe(false);
+    const reordered = JSON.parse(JSON.stringify(normalizeDoc(ydocToCutDoc(y)))) as CutDoc;
+    reordered.clips[0].generator = { align: "lower_third", kind: "title", subtitle: "there", text: "Hi" } as never;
+    expect(applyCutDocToY(y, reordered, "me")).toEqual({ fields: 0, adds: 0, deletes: 0, order: 0 });
+  });
+
   it("moving one clip touches one field of one Y.Map", () => {
     const base = threeClips();
     const y = fresh(base);

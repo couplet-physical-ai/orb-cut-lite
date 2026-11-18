@@ -5,7 +5,7 @@
  */
 import type { CutDoc } from "../../shared/model/types";
 import type { Op } from "../../shared/model/ops";
-import { AGENT_LIMITS, type AgentModel, type AgentRun, type AgentRunStatus } from "../../shared/protocol/agent";
+import { AGENT_LIMITS, type AgentModel, type AgentRun, type AgentRunStatus, type AgentVia } from "../../shared/protocol/agent";
 import { nameFromEmail } from "../../shared/protocol/common";
 import { iso, maybeOne, query } from "../db";
 
@@ -19,7 +19,7 @@ export interface RunRow {
   model: AgentModel;
   status: AgentRunStatus;
   can_edit: boolean;
-  via: "app" | "mcp";
+  via: AgentVia;
   summary: string | null;
   error: string | null;
   edits: number;
@@ -71,7 +71,7 @@ export function toAgentRun(r: Omit<RunRow, "pre_doc" | "post_doc" | "edit_ops" |
   };
 }
 
-export async function insertRun(p: { cutId: string; by: { email: string; name: string; picture: string | null }; prompt: string; model: AgentModel; canEdit: boolean; via: "app" | "mcp" }): Promise<RunRow> {
+export async function insertRun(p: { cutId: string; by: { email: string; name: string; picture: string | null }; prompt: string; model: AgentModel; canEdit: boolean; via: AgentVia }): Promise<RunRow> {
   const row = await maybeOne<RunRow>(
     `insert into agent_runs (cut_id, by_email, by_name, by_picture, prompt, model, can_edit, via)
      values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,

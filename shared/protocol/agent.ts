@@ -62,6 +62,9 @@ export interface CreateAgentRunRequest {
   model?: AgentModel;
 }
 
+/** where a run was asked: the Agent panel, MCP or the `ocl` CLI */
+export type AgentVia = "app" | "mcp" | "cli";
+
 export interface AgentRun {
   id: Uuid;
   cut_id: Uuid;
@@ -81,8 +84,8 @@ export interface AgentRun {
   finished_at: IsoTime | null;
   /** the run had the edit tools (the asker could edit); false = questions only */
   can_edit?: boolean;
-  /** where it was asked: the Agent panel or MCP (`cut_ask_agent`) */
-  via?: "app" | "mcp";
+  /** where it was asked: the Agent panel, MCP (`agent_ask`) or the CLI (`ocl agent ask`) */
+  via?: AgentVia;
   /** tool calls so far */
   steps?: number;
   /** queued runs: how many runs are ahead of this one (0 = next) */

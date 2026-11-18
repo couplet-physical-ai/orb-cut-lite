@@ -120,6 +120,12 @@ export interface CapabilityDef<I extends z.ZodObject = z.ZodObject, O extends z.
   output: O;
   annotations: Annotations;
   role: MinRole;
+  /**
+   * the error codes specific to this tool that its handler can answer (beyond the ones every tool
+   * may: invalid_input, unauthenticated, forbidden, not_found / ambiguous_ref for refs, bad_time
+   * for times, idempotency_mismatch / busy for idempotency keys, internal); the docs list them
+   */
+  errors?: ErrorCode[];
   /** returns image content (MCP `image`; the CLI writes a file) */
   image?: boolean;
   /** older MCP names still accepted on `tools/call` (rewritten before dispatch, not listed) */

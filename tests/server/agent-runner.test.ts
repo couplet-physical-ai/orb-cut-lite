@@ -228,7 +228,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
         return reply([use("edit", { ops: [{ op: "title", text: "Hello", duration: "2s" }, { op: "transition", clip: "c_zzz", kind: "dip_black" }] })]);
       }
       if (turn === 3) {
-        expect(lastToolResult(p)).toMatch(/Nothing was written[\s\S]*op 1 \(transition\): No clip "c_zzz"/);
+        expect(lastToolResult(p)).toMatch(/Nothing was written[\s\S]*op 1 \(transition\): No clip “c_zzz” in this cut\. Did you mean "c_a" or "c_b"\? \(Refer to a clip/);
         return reply([use("edit", { ops: [{ op: "title", text: "Hello", duration: "2s", id: "c_hello" }, { op: "transition", after: "c_a", kind: "dip_black", duration: "1s" }] })]);
       }
       expect(lastToolResult(p)).toContain("Added title “Hello” at 0:00 for 2 s");
@@ -265,7 +265,7 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     expect(tools.map((m: ChatMessage) => [m.tool, m.status, m.text])).toEqual([
       ["get_timeline", "done", "Read the timeline"],
       ["look_at_timeline", "done", "Looked at 0:00, 0:03"],
-      ["edit", "error", expect.stringMatching(/^Edit not applied: No clip "c_zzz"/)],
+      ["edit", "error", expect.stringMatching(/^Edit not applied: No clip “c_zzz”/)],
       ["edit", "done", "Added title “Hello” at 0:00 for 2 s and added a 1 s dip to black between “Intro” and “Broll”"],
     ]);
 
@@ -467,5 +467,53 @@ describe.skipIf(!DB)("agent runs (Postgres + /collab, fake model)", () => {
     expect((await api(`/api/agent/runs/00000000-0000-4000-8000-000000000000/cancel`, { method: "POST", as: alice })).status).toBe(404);
     expect((await api(`/api/cuts/${cutId}/agent/runs`, { method: "POST", body: JSON.stringify({ prompt: "hi" }), headers: { "content-type": "application/json" } })).status).toBe(401);
   });
-});
 
+  it("edits with the asker's live selection and playhead; revert dry-runs, names what it keeps, and says what it changed; via cli", async () => {
+    const cutId = await newCut("Selection and revert");
+    const w = await watch(cutId, bob); // bob: playhead 30, c_b selected
+    const fake = new FakeLlm(async (p, turn) => {
+      if (turn === 0) {
+        const opening = p.messages[0].content as string;
+        expect(opening).toMatch(/playhead is at frame 30 \(0:01\); selected: c_b/);
+        // "playhead" with nothing under it on the sequence start is fine; "@selection" is bob's c_b
+        return reply([use("edit", { ops: [{ op: "set_clip", clips: ["@selection"], volume: 0.3 }, { op: "add_marker", at: "playhead", name: "Here" }, { op: "trim", clip: "V1@0:01", edge: "end", by: "-0:01" }] })]);
+      }
+      expect(lastToolResult(p)).toMatch(/^Done/);
+      return reply([use("finish", { summary: "Turned the selection down, marked the playhead, shortened Intro." })]);
+    });
+    llmMod.setAgentLlmForTests(fake);
+    const run0 = await runner.startRun({ cutId, caller: { email: bob, name: "Bob", picture: null }, role: "editor", prompt: "turn the selected clip down and mark where I am", model: "sonnet", via: "cli" });
+    expect(run0.via).toBe("cli");
+    const run = await finished(run0.id, cutId);
+    expect(run).toMatchObject({ status: "done", edits: 1, via: "cli" });
+    expect(readChat(w.doc).find((m) => m.run_id === run0.id && m.role === "user")).toMatchObject({ data: { via: "cli" } });
+    let live = normalizeDoc(ydocToCutDoc(w.doc));
+    expect(clipById(live, "c_b")!.volume).toBe(0.3);
+    expect(live.markers).toEqual([expect.objectContaining({ name: "Here", frame: 30 })]);
+    expect(clipById(live, "c_a")!.out).toBe(60);
+
+    // a dry run computes the revert on the live doc, writes and claims nothing
+    const who = { email: alice, name: "Alice" };
+    const dry = await runner.revertRun(run0.id, who, { dryRun: true });
+    expect(dry).toMatchObject({ reverted_at: null, can_revert: true, kept: 0, kept_fields: [] });
+    expect(dry.change).toMatch(/\S/);
+    expect(normalizeDoc(ydocToCutDoc(w.doc))).toEqual(live);
+
+    // bob turns c_b down further: the revert leaves that, and says so
+    w.doc.transact(() => {
+      applyCutDocToY(w.doc, { ...live, clips: live.clips.map((c) => (c.id === "c_b" ? { ...c, volume: 0.1 } : c)) });
+      appendLog(w.doc, { by: bob, name: "Bob", summary: "changed a clip", kind: "human" });
+    }, "local");
+    await until(async () => (await import("../../server/collab")).readCutDoc(cutId).then((d) => d.clips.find((c) => c.id === "c_b")?.volume === 0.1), "bob's edit on the server");
+    const dry2 = await runner.revertRun(run0.id, who, { dryRun: true });
+    expect(dry2.kept_fields).toEqual(["clip c_b volume"]);
+    const done = await runner.revertRun(run0.id, who);
+    expect(done).toMatchObject({ reverted_by: alice, can_revert: false, kept: 1, kept_fields: ["clip c_b volume"] });
+    expect(done.change).toBe(dry2.change);
+    await until(() => normalizeDoc(ydocToCutDoc(w.doc)).markers.length === 0, "the revert to reach the watcher");
+    live = normalizeDoc(ydocToCutDoc(w.doc));
+    expect(clipById(live, "c_b")!.volume).toBe(0.1);
+    expect(clipById(live, "c_a")!.out).toBe(90);
+    await expect(runner.revertRun(run0.id, who, { dryRun: true })).rejects.toMatchObject({ status: 409 });
+  });
+});

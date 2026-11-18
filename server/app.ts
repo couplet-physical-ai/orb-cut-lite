@@ -1,5 +1,5 @@
 /**
- * The Hono app: /api/* (route modules), /mcp, /preview, the SPA. Built by `createApp()` so tests
+ * The Hono app: /api/* (route modules), /mcp, /transfer/* (signed transfer URLs, server/transfer.ts), /preview, the SPA. Built by `createApp()` so tests
  * can drive it with `app.request(...)` without a socket; server/index.ts serves it and wires the
  * /collab WebSocket upgrade.
  *
@@ -32,6 +32,7 @@ import { registerKeyRoutes } from "./routes/keys";
 import { registerMediaRoutes } from "./routes/media";
 import { registerRenderRoutes } from "./routes/renders";
 import { previewCard, serveSpa } from "./static";
+import { registerTransferRoutes } from "./transfer";
 
 const started = Date.now();
 
@@ -62,7 +63,8 @@ export function createApp(): Hono<AppEnv> {
   app.use("*", async (c, next) => {
     await next();
     c.res.headers.set("x-content-type-options", "nosniff");
-    c.res.headers.set("referrer-policy", "same-origin");
+    // a route may be stricter (signed /transfer URLs: no-referrer)
+    if (!c.res.headers.has("referrer-policy")) c.res.headers.set("referrer-policy", "same-origin");
     if (c.req.path !== "/preview" && !c.res.headers.has("x-frame-options")) c.res.headers.set("x-frame-options", "DENY");
   });
 
@@ -105,6 +107,8 @@ export function createApp(): Hono<AppEnv> {
   registerAgentRoutes(app);
   registerKeyRoutes(app);
   registerMcp(app);
+  // signed transfer URLs: outside /api (token-only, no session, no body cap), before the SPA
+  registerTransferRoutes(app);
 
   app.all("/api/*", (c) => c.json({ detail: `No such endpoint: ${c.req.method} ${c.req.path}`, code: "no_route" }, 404));
   app.on(["GET", "HEAD"], "*", (c) => serveSpa(c));

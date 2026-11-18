@@ -7,9 +7,13 @@
  *     "servers": { "<origin>": { "key": "ocl_…", "email": "…", "saved_at": "…" },
  *                  "http://127.0.0.1:8790": { "dev_user": "you@exowatt.com" } } }
  *
- * Which server: `--url` > `ORB_CUT_LITE_URL` > config `url` > the hosted app.
- * Which identity for it: `--as` > `ORB_CUT_LITE_KEY` > the saved key > `ORB_CUT_LITE_AS` > the saved
- * `dev_user` (a local `ocl serve`; dev servers honour `x-dev-user`) > nobody.
+ *     "cuts": { "<origin>": "<cut id>" } }      // `ocl use CUT`: the current cut per server
+ *
+ * Which server: `--url` > `OCL_URL` > `ORB_CUT_LITE_URL` > config `url` > the hosted app.
+ * Which identity for it: `--as` > `OCL_KEY` > `ORB_CUT_LITE_KEY` > the saved key > `OCL_AS` >
+ * `ORB_CUT_LITE_AS` > the saved `dev_user` (a local `ocl serve`; dev servers honour `x-dev-user`)
+ * > nobody. Keys are never accepted as flags (argv shows in `ps`).
+ * Which cut, when a command needs one and none is given: `OCL_CUT` > the `ocl use` cut.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,11 +29,15 @@ export interface ServerEntry {
   saved_at?: string;
   /** a local dev server: act as this person (`x-dev-user`) */
   dev_user?: string;
+  /** the server's capability registry version, last seen (whoami, tools) */
+  registry_version?: number;
 }
 
 export interface ConfigData {
   url?: string;
   servers?: Record<string, ServerEntry>;
+  /** `ocl use`: the current cut (id) per server origin */
+  cuts?: Record<string, string>;
 }
 
 export function configDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -56,7 +64,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigData {
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const d = raw as ConfigData;
-  return { url: typeof d.url === "string" ? d.url : undefined, servers: d.servers && typeof d.servers === "object" ? d.servers : {} };
+  return {
+    url: typeof d.url === "string" ? d.url : undefined,
+    servers: d.servers && typeof d.servers === "object" ? d.servers : {},
+    ...(d.cuts && typeof d.cuts === "object" && !Array.isArray(d.cuts) ? { cuts: d.cuts } : {}),
+  };
 }
 
 /** write atomically (temp file + rename), 0600, directory 0700 */
@@ -101,22 +113,37 @@ export function isLoopback(url: string): boolean {
 }
 
 export function resolveServerUrl(flag: string | undefined, env: NodeJS.ProcessEnv, cfg: ConfigData): string {
-  return normalizeUrl(flag || env.ORB_CUT_LITE_URL?.trim() || cfg.url || DEFAULT_URL);
+  return normalizeUrl(flag || env.OCL_URL?.trim() || env.ORB_CUT_LITE_URL?.trim() || cfg.url || DEFAULT_URL);
 }
 
+/** the environment variables that hold a key, in the order they win */
+export const KEY_ENVS = ["OCL_KEY", "ORB_CUT_LITE_KEY"] as const;
+export const AS_ENVS = ["OCL_AS", "ORB_CUT_LITE_AS"] as const;
+
 export type Identity =
-  | { kind: "key"; key: string; source: "env" | "config" }
-  | { kind: "dev"; email: string; source: "flag" | "env" | "config" }
+  | { kind: "key"; key: string; source: "env" | "config"; env?: string }
+  | { kind: "dev"; email: string; source: "flag" | "env" | "config"; env?: string }
   | { kind: "none" };
+
+/** the key in the environment (OCL_KEY, else ORB_CUT_LITE_KEY), and which variable held it */
+export function envKey(env: NodeJS.ProcessEnv): { key: string; env: string } | null {
+  for (const name of KEY_ENVS) {
+    const v = env[name]?.trim();
+    if (v) return { key: v, env: name };
+  }
+  return null;
+}
 
 export function resolveIdentity(url: string, asFlag: string | undefined, env: NodeJS.ProcessEnv, cfg: ConfigData): Identity {
   if (asFlag?.trim()) return { kind: "dev", email: asFlag.trim().toLowerCase(), source: "flag" };
-  const envKey = env.ORB_CUT_LITE_KEY?.trim();
-  if (envKey) return { kind: "key", key: envKey, source: "env" };
+  const ek = envKey(env);
+  if (ek) return { kind: "key", key: ek.key, source: "env", env: ek.env };
   const entry = cfg.servers?.[url];
   if (entry?.key && looksLikeApiKey(entry.key)) return { kind: "key", key: entry.key, source: "config" };
-  const envAs = env.ORB_CUT_LITE_AS?.trim();
-  if (envAs) return { kind: "dev", email: envAs.toLowerCase(), source: "env" };
+  for (const name of AS_ENVS) {
+    const v = env[name]?.trim();
+    if (v) return { kind: "dev", email: v.toLowerCase(), source: "env", env: name };
+  }
   if (entry?.dev_user) return { kind: "dev", email: entry.dev_user, source: "config" };
   return { kind: "none" };
 }

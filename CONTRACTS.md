@@ -15,7 +15,7 @@ Each area owns its files and talks to the others only through the contracts in t
 | core | `server/{index,app,auth,config,db,http,access,storage,static,migrate,openapi,services,workdir}.ts`, `server/routes/stubs.ts`, `shared/protocol/{index,common}.ts`, `scripts/**` | `0001_init.sql`: `users`, `cuts`, `cut_members`, `ydocs` |
 | collab | `server/collab.ts`, `server/routes/cuts.ts`, `shared/ydoc.ts`, `shared/protocol/{cuts,collab,awareness}.ts` | `0002_versions.sql`: `cut_versions` |
 | media and render | `server/routes/{media,renders}.ts`, `server/media/**`, `server/render/**`, `shared/protocol/{media,renders}.ts` | `0003_media.sql`: `media`, `renders` |
-| agent and MCP | `server/routes/{agent,keys}.ts`, `server/agent/**`, `server/mcp.ts`, `shared/protocol/{agent,keys}.ts` | `0004_agent.sql`: `agent_runs`, `api_keys` |
+| agent and MCP | `server/routes/{agent,keys}.ts`, `server/agent/**`, `server/mcp.ts`, `server/capabilities/**`, `server/transfer.ts`, `server/media/{import,ssrf}.ts`, `server/render/storyboard.ts`, `shared/protocol/{agent,keys}.ts`, `shared/capabilities/**` (the registry; `cli.ts` / `status-cli.ts` are the CLI's) | `0004_agent.sql`: `agent_runs`, `api_keys`; `0006_agent_surface.sql`: `edit_batches`, `idempotency_keys`, `app_secrets` |
 | web | `web/**` (shell, routes, `web/editor/**`, `web/lib/**`, the vendored bay `web/cut/**`) | none |
 | renderer | `renderer/**` (vendored Python, `renderer/VENDORED.md`) | none |
 | model | `shared/model/**` (vendored, pure TS; change only to re-sync from orb) | none |
@@ -36,6 +36,7 @@ registerRenderRoutes(app); // server/routes/renders.ts (render worker)
 registerAgentRoutes(app);  // server/routes/agent.ts (recovers agent runs once per process)
 registerKeyRoutes(app);    // server/routes/keys.ts (installs the ocl_ key resolver)
 registerMcp(app);          // server/mcp.ts (/mcp)
+registerTransferRoutes(app); // server/transfer.ts (/transfer/*: signed URLs, no session auth)
 ```
 
 Then `/api/*` without a route answers 404 `{code: "no_route"}` and every other GET/HEAD serves the
@@ -59,7 +60,8 @@ Middleware, in order, on `/api/*`, `/mcp` and `/mcp/*`:
 JSON bodies: `readJson` (and the cuts module's bounded reader) refuse anything but
 `content-type: application/json` (or `+json`) with 415 `{code: "unsupported_media_type"}`; a
 new route that reads JSON must go through `readJson` (or call `requireJsonBody(c)` first).
-Public: `/api/health`, `/api/openapi.json`, `/preview`, `GET /install.sh`, `/pwa/*`. Errors:
+Public: `/api/health`, `/api/openapi.json`, `/preview`, `GET /install.sh`, `/pwa/*`, and `/transfer/*`
+(the token in the path is the credential: see "The agent surface" below). Errors:
 `throw apiError(status, detail, extra)`; any other exception becomes 500 `{detail, code:
 "internal"}`.
 
@@ -210,8 +212,10 @@ AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, 
   throws 404 `{code: "not_found"}` for a cut that does not exist (no `cuts` row and no stored
   state). It does not check archiving or roles: the caller checks access first.
 - Agents write with `origin = { by: AGENT_PERSON.email, name: AGENT_PERSON.name, kind: "agent",
-  on_behalf_of: asker, run_id }`; MCP `cut_edit` writes as the person (`kind: "human"`, summary
-  suffixed " (via MCP)").
+  on_behalf_of: asker, run_id }`; MCP and CLI writes (`cut_edit`, `cut_doc_put`, `cut_undo`,
+  `version_restore`, `media_delete` force) are the person's (`kind: "human"`, summary suffixed
+  " (via MCP)" / " (via CLI)"). `writeCutDoc` also returns `before` (the live doc it replaced, read
+  in the same transaction) so the capability layer records the exact ops of the write.
 - Live access: each incoming message re-checks the role (cached `accessTtlMs`); a demoted
   connection turns read-only (the server re-sends `authenticated` with scope `readonly`); a person
   without access gets `permission-denied` and the socket closes.
@@ -351,10 +355,70 @@ e.g. `media/<cutId>/<mid>/original`, `renders/<cutId>/<rid>.mp4`. Stream everyth
 **`server/config.ts`**: `config` (port, databaseUrl, s3, storageDir, auth, llm, python,
 rendererDir, webDir, migrationsDir, workDir, collab), `ROOT`, `storageKind()`.
 
-**`server/mcp.ts`**: stateless Streamable HTTP at `/mcp` (POST only), one server per request,
-tools `cut_list`, `cut_get`, `cut_media`, `cut_frame`, `cut_edit`, `cut_render`,
-`cut_render_status`, `cut_ask_agent`; every tool checks the caller's role; writes are audited as
-one JSON log line; `EXOWATT_APP_HOSTNAMES` guards the Host header.
+## The agent surface (`shared/capabilities/**`, `server/capabilities/**`, `server/mcp.ts`)
+
+Design: `~/exowatt/reports/2026-11-17-orb-cut-lite/agent-surface/CONTRACT.md`. Everything a person
+can do in the app is ONE registry entry in `shared/capabilities/<group>.ts` (`capability({name,
+input, output, annotations, role, errors, cli, examples})`, 43 of them, `CAPABILITIES` in
+`index.ts`); the MCP tools, the `ocl` commands and `docs/reference/*` are generated from it.
+`tests/capabilities/parity.test.ts` maps every editor action, REST route and op to it, so a new
+editor command / route / op without a capability fails the suite. `REGISTRY_VERSION` bumps when a
+tool or field is added, renamed or removed (`whoami` reports it; the CLI warns when it is older).
+
+- **One call** = `server/capabilities/dispatch.ts` `callCapability(name, args, ctx)`: v0.1 names
+  and args rewritten (`LEGACY_TOOL_NAMES`, `LEGACY_ARGS`) -> strict input (`invalid_input` with
+  paths, valid values and the nearest field names) -> refs resolved (`server/capabilities/resolve.ts`
+  for cut / media / render / run: id, unique prefix, URL, exact name; a thing you cannot open is
+  `not_found`, never `forbidden`) -> role (`forbidden` with `{role, need}`; `sso` tools refuse
+  personal keys) -> idempotency -> the handler (`server/capabilities/handlers/<group>.ts`) -> one
+  JSON audit line per write (`{audit: "capability", tool, via, caller, auth, cut, outcome,
+  audit_id, batch_id?}`; never the arguments, a token or a transfer URL). Failures are
+  `CapabilityError(code, message, {hint, details, retry_after})` (`shared/capabilities/errors.ts`;
+  `apiError` bodies map through `REST_CODE_MAP`); anything else is `internal` with a request id.
+- **REST in-process**: handlers that a REST route already implements call it as the same caller
+  (`ctx.rest(method, path, body)`: identical roles, limits and validation). The caller travels in a
+  one-use random `x-ocl-internal-caller` token that `authMiddleware` maps back (memory only, for
+  the duration of that call); a request from outside can never present one.
+- **Doc refs and times** (`shared/capabilities/{resolve,time}.ts`, pure): clips by id, name, title
+  text, media name, `V1@2s`, `V1#3`, `@selection`; tracks `V1` / `#2`; scenes / chapters / markers
+  `#n`, `@<time>`; times `90`, `"45f"`, `"3s"`, `"0:02"` (M:SS = 2 s), `"0:02;15"`, timecode;
+  positions `"end - 2s"`, `"clip:Intro:end"`, `"marker:Beat + 12f"`, `"playhead"`. `"playhead"` and
+  `@selection` are the CALLER's own open editor (`presenceOf`: their newest human awareness
+  state); none -> `not_in_cut`. The in-app agent uses the same grammar and ops.
+- **Writes**: `cut_edit` = `commitOps` (atomic batch on the live doc, `sync_lock` = the editor's
+  Sync lock); `cut_doc_put` / `version_restore` = `writeCutDocVersion`; each records one
+  `edit_batches` row (the model ops it wrote) and answers its `batch_id`. `cut_undo` reverts one
+  batch with `revertWrites` (field level: what someone changed since stays; `kept` lists it) as a
+  new batch (`undoes`), so undoing an undo redoes. Activity summaries end " (via MCP)" / " (via
+  CLI)" (`x-ocl-client: ocl/<v>` = CLI). `dry_run` (every editing write) builds and validates
+  exactly as for real and writes, logs and records nothing.
+- **Idempotency** (`server/capabilities/idempotency.ts`, table `idempotency_keys`): scope = caller
+  + tool + cut; `running` -> `done` with the stored result (a retry gets it, same `audit_id`);
+  same key, other arguments -> `idempotency_mismatch`; still running -> `busy` (retry_after 2);
+  a failure frees the key; rows live 24 h. Dry runs never consume a key.
+- **Bytes** (`server/transfer.ts`): `media_upload` / `media_download` / `render_download` mint
+  HMAC-SHA256-signed, single-object, expiring URLs (`/transfer/upload/<token>` PUT, 60 min, at
+  most the declared size, the declared content type, works once; `/transfer/download/<token>/<name>`
+  GET/HEAD with Range, 15 min). Every use re-checks the subject's CURRENT role on the cut (editor
+  for PUT, viewer for GET) and that a key it was minted with is not revoked: a URL never grants more
+  than its minter has now. The secret is the `app_secrets` row `transfer` (32 random bytes,
+  created on first use) or `OCL_TRANSFER_SECRET`. Logs show `tokenTag(token)` only.
+- **URL import** (`server/media/{import,ssrf}.ts`): https on 443 only, no credentials; every
+  resolved address must be public (loopback, private, ULA, link-local, CGNAT, multicast, reserved,
+  metadata, and their IPv4-mapped / NAT64 / 6to4 forms refused); the socket connects to the vetted
+  address only (DNS pinning, SNI and certificate checks for the host); redirects (≤ 5) re-checked;
+  ≤ 2 GiB, 10 min, 30 s idle; video/audio/image only; runs in the background as an upload slot.
+  `OCL_IMPORT_ALLOW_PRIVATE=1` lifts the address check in development/test only.
+- **Images**: `cut_frame`, `cut_storyboard` (`server/render/storyboard.ts`: frames through the
+  frame renderer, labels drawn as a title overlay, ffmpeg `tile`; placeholders for frames that
+  fail), `media_frame`, `media_get poster`: MCP image content (≤ 4 MB) + metadata.
+
+**`server/mcp.ts`**: stateless Streamable HTTP at `/mcp` (POST only; GET/DELETE 405), a low-level
+SDK `Server` per request with `tools/list` (the 43 registry tools: strict input schema, an output
+schema that also admits the error envelope, annotations) and `tools/call` (`callCapability`; the
+result's message + text + images as content, the data as `structuredContent`; failures `isError`
+with `{error: {code, message, hint?, status, details?, retry_after?}}`). `MCP_INSTRUCTIONS` at
+initialize; every answer carries `x-ocl-registry-version` (the CLI's "newer tools" notice). `EXOWATT_APP_HOSTNAMES` guards the Host header.
 
 ## Migrations
 
@@ -365,7 +429,8 @@ runners wait on the lock, and a failing file rolls the whole run back. So a file
 a transaction: no BEGIN/COMMIT, `CREATE INDEX CONCURRENTLY`, `VACUUM`, `ALTER TYPE ... ADD VALUE`
 (use text + a check constraint) or session `SET`. Run on server start
 (`MIGRATE_ON_START`, default on), as the platform pre-start hook (`node dist/server/migrate.js`),
-and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agent`.
+and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agent`,
+`0005_user_profile_source`, `0006_agent_surface`.
 
 ## Tests and local runs
 
@@ -405,6 +470,8 @@ Read by the server (defaults in brackets):
 | `EXOWATT_AUTH_TRUST_HEADERS_WITHOUT_JWT` | `true` / `1` / `yes` (any case): trust `X-Auth-Request-Email` alone |
 | `EXOWATT_APP_HOSTNAMES` | allowed Host headers for `/mcp`; also accepted page origins for the same-origin rule (with `APP_BASE_URL`'s host) |
 | `DEV_USER_EMAIL` | default dev identity (`NODE_ENV` development/test only) |
+| `OCL_TRANSFER_SECRET` | signs transfer URLs instead of the database's `app_secrets` row (≥ 32 characters; tests, `ocl serve`) |
+| `OCL_IMPORT_ALLOW_PRIVATE` | `1`: URL imports may fetch private addresses (development/test only; production ignores it) |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | LLM gateway for the agent |
 | `LLM_GATEWAY_URL`, `LLM_API_KEY` | fallback gateway settings |
 | `BINGO_API_KEY`, `BINGO_URL` [`https://bingo.apps.exowatt.com`] | people directory: `/api/people`, names and photos (`server/people.ts`) |

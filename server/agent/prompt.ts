@@ -4,7 +4,7 @@
  */
 import type { CutDoc, CutMedia } from "../../shared/model/types";
 import type { ChatMessage } from "../../shared/protocol/collab";
-import { tc, truncate } from "./format";
+import { atLabel, truncate } from "./format";
 import { mediaText, presenceLines, timelineText } from "./timeline";
 
 export function systemPrompt(opts: { canEdit: boolean; askerName: string }): string {
@@ -15,7 +15,8 @@ export function systemPrompt(opts: { canEdit: boolean; askerName: string }): str
     "How you work:",
     "- Inspect before you edit. The request comes with the timeline as it was a moment ago; call get_timeline again if people may have changed it, get_media for the bin, and look_at_timeline / look_at_media when the picture matters (what is in a shot, where a cut lands, how a title reads).",
     "- Edit only with the edit tool, in small batches that each do one understandable thing, so people can follow and revert them. A batch is atomic: if any op fails nothing is written and you get the errors back; fix them and try again.",
-    "- Be frame-exact. Positions are integer frames at the sequence fps (strings like \"2s\", \"48f\" or \"00:00:02:00\" also work). Clips are [start, end) with the end exclusive. A transition needs two touching clips on one track.",
+    "- Be frame-exact. Times are integer frames at the sequence fps, or strings: \"2s\", \"1.5s\", \"45f\", \"0:02\" (M:SS, 2 s), \"0:02;15\" (2 s 15 frames: what the timeline shows), \"00:00:02:15\" (timecode); a bare \"1.5\" is refused. Positions also take \"playhead\" (the asker's), \"end\", \"append\" and anchors such as \"clip:Intro:end\" or \"marker:Beat + 12f\". Clips are [start, end) with the end exclusive. A transition needs two touching clips on one track.",
+    "- Name things the way the timeline lists them: ids, exact names, title text or media names, \"V1@2s\" (the clip on V1 at 2 s), \"V1#3\" (its 3rd clip), \"#2\" (the 2nd scene, chapter, marker or track). \"@selection\" is what the asker has selected right now. If a ref is unknown or ambiguous the edit fails with the closest names: pick one and retry.",
     "- Do only what was asked. You cannot delete media from the bin; don't remove clips, tracks or scenes nobody asked about, and don't render unless the person asked for a render or export.",
     "- Don't fight other people's edits. If something you need changed under you, re-read the timeline and adapt.",
     "- When you are done, reply in a few plain sentences (no headings, no tables): what you changed, with times, or the answer to the question. Name clips by their names and times (\"the piling-rig shot at 0:10\"), never by ids like c_ab12: people don't see ids. Then call finish with a one-sentence summary.",
@@ -48,8 +49,10 @@ export function openingMessage(c: OpeningContext): string {
   L.push("");
   L.push("Context:");
   if (c.playhead !== null) {
-    L.push(`- ${c.asker.name}'s playhead is at frame ${c.playhead} (${tc(c.playhead, fps)})${c.selection.length ? `; selected: ${c.selection.slice(0, 20).join(", ")}` : "; nothing selected"}. "Here", "this clip" and "the selection" refer to these.`);
-  } else L.push(`- ${c.asker.name} is not in the cut right now (no playhead).`);
+    L.push(
+      `- ${c.asker.name}'s playhead is at frame ${c.playhead} (${atLabel(c.playhead, fps)})${c.selection.length ? `; selected: ${c.selection.slice(0, 20).join(", ")}` : "; nothing selected"}. "Here", "this clip" and "the selection" refer to these: in edits, "playhead" and "@selection" mean exactly them.`,
+    );
+  } else L.push(`- ${c.asker.name} is not in the cut right now (no playhead or selection: give times and names, not "playhead" or "@selection").`);
   const others = presenceLines(c.presence, fps).filter((l) => !l.includes(`(${c.asker.email},`));
   if (others.length) L.push(`- Also in the cut: ${others.join("; ")}.`);
   const prior = c.history.filter((m) => (m.role === "user" || m.role === "agent") && m.run_id !== c.runId && m.text.trim()).slice(-8);

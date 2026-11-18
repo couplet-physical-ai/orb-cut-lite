@@ -36,6 +36,7 @@ export const cut_frame = capability({
   output: FrameImageOut,
   annotations: READ,
   role: "viewer",
+  errors: ["not_in_cut", "media_not_ready", "media_missing", "render_failed", "unavailable"],
   image: true,
   rest: ["GET /api/cuts/:id/frame"],
   cli: { path: ["frame"], aliases: [["cut", "frame"]], positionals: [{ field: "cut", label: "CUT", optional: true }, { field: "at", label: "TIME" }], flags: { width: { short: "w" } }, transfer: "image", local: { ...OUT_FLAG, ...FORCE_FLAG } },
@@ -58,7 +59,7 @@ export const cut_storyboard = capability({
   ].join("\n"),
   input: z.strictObject({
     cut,
-    count: z.number().int().min(1).max(STORYBOARD_LIMITS.maxCells).optional().describe(`this many frames, evenly spaced (default ${STORYBOARD_LIMITS.defaultCount} when neither at nor per is given)`),
+    count: z.number().int().min(1).max(STORYBOARD_LIMITS.maxCells).optional().describe(`this many frames, evenly spaced over the cut or from/to (default ${STORYBOARD_LIMITS.defaultCount}; the mode used when neither at nor per is given)`),
     at: z.array(Position).min(1).max(STORYBOARD_LIMITS.maxCells).optional().describe("these exact times"),
     per: z.enum(["clip", "scene", "chapter", "marker"]).optional().describe("one frame per clip (of `track`), scene, chapter or marker"),
     track: TrackRef.optional().describe("with per: clip, whose clips (default the first video track, V1)"),
@@ -91,6 +92,7 @@ export const cut_storyboard = capability({
   }),
   annotations: READ,
   role: "viewer",
+  errors: ["not_in_cut", "empty_range", "too_large", "unavailable"],
   image: true,
   cli: {
     path: ["storyboard"],
@@ -117,6 +119,7 @@ export const cut_presence = capability({
   output: z.looseObject({ people: z.array(PresenceOut) }),
   annotations: READ,
   role: "viewer",
+  errors: [],
   cli: { path: ["who"], aliases: [["presence"], ["cut", "who"]], positionals: [{ field: "cut", label: "CUT", optional: true }] },
   examples: [{ title: "Who is here", mcp: { cut: "Launch teaser" }, cli: "ocl who" }],
 });

@@ -1,4 +1,4 @@
-# The agent
+# The in-app agent
 
 Every cut has one agent, the **Orb Agent**, and one shared chat with it. Open it with **Agent**
 in the top bar. Anyone in the cut sees the whole thread, the agent's replies as they stream, and
@@ -15,14 +15,35 @@ offers these to start:
 - "Find the shots that run long and trim them"
 
 Other things it can do with its tools: place media from the bin on a track, trim, move, split,
-delete or ripple-delete clips, clear a time range, change speed, volume, opacity, fit and fades,
-add or edit titles, add crossfades and dips to black, add, rename, mute, hide or lock tracks,
-mark scenes and group them into chapters, add markers, change the sequence background, and start
-an export when you ask for one. It also answers questions ("What happens in the first scene?",
-"How long is each chapter?", "Which shots have no audio?").
+duplicate, delete or ripple-delete clips, roll the cut point between two clips, clear or move a
+time range, change speed, volume, opacity, fit and fades, add or edit titles (the Title, Lower
+third and Caption presets, with or without a backing box), add crossfades and dips to black,
+add, rename, reorder, mute, hide, lock or remove tracks, mark scenes (from clips, or by
+splitting one at the playhead), reorder scenes and chapters, group scenes into chapters, add
+markers, change the sequence background and format, and start an export when you ask for one.
+It also answers questions ("What happens in the first scene?", "How long is each chapter?",
+"Which shots have no audio?").
+
+It uses the same edit operations as MCP `cut_edit` and `ocl edit`: the full list is in
+[Edit ops](reference/ops.md).
 
 Your playhead and selection go with the request, so "here", "this clip" and "the selection" mean
-what you are looking at. Times can be given in seconds, frames or timecode.
+what you are looking at.
+
+## Times it understands
+
+The agent reads times the way the rest of Orb Cut Lite does ([the grammar](reference/errors.md#times)):
+
+| You write | It means |
+| --- | --- |
+| "3s", "1.5 sec", "1m30s" | seconds and minutes |
+| "0:12", "1:02:03" | minutes and seconds (as the timeline ruler shows them) |
+| "0:12;15", "00:00:12:15" | with frames |
+| "45f", or a plain number in an edit | frames |
+| "the end", "here" (the playhead) | the end of the sequence, your playhead |
+| "the end of Intro", "2 s after the Beat marker" | anchors on clips, scenes, chapters and markers |
+
+"0:02" means two seconds, not two frames.
 
 What it will not do: delete media from the bin, change things nobody asked about, or render
 unless asked. It cannot upload files; add media yourself first.
@@ -89,7 +110,17 @@ per request."); what it changed so far stays and can be reverted. If the model c
 it stops with "I couldn't reach the AI model". If the server restarts mid-request, the request is
 marked failed and its edits so far stay (revertable); queued requests start after the restart.
 
-## From phi or Claude Code
+## From phi, Claude Code or a script
 
-`cut_ask_agent` in the [MCP tools](mcp.md) asks the same agent from a coding agent; the request
-and reply appear in the cut's chat like any other.
+The MCP tool `agent_ask` (the v0.1 name `cut_ask_agent` still works) and `ocl ask` hand the same
+agent a request from outside the browser; the request, its steps and its reply appear in the
+cut's chat like any other. `agent_run_get` (`ocl agent show`) follows a run, `agent_run_cancel`
+stops it and `agent_run_revert` is the **Revert** button.
+
+```sh
+ocl ask "Tighten the intro to 8 seconds" --wait
+ocl agent revert b71d03c2 --yes
+```
+
+A coding agent that can describe the edit exactly can also skip the in-app agent and edit
+directly with `cut_edit`; see the [agent guide](agents.md#the-in-app-agent-or-direct-edits).

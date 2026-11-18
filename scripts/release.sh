@@ -118,7 +118,7 @@ check() {
   t=$(mktemp -d "${TMPDIR:-/tmp}/ocl-release-check.XXXXXX")
   tar -xzf "$tarball" -C "$t"
   [ "$(cd "$t" && ls)" = "$name" ] || die "the tarball must hold exactly one top-level directory $name"
-  for f in bin/ocl bin/orb-cut-lite cli/ocl.mjs dist/server/index.js dist/server/migrate.js dist/web/index.html renderer/cutrender/__main__.py renderer/fonts/InterDisplay-SemiBold.ttf renderer/fonts/InterDisplay-Medium.ttf renderer/fonts/Inter-LICENSE.txt migrations/0001_init.sql scripts/install.sh package.json; do
+  for f in bin/ocl bin/orb-cut-lite cli/ocl.mjs dist/server/index.js dist/server/migrate.js dist/web/index.html renderer/cutrender/__main__.py renderer/fonts/InterDisplay-SemiBold.ttf renderer/fonts/InterDisplay-Medium.ttf renderer/fonts/Inter-LICENSE.txt docs/agents.md migrations/0001_init.sql scripts/install.sh package.json; do
     [ -e "$t/$name/$f" ] || die "the tarball lacks $f"
   done
   [ ! -e "$t/$name/node_modules" ] || die "the tarball must not carry node_modules"

@@ -1,130 +1,212 @@
 /**
- * `orb-cut-lite` / `ocl`: the Orb Cut Lite command line. `main(argv, io)` parses the global flags
- * (anywhere on the line), dispatches to a command and returns the exit code; bin.ts runs it.
+ * `orb-cut-lite` / `ocl`: the Orb Cut Lite command line. `main(argv, io)` finds the command (the
+ * longest known run of leading words: a generated capability command, `ocl edit <op>`, or a local
+ * command), parses its flags and the global ones (anywhere on the line), runs it and returns the
+ * exit code; bin.ts runs it. Errors print `ocl: message` + `Hint: …` on stderr (and
+ * `{"error": {…}}` on stdout with --json); the exit code follows the error code
+ * (shared/capabilities/errors.ts).
  */
-import { parseArgs } from "node:util";
-import type { Args, Command, OptionSpec } from "./command";
-import { ask } from "./commands/ask";
-import { login, logout, mcp, whoami } from "./commands/auth";
-import { create, ls, open, show } from "./commands/cuts";
-import { edit } from "./commands/edit";
-import { exportCmd, frame } from "./commands/export";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { GLOBAL_FLAGS, type FlagSpec } from "../shared/capabilities/cli";
+import { REGISTRY_VERSION } from "../shared/capabilities/index";
+import { EXIT_CODES } from "../shared/capabilities/errors";
+import { emptyGlobals, leadingWords, nearest, parseArgv, type Globals, type Parsed } from "./argv";
+import type { Args, Command } from "./command";
+import { login, logout, mcp } from "./commands/auth";
+import { open, use } from "./commands/context";
 import { serve } from "./commands/serve";
-import { upload } from "./commands/upload";
-import { ConfigError, DEFAULT_URL } from "./config";
+import { callCmd, guide, tools } from "./commands/tools";
+import { ConfigError } from "./config";
 import { Ctx } from "./context";
+import { editEntry, findOp, opSuggestions, parseSugar, runEdit, sugarFlags } from "./edit";
+import { allCommandWords, commandHelp, editHelp, groupHelp, localHelp, mainHelp, opHelp } from "./help";
 import { CliError, UsageError } from "./http";
-import { processIo, type Io } from "./output";
+import { localCommand, LOCAL_COMMANDS } from "./local-commands";
+import { Out, processIo, type Io } from "./output";
+import { matchCommand, parseFor, prepare, runCapability } from "./run";
 import { VERSION } from "./version";
 
-export const COMMANDS: Command[] = [open, login, logout, whoami, ls, show, create, upload, edit, ask, exportCmd, frame, mcp, serve];
+export { LOCAL_COMMANDS };
 
-const GLOBAL: Record<string, OptionSpec> = {
-  url: { type: "string", arg: "<url>", help: `server (default ${DEFAULT_URL}; env ORB_CUT_LITE_URL)` },
-  json: { type: "boolean", help: "machine-readable output" },
-  as: { type: "string", arg: "<email>", help: "act as this person on a local dev server (x-dev-user)" },
-  help: { type: "boolean", short: "h", help: "help" },
-  version: { type: "boolean", short: "v", help: "print the version" },
-};
+const LOCAL: Record<string, Command> = { login, logout, use, open, mcp, tools, call: callCmd, guide, serve };
 
-export function findCommand(name: string): Command | undefined {
-  return COMMANDS.find((c) => c.name === name || c.aliases?.includes(name));
-}
-
-function optLine(name: string, o: OptionSpec): string {
-  const flag = `${o.short ? `-${o.short}, ` : "    "}--${name}${o.arg ? ` ${o.arg}` : ""}`;
-  return `  ${flag.padEnd(30)} ${o.help}`;
-}
-
-export function helpText(cmd?: Command): string {
-  if (cmd) {
-    const lines = [`${cmd.summary}.`, "", `Usage: ${cmd.usage}`];
-    if (cmd.details) lines.push("", cmd.details);
-    const opts = Object.entries(cmd.options ?? {});
-    if (opts.length) lines.push("", "Options:", ...opts.map(([n, o]) => optLine(n, o)));
-    lines.push("", "Global:", ...Object.entries(GLOBAL).filter(([n]) => n !== "version" && (n !== "json" || cmd.json)).map(([n, o]) => optLine(n, o)));
-    return lines.join("\n");
+/** global flags anywhere on the line, without failing on unknown ones (for errors before parsing) */
+export function scanGlobals(argv: readonly string[]): Globals {
+  const g = emptyGlobals();
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i];
+    if (t === "--") break;
+    if (t === "--json") g.json = true;
+    else if (t === "--quiet" || t === "-q") g.quiet = true;
+    else if (t === "--help" || t === "-h") g.help = true;
+    else if (t === "--version" || t === "-v") g.version = true;
+    else if (t === "--yes" || t === "-y") g.yes = true;
+    else if (t === "--url" || t === "--as") g[t.slice(2) as "url" | "as"] = argv[++i];
+    else if (t.startsWith("--url=") || t.startsWith("--as=")) g[t.slice(2, t.indexOf("=")) as "url" | "as"] = t.slice(t.indexOf("=") + 1);
   }
-  const w = Math.max(...COMMANDS.map((c) => c.name.length)) + 2;
-  return [
-    `orb-cut-lite (ocl) ${VERSION}: Orb Cut Lite, the collaborative, agent-driven video editor, from the terminal.`,
-    "",
-    "Usage: ocl <command> [args] [--url URL] [--json]",
-    "",
-    "Commands:",
-    ...COMMANDS.map((c) => `  ${c.name.padEnd(w)}${c.summary}`),
-    "",
-    "Global options:",
-    ...Object.entries(GLOBAL).map(([n, o]) => optLine(n, o)),
-    "",
-    "Start: `ocl login` (paste a key from <server>/settings/keys), then `ocl ls`. Local editor: `ocl serve`.",
-    "`ocl <command> --help` for details. CUT is a cut id, unique id prefix, URL or exact name.",
-  ].join("\n");
+  return g;
 }
 
-function parse(argv: string[], cmd: Command | undefined): { args: Args; global: { url?: string; as?: string; json: boolean; help: boolean; version: boolean } } {
-  const specs: Record<string, OptionSpec> = { ...GLOBAL, ...(cmd?.options ?? {}) };
-  const options = Object.fromEntries(Object.entries(specs).map(([n, o]) => [n, { type: o.type, ...(o.short ? { short: o.short } : {}), ...(o.multiple ? { multiple: true } : {}) }]));
-  let parsed: ReturnType<typeof parseArgs>;
-  try {
-    parsed = parseArgs({ args: argv, options, allowPositionals: true, strict: true });
-  } catch (err) {
-    const msg = (err as Error).message.replace(/\. To specify a positional argument.*$/s, ".");
-    throw new UsageError(`${msg}${cmd ? ` (ocl ${cmd.name} --help)` : " (ocl --help)"}`);
+function localFlags(name: string): FlagSpec[] {
+  const spec = localCommand(name);
+  return (spec?.flags ?? []).map((f) => ({ name: f.name, field: null, type: f.arg ? "string" : "boolean", ...(f.short ? { short: f.short } : {}), aliases: [], required: false, help: f.help, arg: f.arg ?? "", hidden: false, fromFile: false }));
+}
+
+function argsOf(p: Parsed): Args {
+  const flags: Args["flags"] = {};
+  for (const [k, v] of p.values) {
+    const last = v[v.length - 1];
+    flags[k] = last === null ? false : last;
   }
-  const v = parsed.values as Record<string, string | boolean | string[] | undefined>;
-  const global = {
-    url: typeof v.url === "string" ? v.url : undefined,
-    as: typeof v.as === "string" ? v.as : undefined,
-    json: v.json === true,
-    help: v.help === true,
-    version: v.version === true,
-  };
-  const flags = { ...v };
-  for (const k of Object.keys(GLOBAL)) delete flags[k];
-  return { args: { flags, pos: parsed.positionals }, global };
+  return { flags, pos: p.positionals };
+}
+
+function printVersion(io: Io, json: boolean): number {
+  return print(io, json ? JSON.stringify({ name: "orb-cut-lite", version: VERSION, registry_version: REGISTRY_VERSION }) : `orb-cut-lite ${VERSION}`);
+}
+
+function print(io: Io, text: string): number {
+  io.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+  return 0;
+}
+
+/** `ocl help WORDS…` / `ocl WORDS… --help` */
+function helpFor(io: Io, words: string[]): number {
+  if (!words.length) return print(io, mainHelp());
+  if (words[0] === "edit" && words[1] !== "undo") {
+    const op = words[1] ? findOp(words[1]) : undefined;
+    if (op) return print(io, opHelp(op, sugarFlags(op).filter((f) => !op.flags.includes(f))));
+    return print(io, editHelp(editEntry()));
+  }
+  const local = localCommand(words[0]);
+  if (local) {
+    const extra = LOCAL[words[0]]?.details;
+    return print(io, extra ? `${localHelp(local)}\n\n${extra}` : localHelp(local));
+  }
+  const m = matchCommand(words);
+  if (m) return print(io, commandHelp(m.entry));
+  const g = groupHelp(words[0]);
+  if (g) return print(io, g);
+  throw unknownCommand(words);
+}
+
+function unknownCommand(words: string[]): UsageError {
+  const said = words.slice(0, 2).join(" ");
+  const near = nearest(said, allCommandWords()).concat(said !== words[0] ? nearest(words[0], allCommandWords()) : []);
+  const uniq = [...new Set(near)].slice(0, 3);
+  const g = groupHelp(words[0]);
+  return new UsageError(
+    `Unknown command “${said}”.${uniq.length ? ` Did you mean ${uniq.map((n) => `\`ocl ${n}\``).join(" or ")}?` : ""}`,
+    g ? `ocl ${words[0]} has: ${g.split("\n").filter((l) => l.startsWith("  ocl ")).map((l) => l.trim().split(/\s{2,}/)[0]).join(", ")}.` : "`ocl --help` lists the commands.",
+  );
+}
+
+/** print an error the way the command line promised: stderr line + hint; JSON on stdout with --json */
+export function reportError(io: Io, flags: Pick<Globals, "json">, err: unknown): number {
+  const out = new Out(io, flags.json);
+  if (err instanceof CliError) {
+    if (flags.json) out.json({ error: err.body() });
+    out.error(`ocl: ${err.message}`);
+    if (err.hint) out.error(out.ec.dim(`Hint: ${err.hint}`));
+    return err.exit;
+  }
+  if (err instanceof ConfigError) {
+    const e = new CliError(err.message, { code: "invalid_input", exit: 1, hint: "Fix or delete the config file (ocl login writes a new one)." });
+    return reportError(io, flags, e);
+  }
+  if ((err as Error)?.name === "AbortError") {
+    if (flags.json) out.json({ error: { code: "cancelled", message: "Cancelled.", status: 499 } });
+    out.error("ocl: cancelled.");
+    return EXIT_CODES.cancelled;
+  }
+  if (flags.json) out.json({ error: { code: "internal", message: String((err as Error)?.message ?? err), status: 500 } });
+  out.error(`ocl: unexpected error: ${(err as Error)?.stack ?? String(err)}`);
+  out.error("Hint: this is a bug in ocl; report it with the command line (without keys).");
+  return EXIT_CODES.error;
 }
 
 export async function main(argv: string[], io: Io = processIo(), fetchImpl: typeof fetch = fetch): Promise<number> {
-  // the first positional names the command; flags may come before it
-  const nameAt = argv.findIndex((a, i) => !a.startsWith("-") && !(i > 0 && ["--url", "--as"].includes(argv[i - 1])));
-  const name = nameAt >= 0 ? argv[nameAt] : undefined;
-  const cmd = name === "help" ? undefined : name ? findCommand(name) : undefined;
-  const rest = nameAt >= 0 ? [...argv.slice(0, nameAt), ...argv.slice(nameAt + 1)] : argv;
-  const errOut = (s: string) => io.stderr.write(`${s}\n`);
+  let flags: Globals = scanGlobals(argv);
   try {
-    if (name === "help") {
-      const topic = rest.find((a) => !a.startsWith("-"));
-      io.stdout.write(`${helpText(topic ? findCommand(topic) : undefined)}\n`);
-      return 0;
+    const { words, at } = leadingWords(argv);
+    if (!words.length) {
+      if (flags.version) return printVersion(io, flags.json);
+      // only global flags (or nothing): the overview; anything else is a mistake
+      const stray = argv.find((t) => t.startsWith("-") && !(t.replace(/^-+/, "").split("=")[0] in GLOBAL_FLAGS) && !["-h", "-v", "-q", "-y"].includes(t));
+      if (stray) throw new UsageError(`Unknown option ${stray}: give a command first (\`ocl --help\` lists them).`);
+      return print(io, mainHelp());
     }
-    if (name && !cmd) throw new UsageError(`Unknown command “${name}”. Commands: ${COMMANDS.map((c) => c.name).join(", ")} (ocl --help).`);
-    const { args, global } = parse(rest, cmd);
-    if (global.version) {
-      io.stdout.write(`orb-cut-lite ${VERSION}\n`);
-      return 0;
+    const first = words[0];
+    const without = (n: number) => argv.filter((_, i) => !at.slice(0, n).includes(i));
+    if (first === "help") return helpFor(io, words.slice(1));
+
+    // local commands
+    if (LOCAL[first]) {
+      const parsed = parseArgv(without(1), localFlags(first), `ocl ${first}`);
+      flags = parsed.globals;
+      if (flags.version) return printVersion(io, flags.json);
+      if (flags.help) return helpFor(io, [first]);
+      const ctx = new Ctx(io, flags, fetchImpl);
+      const code = await LOCAL[first].run(ctx, argsOf(parsed));
+      return typeof code === "number" ? code : 0;
     }
-    if (global.help || !cmd) {
-      io.stdout.write(`${helpText(cmd)}\n`);
-      return 0;
+
+    // ocl edit (not `ocl edit undo`): one op from flags, or a batch
+    if (first === "edit" && words[1] !== "undo") {
+      const rest = without(1);
+      const sugar = parseSugar(rest);
+      let parsed: Parsed | null = null;
+      if (sugar) flags = sugar.parsed.globals;
+      else {
+        parsed = parseFor(editEntry(), rest);
+        flags = parsed.globals;
+        const unknown = unknownOp(parsed.positionals, (w) => existsSync(resolve(io.cwd, w)));
+        if (unknown && !flags.help) throw new UsageError(`Unknown edit op “${unknown}”.${opSuggestions(unknown).length ? ` Did you mean ${opSuggestions(unknown).join(" or ")}?` : ""}`, "`ocl edit --help` lists the ops; a batch file is OPS.json or - (stdin).");
+      }
+      if (flags.version) return printVersion(io, flags.json);
+      if (flags.help) return helpFor(io, sugar ? ["edit", sugar.op.name] : ["edit"]);
+      const ctx = new Ctx(io, flags, fetchImpl);
+      return await runEdit(ctx, rest, parsed, sugar);
     }
-    const ctx = new Ctx(io, { url: global.url, as: global.as, json: global.json }, fetchImpl);
-    const code = await cmd.run(ctx, args);
-    return typeof code === "number" ? code : 0;
+
+    // generated capability commands
+    const m = matchCommand(words);
+    if (!m) {
+      const g = groupHelp(first);
+      if (g && words.length === 1) {
+        if (flags.json) throw new UsageError(`ocl ${first} needs a command: ${g.split("\n").filter((l) => l.startsWith("  ocl ")).map((l) => l.trim().split(/\s{2,}/)[0]).join(", ")}.`);
+        return print(io, g);
+      }
+      throw unknownCommand(words);
+    }
+    // `ocl media uplod x`: a near miss of a sibling verb is a typo, not an argument
+    if (m.used < words.length && words.length > m.used) {
+      const next = words[m.used];
+      const verbs = allCommandWords().filter((w) => w.startsWith(`${words.slice(0, m.used).join(" ")} `)).map((w) => w.split(" ").slice(m.used).join(" "));
+      if (!verbs.includes(next) && nearest(next, verbs).length && !/[./@:]/.test(next) && !/^[0-9a-f-]{8,}$/i.test(next)) throw unknownCommand(words.slice(0, m.used + 1));
+    }
+    const parsed = parseFor(m.entry, without(m.used));
+    flags = parsed.globals;
+    if (flags.version) return printVersion(io, flags.json);
+    if (flags.help) return print(io, commandHelp(m.entry));
+    const ctx = new Ctx(io, flags, fetchImpl);
+    const p = await prepare(ctx, m.entry, parsed);
+    return await runCapability(ctx, p);
   } catch (err) {
-    if (err instanceof CliError) {
-      errOut(`ocl: ${err.message}`);
-      return err.exit;
-    }
-    if (err instanceof ConfigError) {
-      errOut(`ocl: ${err.message}`);
-      return 1;
-    }
-    if ((err as Error)?.name === "AbortError") {
-      errOut("ocl: cancelled.");
-      return 130;
-    }
-    errOut(`ocl: unexpected error: ${(err as Error)?.stack ?? String(err)}`);
-    return 1;
+    return reportError(io, flags, err);
   }
+}
+
+/** a batch-mode word that is neither a file, `-` nor JSON where the op would be: a mistyped op */
+function unknownOp(pos: readonly string[], exists: (w: string) => boolean): string | null {
+  const isOps = (w: string) => w === "-" || /^\s*[[{@]/.test(w) || /\.json$/i.test(w) || exists(w);
+  const word = (w: string) => /^[a-z][a-z_-]*$/i.test(w) && !isOps(w);
+  if (pos.length === 2 && !isOps(pos[1])) {
+    if (word(pos[1])) return pos[1];
+    if (word(pos[0]) && opSuggestions(pos[0]).length) return pos[0];
+  }
+  if (pos.length === 1 && word(pos[0]) && opSuggestions(pos[0]).length) return pos[0];
+  if (pos.length > 2 && word(pos[0]) && opSuggestions(pos[0]).length) return pos[0];
+  return null;
 }

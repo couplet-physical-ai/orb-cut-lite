@@ -8,9 +8,17 @@ repo_url: https://github.com/Exowatt-Labs/orb-cut-lite
 
 nav:
   - Home: index.md
+  - Agents:
+      - Agent guide: agents.md
+      - Connect phi or Claude Code: mcp.md
+      - The command line: cli.md
+  - Reference:
+      - MCP tools: reference/mcp.md
+      - Edit ops: reference/ops.md
+      - CLI: reference/cli.md
+      - Errors, times and refs: reference/errors.md
   - User guide: guide.md
-  - The agent: agent.md
-  - Connect phi or Claude Code: mcp.md
+  - The in-app agent: agent.md
   - REST API: api.md
   - Troubleshooting: troubleshooting.md
   - Operations: operations.md

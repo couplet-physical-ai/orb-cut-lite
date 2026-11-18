@@ -12,6 +12,7 @@
 //   renderer/cutrender/*.py     the Python renderer (stdlib + optional Pillow)
 //   renderer/fonts/             Inter Display SemiBold + Medium (.ttf) and their OFL: the titles' font in exports
 //   migrations/*.sql, scripts/install.sh, package.json, README.md, cli/README.md
+//   docs/agents.md              the agent guide (`ocl guide` prints it)
 //
 // Pure JS + Python: one tarball for macOS (arm64, x86_64) and Linux. Nothing native is bundled:
 // the optional native add-ons (pg-native, bufferutil, utf-8-validate) stay external and their
@@ -107,6 +108,12 @@ cpSync(join(repo, "scripts", "install.sh"), join(stage, "scripts", "install.sh")
 chmodSync(join(stage, "scripts", "install.sh"), 0o755);
 cpSync(join(repo, "README.md"), join(stage, "README.md"));
 cpSync(join(repo, "cli", "README.md"), join(stage, "cli", "README.md"));
+// the agent guide `ocl guide` prints (cli/commands/tools.ts reads <root>/docs/agents.md); a tree
+// without it falls back to a short built-in guide, so a missing file is a warning, not a failure
+if (existsSync(join(repo, "docs", "agents.md"))) {
+  mkdirSync(join(stage, "docs"), { recursive: true });
+  cpSync(join(repo, "docs", "agents.md"), join(stage, "docs", "agents.md"));
+} else console.warn("build: docs/agents.md is missing; `ocl guide` will print its built-in short guide");
 for (const f of ["LICENSE", "LICENSE.md"]) if (existsSync(join(repo, f))) cpSync(join(repo, f), join(stage, f));
 
 // ---- launchers: resolve symlinks (Homebrew and ~/.local/bin link here), then run the bundle

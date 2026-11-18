@@ -9,11 +9,35 @@ timeline, with no simulation behind it.
 - Repo: [Exowatt-Labs/orb-cut-lite](https://github.com/Exowatt-Labs/orb-cut-lite)
 - Docs: <https://orb-cut-lite.docs.exowatt.com>
 
+## Drive it from your agent
+
+Everything you can do in the editor, an agent can do too: create cuts, upload and import media,
+place clips, titles and logos, trim, move, split, fade, add transitions, mark scenes and
+chapters, look at frames and storyboards, export and download MP4s, share, restore versions and
+undo. Point phi, Claude Code or any MCP client at `https://orb-cut-lite.apps.exowatt.com/mcp`
+with a personal key, or give a shell agent the `ocl` command line. Its edits land live in the
+editor for everyone in the cut, under your name.
+
+```sh
+curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
+ocl login                     # paste a key from Settings > Keys
+ocl guide                     # the agent guide, in the terminal
+```
+
+Start with the [agent guide](agents.md): connecting, the mental model, and recipes shown both as
+MCP calls and as `ocl` commands. The [reference](reference/mcp.md) lists every tool, edit op,
+command and error.
+
+## Pages
+
 | Page | What is in it |
 | --- | --- |
+| [Agent guide](agents.md) | connect an agent, how cuts work, editing safely, 15 recipes |
+| [Connect phi or Claude Code](mcp.md) | personal keys, MCP config, how the server behaves |
+| [The command line](cli.md) | install `ocl`, sign in, editing and scripting from a terminal |
+| [Reference](reference/mcp.md) | every MCP tool, edit op, `ocl` command, error code and time format |
 | [User guide](guide.md) | media, editing together, sharing, export, versions, shortcuts |
-| [The agent](agent.md) | what to ask the Orb Agent, how it edits, models, revert, limits |
-| [Connect phi or Claude Code](mcp.md) | personal keys, MCP config, the tools and edit operations |
+| [The in-app agent](agent.md) | what to ask the Orb Agent, how it edits, models, revert, limits |
 | [REST API](api.md) | every endpoint, auth, errors |
 | [Troubleshooting](troubleshooting.md) | the messages you may see and what to do |
 | [Operations](operations.md) | for owners: env vars, services, caches, limits, restarts, logs |
@@ -57,9 +81,9 @@ Below it is the bay:
 
 ## Install the command line and the app
 
-`ocl` (also `orb-cut-lite`) does from a terminal what the editor does: list cuts, upload media,
-apply edit operations, ask the agent, export MP4s and frames. `ocl serve` runs the whole editor on
-your own machine. On the Exowatt network or VPN:
+`ocl` (also `orb-cut-lite`) does from a terminal what the editor does: cuts, media, every edit,
+frames, exports, versions, sharing and the agent (see [The command line](cli.md)). `ocl serve`
+runs the whole editor on your own machine. On the Exowatt network or VPN:
 
 ```sh
 curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
@@ -77,7 +101,8 @@ ocl ls
 - The editor installs as an app too: **Install** in Chrome's or Edge's address bar, or Safari's
   **File > Add to Dock**. It is the same editor in its own window, always online.
 
-The commands, `ocl serve` (native PostgreSQL, never Docker) and the files it writes are in the
+The commands are in [The command line](cli.md) and the [CLI reference](reference/cli.md);
+`ocl serve` (native PostgreSQL, never Docker) and the files it writes are in the
 [CLI README](https://github.com/Exowatt-Labs/orb-cut-lite/blob/main/cli/README.md).
 
 ## Relation to Orb Studio
@@ -107,7 +132,8 @@ What Orb Studio has that Orb Cut Lite does not:
 - Presentations: `orb cut publish`, the present link, and the **Live** controls that move every
   screen watching to a chapter, pause them or show an overlay.
 - The `orb cut` CLI and its local media cache (`orb cut pull`). Here, media lives on the server and
-  plays from it; scripts use the [REST API](api.md) or [MCP](mcp.md).
+  plays from it; scripts and agents use [`ocl`](cli.md), [MCP](mcp.md) or the
+  [REST API](api.md).
 
 What Orb Cut Lite adds: one live timeline that several people and the agent edit at the same
 time, merged field by field, with presence and playheads; the agent inside the cut; and

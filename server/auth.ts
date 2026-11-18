@@ -246,8 +246,37 @@ export async function ensureUser(caller: Caller): Promise<void> {
 
 export type AppEnv = { Variables: { caller: Caller | null } };
 
+/**
+ * In-process calls from the capability layer (server/capabilities/context.ts `rest()`): a one-use
+ * random token in `x-ocl-internal-caller` -> the caller that layer already resolved. Entries live
+ * only while that one call runs, in this process's memory; an unknown or missing token is ignored
+ * (the request is resolved from its credentials as usual).
+ */
+const internalCallers = new Map<string, Caller>();
+export const INTERNAL_CALLER_HEADER = "x-ocl-internal-caller";
+
+/** register `token` for one in-process call; the returned function forgets it */
+export function registerInternalCaller(token: string, caller: Caller): () => void {
+  internalCallers.set(token, caller);
+  return () => {
+    internalCallers.delete(token);
+  };
+}
+
+function internalCaller(headers: HeaderSource): Caller | null {
+  const token = headers.get(INTERNAL_CALLER_HEADER);
+  if (!token || token.length < 24 || token.length > 64) return null;
+  return internalCallers.get(token) ?? null;
+}
+
 /** sets `c.var.caller` (null when unauthenticated); never rejects by itself */
 export const authMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const inner = internalCaller(c.req.raw.headers);
+  if (inner) {
+    c.set("caller", inner);
+    await next();
+    return;
+  }
   const caller = await resolveCaller(c.req.raw.headers, new URL(c.req.url));
   c.set("caller", caller);
   if (caller) void touchUser(caller);

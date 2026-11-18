@@ -1,31 +1,20 @@
-/** The shape of a CLI command (cli/commands/*.ts) and its parsed arguments. */
+/** The shape of a local CLI command (cli/commands/*.ts: not a capability) and its parsed arguments. */
+import type { LocalFlagSpec } from "./local-commands";
 import type { Ctx } from "./context";
 
-export interface OptionSpec {
-  type: "string" | "boolean";
-  short?: string;
-  multiple?: boolean;
-  /** shown in help: "<file>" etc. */
-  arg?: string;
-  help: string;
-}
-
 export interface Args {
-  flags: Record<string, string | boolean | string[] | undefined>;
+  flags: Record<string, string | boolean | undefined>;
   pos: string[];
 }
 
 export interface Command {
   name: string;
-  aliases?: string[];
-  summary: string;
-  /** "ocl ls [options]" */
-  usage: string;
-  /** extra help text (examples, notes) */
+  /** extra lines for `--help` (serve lists what it needs) */
   details?: string;
-  options?: Record<string, OptionSpec>;
-  /** prints JSON with --json */
-  json?: boolean;
+  /** more flags than LOCAL_COMMANDS lists (none today) */
+  options?: Record<string, LocalFlagSpec>;
+  summary?: string;
+  usage?: string;
   run(ctx: Ctx, args: Args): Promise<number | void>;
 }
 

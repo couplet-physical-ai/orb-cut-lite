@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { applyEdit, clipById, clipEnd, diffDocs, moveClips, normalizeDoc, trimClip, validateDoc, type CutDoc, type CutMedia } from "../../shared/model";
-import { durLabel, toFrames } from "../../server/agent/format";
+import { durLabel, OpFail, toFrames } from "../../server/agent/format";
 import { applyBatch, editOpsJsonSchema, OP_NAMES, type BatchResult, type OpsContext } from "../../server/agent/ops";
 import { revertWrites } from "../../server/agent/revert";
 import { mediaText, timelineText } from "../../server/agent/timeline";
@@ -34,10 +34,19 @@ describe("time input", () => {
     expect(toFrames("48f", 30, "t")).toBe(48);
     expect(toFrames("00:00:02:15", 30, "t")).toBe(75);
     expect(toFrames("-0.5s", 30, "t", { signed: true })).toBe(-15);
-    expect(() => toFrames(2.5, 30, "t")).toThrow(/whole number/);
+    // the shared grammar: "0:02" is M:SS (what the server prints), not SS:FF
+    expect(toFrames("0:02", 30, "t")).toBe(60);
+    expect(toFrames("0:02;15", 30, "t")).toBe(75);
+    expect(toFrames("1m30s", 30, "t")).toBe(2700);
+    expect(() => toFrames(2.5, 30, "t")).toThrow(/whole number|frames/);
     expect(() => toFrames("2.5", 30, "t")).toThrow(/ambiguous/);
-    expect(() => toFrames("soon", 30, "t")).toThrow(/can't read/);
+    expect(() => toFrames("soon", 30, "t")).toThrow(OpFail);
     expect(() => toFrames(-3, 30, "t")).toThrow(/negative/);
+    try {
+      toFrames("soon", 30, "start");
+    } catch (err) {
+      expect(err).toMatchObject({ code: "bad_time", hint: expect.stringContaining("0:02") });
+    }
   });
 
   it("labels durations so a tiny clip never reads as 0 s", () => {
@@ -198,7 +207,7 @@ describe("ops", () => {
     const base = twoClips();
     const r = applyBatch(base, [{ op: "title", text: "Hello" }, { op: "trim", clip: "c_nope", duration: 10 }], ctx);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors).toEqual([{ index: 1, op: "trim", message: expect.stringMatching(/No clip "c_nope"/) }]);
+    if (!r.ok) expect(r.errors).toEqual([{ index: 1, op: "trim", path: "clip", code: "not_found", hint: expect.stringContaining("V1@2s"), message: "No clip “c_nope” in this cut." }]);
     const bad = applyBatch(base, [{ op: "frob" }, { op: "trim", clip: 7 }, { op: "title" }], ctx);
     expect(bad.ok).toBe(false);
     if (!bad.ok) {
@@ -312,5 +321,321 @@ describe("timeline text", () => {
     expect(t).toMatch(/c_b {2}60–210 .* media m_b “Broll.mp4” src 0–150 .*dip to black in 30 f/);
     expect(t).toContain("Maya (maya@exowatt.com, human) at 75 (00:00:02:15), selected c_a");
     expect(mediaText(MEDIA, 30)).toContain("m_s  “Song.mp3”  audio  900 f (30 s)");
+  });
+});
+
+// ---------------------------------------------------------------- the agent-surface vocabulary
+
+/** threeClips-like V1: A 0-30, B 30-60, C 60-90 (m_a, 300 f), a song on A1, scenes per shot, chapter, markers */
+function story(): CutDoc {
+  return doc(
+    [
+      clip({ id: "c_a", start: 0, media: "m_a", in: 30, out: 60, name: "A" }),
+      clip({ id: "c_b", start: 30, media: "m_a", in: 90, out: 120, name: "B" }),
+      clip({ id: "c_c", start: 60, media: "m_a", in: 150, out: 180, name: "C" }),
+      clip({ id: "c_song", track: "t_a1", start: 0, media: "m_s", in: 0, out: 90 }),
+    ],
+    {
+      scenes: [
+        { id: "s_a", name: "Alpha", start: 0, end: 30, color: "#5B8DEF", notes: "" },
+        { id: "s_b", name: "Bravo", start: 30, end: 60, color: "#5BBE8A", notes: "" },
+        { id: "s_c", name: "Charlie", start: 60, end: 90, color: "#E3C65B", notes: "" },
+      ],
+      chapters: [
+        { id: "ch_1", name: "Act 1", scenes: ["s_a"], color: "#5BC4C9", notes: "" },
+        { id: "ch_2", name: "Act 2", scenes: ["s_b", "s_c"], color: "#E06C8C", notes: "" },
+      ],
+      markers: [
+        { id: "k_1", name: "Beat", frame: 45, color: null },
+        { id: "k_2", name: "Drop", frame: 75, color: null },
+      ],
+    },
+  );
+}
+
+function fail(r: BatchResult): Extract<BatchResult, { ok: false }>["errors"][number] {
+  if (r.ok) throw new Error(`expected a failure, got: ${r.summary}`);
+  return r.errors[0];
+}
+
+const at = (d: CutDoc, id: string) => {
+  const c = clipById(d, id)!;
+  return [c.track, c.start, c.in, c.out];
+};
+
+describe("refs and times in ops", () => {
+  it('reads "0:02" as two seconds (M:SS), and "0:02;15" back exactly', () => {
+    let r = ok(applyBatch(story(), [{ op: "add_marker", at: "0:02", name: "Two" }], ctx));
+    expect(r.doc.markers.find((m) => m.name === "Two")!.frame).toBe(60);
+    expect(r.summary).toBe("added marker “Two” at 0:02");
+    r = ok(applyBatch(story(), [{ op: "add_marker", at: "0:01;15", name: "Mid" }], ctx));
+    expect(r.doc.markers.find((m) => m.name === "Mid")!.frame).toBe(45);
+    const e = fail(applyBatch(story(), [{ op: "add_marker", at: "1.5" }], ctx));
+    expect(e).toMatchObject({ index: 0, op: "add_marker", code: "bad_time" });
+    expect(e.message).toMatch(/ambiguous/);
+  });
+
+  it('takes "V1@2s", "V1#n", "#n" and anchors anywhere a ref or position goes', () => {
+    let r = ok(applyBatch(story(), [{ op: "set_clip", clips: ["V1@1s", "V1#3"], volume: 0.5 }], ctx));
+    expect(r.doc.clips.filter((c) => c.volume === 0.5).map((c) => c.id)).toEqual(["c_b", "c_c"]);
+    r = ok(applyBatch(story(), [{ op: "set_scene", scene: "#2", name: "Middle" }, { op: "set_marker", marker: "#2", at: "scene:Middle:end" }], ctx));
+    expect(r.doc.scenes.find((s) => s.id === "s_b")!.name).toBe("Middle");
+    expect(r.doc.markers.find((m) => m.id === "k_2")!.frame).toBe(60);
+    r = ok(applyBatch(story(), [{ op: "split", at: "clip:B:start + 10f" }], ctx));
+    expect(r.doc.clips.filter((c) => c.track === "t_v1")).toHaveLength(4);
+    r = ok(applyBatch(story(), [{ op: "set_track", track: "#4", muted: true }], ctx));
+    expect(r.doc.tracks[3]).toMatchObject({ id: "t_a1", muted: true });
+  });
+
+  it("a typo gets the nearest names, the code and the ref grammar", () => {
+    const e = fail(applyBatch(twoClips(), [{ op: "trim", clip: "Intor", duration: 10 }], ctx));
+    expect(e).toMatchObject({ index: 0, op: "trim", code: "not_found", path: "clip", nearest: ["Intro"] });
+    expect(e.hint).toMatch(/V1@2s/);
+    const t = fail(applyBatch(twoClips(), [{ op: "move", clips: ["c_a"], track: "V3" }], ctx));
+    expect(t).toMatchObject({ code: "not_found", path: "track" });
+    expect(t.nearest).toContain("V1");
+    const amb = fail(applyBatch(doc([clip({ id: "c_1", start: 0, name: "Take" }), clip({ id: "c_2", start: 30, name: "take" })]), [{ op: "delete", clips: ["Take"] }], ctx));
+    expect(amb).toMatchObject({ code: "ambiguous_ref", candidates: [{ id: "c_1" }, { id: "c_2" }] });
+  });
+
+  it("an unknown op gets the OP_HINTS hint and the nearest op names; an unknown field the nearest field", () => {
+    const r = applyBatch(twoClips(), [{ op: "ripple_delete", clips: ["c_a"] }, { op: "trim", clip: "c_a", duraton: 10 }, { op: "dupliate", clips: ["c_a"] }], ctx);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.errors[0]).toMatchObject({ index: 0, op: "ripple_delete", hint: 'use {"op": "delete", "clips": [...], "ripple": true}' });
+    expect(r.errors[1]).toMatchObject({ index: 1, op: "trim", nearest: ["duration"] });
+    expect(r.errors[2].nearest).toContain("duplicate");
+  });
+
+  it('"playhead" and "@selection" are the caller\'s, and not_in_cut without an open editor', () => {
+    const none: OpsContext = { media: ctx.media, mediaKnown: true };
+    expect(fail(applyBatch(story(), [{ op: "split", at: "playhead" }], none))).toMatchObject({ code: "not_in_cut", path: "at" });
+    expect(fail(applyBatch(story(), [{ op: "delete", clips: ["@selection"] }], none))).toMatchObject({ code: "not_in_cut" });
+    const live: OpsContext = { ...ctx, playhead: 40, selection: ["c_a", "s_c", "c_c"] };
+    let r = ok(applyBatch(story(), [{ op: "delete", clips: ["@selection"] }], live));
+    expect(r.doc.clips.map((c) => c.id)).toEqual(["c_b", "c_song"]);
+    r = ok(applyBatch(story(), [{ op: "delete_scenes", scenes: ["@selection"] }, { op: "split", at: "playhead" }], live));
+    expect(r.doc.scenes.map((s) => s.id)).toEqual(["s_a", "s_b"]);
+    expect(r.doc.clips.filter((c) => c.track === "t_v1").length).toBe(4);
+    expect(fail(applyBatch(story(), [{ op: "delete", clips: ["@selection"] }], { ...ctx, selection: ["s_a"] })).message).toMatch(/no clips selected/);
+  });
+
+  it("sync_lock: ripples shift scenes, markers and other tracks only when on (default on)", () => {
+    const d = story();
+    const on = ok(applyBatch(d, [{ op: "delete", clips: ["B"], ripple: true }], ctx));
+    expect(on.doc.markers.find((m) => m.id === "k_2")!.frame).toBe(45);
+    const off = ok(applyBatch(d, [{ op: "delete", clips: ["B"], ripple: true }], { ...ctx, sync: false }));
+    expect(off.doc.markers.find((m) => m.id === "k_2")!.frame).toBe(75);
+    expect(clipById(off.doc, "c_song")!.start).toBe(0);
+    expect(clipById(off.doc, "c_c")!.start).toBe(30);
+    const explicitOn = ok(applyBatch(d, [{ op: "delete", clips: ["B"], ripple: true }], { ...ctx, sync: true }));
+    expect(explicitOn.doc).toEqual(on.doc);
+  });
+});
+
+describe("new ops", () => {
+  it("duplicate: after the clips by default (overwrite), at a position, onto a track, with ids", () => {
+    let r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"] }], ctx));
+    const copy = r.doc.clips.find((c) => c.id === r.clips[0])!;
+    expect([copy.start, copy.in, copy.out, copy.name]).toEqual([90, 0, 90, "Intro"]);
+    expect(r.summary).toMatch(/^duplicated “Intro” to 0:03 \(also trimmed “Broll”\)$/);
+    r = ok(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a", "c_b"], at: "end", track: "V2", ids: ["c_a2", "c_b2"] }], ctx));
+    expect(at(r.doc, "c_a2")).toEqual(["t_v2", 210, 0, 90]);
+    expect(at(r.doc, "c_b2")).toEqual(["t_v2", 300, 30, 150]);
+    expect(r.clips).toEqual(["c_a2", "c_b2"]);
+    expect(r.summary).toBe("duplicated “Intro” and “Broll” to 0:07 on V2");
+    expect(fail(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"], track: "A1" }], ctx)).message).toMatch(/must come from audio tracks/);
+    expect(fail(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"], ids: ["c_b"] }], ctx)).message).toMatch(/c_b/);
+    expect(fail(applyBatch(twoClips(), [{ op: "duplicate", clips: ["c_a"], ids: ["c_x", "c_y"] }], ctx)).message).toMatch(/at most one per clip/);
+  });
+
+  it("roll: moves the cut between touching clips (to or by), clamps, refuses gaps and first clips", () => {
+    let r = ok(applyBatch(story(), [{ op: "roll", clip: "B", by: "10f" }], ctx));
+    expect([at(r.doc, "c_a"), at(r.doc, "c_b")]).toEqual([
+      ["t_v1", 0, 30, 70],
+      ["t_v1", 40, 100, 120],
+    ]);
+    expect(r.summary).toBe("rolled the edit between “A” and “B” to 0:01;10");
+    r = ok(applyBatch(story(), [{ op: "roll", clip: "c_b", to: 20 }], ctx));
+    expect([clipEnd(clipById(r.doc, "c_a")!), clipById(r.doc, "c_b")!.start, clipById(r.doc, "c_b")!.in]).toEqual([20, 20, 80]);
+    r = ok(applyBatch(story(), [{ op: "roll", clip: "c_b", to: "end" }], ctx));
+    expect(clipById(r.doc, "c_b")!.start).toBe(59);
+    expect(r.summary).toMatch(/each clip keeps at least a frame/);
+    expect(fail(applyBatch(story(), [{ op: "roll", clip: "A", by: 5 }], ctx))).toMatchObject({ hint: "roll takes the clip AFTER the edit point" });
+    expect(fail(applyBatch(story(), [{ op: "roll", clip: "B" }], ctx)).message).toMatch(/one of them/);
+    expect(fail(applyBatch(twoClips(), [{ op: "move", clips: ["c_b"], by: 10 }, { op: "roll", clip: "c_b", by: 5 }], ctx)).message).toMatch(/don't touch/);
+  });
+
+  it("split_scene: splits the scene there, adds one when none covers it, or refuses with add_if_none false", () => {
+    let r = ok(applyBatch(story(), [{ op: "split_scene", at: 40 }], ctx));
+    expect(r.doc.scenes.map((s) => [s.start, s.end])).toEqual([
+      [0, 30],
+      [30, 40],
+      [40, 60],
+      [60, 90],
+    ]);
+    expect(r.summary).toMatch(/^split scene “Bravo” at 0:01;10/);
+    r = ok(applyBatch(story(), [{ op: "split_scene", at: 30 }], ctx));
+    expect(r.changed).toBe(false);
+    const bare = twoClips();
+    r = ok(applyBatch(bare, [{ op: "split_scene", at: "1s" }], ctx));
+    expect(r.doc.scenes.map((s) => [s.start, s.end])).toEqual([[0, 210]]);
+    expect(r.summary).toMatch(/no scene covered 0:01/);
+    expect(fail(applyBatch(bare, [{ op: "split_scene", at: "1s", add_if_none: false }], ctx))).toMatchObject({ code: "not_found" });
+  });
+
+  it("reorder_scene: moves a scene with its clips and markers; refuses moving before itself", () => {
+    const r = ok(applyBatch(story(), [{ op: "reorder_scene", scene: "Charlie", before: "Alpha" }], ctx));
+    expect([...r.doc.scenes].sort((a, b) => a.start - b.start).map((s) => s.name)).toEqual(["Charlie", "Alpha", "Bravo"]);
+    expect(clipById(r.doc, "c_c")!.start).toBe(0);
+    expect(r.doc.markers.find((m) => m.id === "k_2")!.frame).toBe(15);
+    expect(r.summary).toMatch(/^moved scene “Charlie” before “Alpha” \(now 0:00–0:01/);
+    expect(ok(applyBatch(story(), [{ op: "reorder_scene", scene: "Charlie" }], ctx)).changed).toBe(false);
+    expect(fail(applyBatch(story(), [{ op: "reorder_scene", scene: "Bravo", before: "#2" }], ctx)).message).toMatch(/before itself/);
+  });
+
+  it("reorder_chapter: moves a chapter's scenes, or to the end", () => {
+    const r = ok(applyBatch(story(), [{ op: "reorder_chapter", chapter: "Act 1" }], ctx));
+    expect([...r.doc.scenes].sort((a, b) => a.start - b.start).map((s) => s.name)).toEqual(["Bravo", "Charlie", "Alpha"]);
+    expect(clipById(r.doc, "c_a")!.start).toBe(60);
+    expect(r.summary).toMatch(/^moved chapter “Act 1” to the end/);
+    expect(ok(applyBatch(story(), [{ op: "reorder_chapter", chapter: "Act 2" }], ctx)).changed).toBe(false);
+    expect(fail(applyBatch(story(), [{ op: "reorder_chapter", chapter: "Act 3" }], ctx))).toMatchObject({ code: "not_found", nearest: expect.arrayContaining(["Act 1"]) });
+  });
+
+  it("move_range: rotates a stretch of the timeline; refuses a target inside it", () => {
+    const r = ok(applyBatch(story(), [{ op: "move_range", start: "1s", end: "2s", to: "end" }], ctx));
+    expect(clipById(r.doc, "c_b")!.start).toBe(60);
+    expect(clipById(r.doc, "c_c")!.start).toBe(30);
+    expect(r.summary).toBe("moved 0:01–0:02 (1 s) to 0:02 (cutting “Song.mp3” at its edges)");
+    expect(r.doc.clips.filter((c) => c.media === "m_s").map((c) => [c.start, c.in])).toEqual([
+      [0, 0],
+      [60, 30],
+      [30, 60],
+    ]);
+    expect(fail(applyBatch(story(), [{ op: "move_range", start: 30, end: 60, to: 45 }], ctx)).message).toMatch(/inside the section/);
+    expect(fail(applyBatch(story(), [{ op: "move_range", start: 60, end: 30, to: 0 }], ctx)).message).toMatch(/must be after/);
+  });
+
+  it("move_track: to a position, above or below another; picture tracks stay above audio", () => {
+    let r = ok(applyBatch(story(), [{ op: "move_track", track: "V1", above: "V2" }], ctx));
+    expect(r.doc.tracks.map((t) => t.name)).toEqual(["V2", "V1", "Titles", "A1"]);
+    expect(r.summary).toBe("moved track V1 above V2");
+    r = ok(applyBatch(story(), [{ op: "move_track", track: "Titles", to: 1 }], ctx));
+    expect(r.doc.tracks.map((t) => t.name)).toEqual(["Titles", "V1", "V2", "A1"]);
+    r = ok(applyBatch(story(), [{ op: "add_track", kind: "audio", name: "A2" }, { op: "move_track", track: "A2", above: "A1" }], ctx));
+    expect(r.doc.tracks.map((t) => t.name)).toEqual(["V1", "V2", "Titles", "A2", "A1"]);
+    expect(ok(applyBatch(story(), [{ op: "move_track", track: "V2", below: "Titles" }], ctx)).changed).toBe(false);
+    expect(fail(applyBatch(story(), [{ op: "move_track", track: "V1", to: 4 }], ctx)).message).toMatch(/picture track/);
+    expect(fail(applyBatch(story(), [{ op: "move_track", track: "V1", to: 2, above: "V2" }], ctx)).message).toMatch(/exactly one/);
+    expect(fail(applyBatch(story(), [{ op: "move_track", track: "V1", to: 9 }], ctx)).message).toMatch(/1-4/);
+  });
+});
+
+describe("new fields on existing ops", () => {
+  it("title: preset and backing (the editor's Shade); refuses backing with style.bg", () => {
+    let r = ok(applyBatch(twoClips(), [{ op: "title", text: "Ada Lovelace", preset: "lower_third", backing: true, id: "c_lt" }], ctx));
+    expect(clipById(r.doc, "c_lt")!.generator).toEqual({ kind: "title", text: "Ada Lovelace", align: "lower_third", style: { bg: "rgba(0,0,0,0.55)" } });
+    expect(r.summary).toBe("added lower third “Ada Lovelace” at 0:00 for 3 s");
+    r = ok(applyBatch(twoClips(), [{ op: "title", text: "Big", preset: "title", align: "top", id: "c_big" }], ctx));
+    expect(clipById(r.doc, "c_big")!.generator).toMatchObject({ align: "top", style: { size: 72 } });
+    expect(fail(applyBatch(twoClips(), [{ op: "title", text: "x", backing: true, style: { bg: "#000000" } }], ctx)).message).toMatch(/backing or style.bg/);
+  });
+
+  it("title: makes a Titles track when there is no unlocked overlay track", () => {
+    const d = twoClips();
+    d.tracks = d.tracks.filter((t) => t.id !== "t_o1");
+    const r = ok(applyBatch(d, [{ op: "title", text: "Hi", id: "c_hi" }], ctx));
+    expect(r.doc.tracks.find((t) => t.id === clipById(r.doc, "c_hi")!.track)!.kind).toBe("overlay");
+    expect(r.summary).toMatch(/on a new .* track/);
+  });
+
+  it("set_clip: backing on/off, style.bg null removes the box, solid fills solids, ripple with speed", () => {
+    let r = ok(applyBatch(twoClips(), [{ op: "title", text: "Hi", id: "c_t", backing: true }, { op: "set_clip", clips: ["c_t"], backing: false }], ctx));
+    expect(clipById(r.doc, "c_t")!.generator).not.toHaveProperty("style");
+    r = ok(applyBatch(twoClips(), [{ op: "title", text: "Hi", id: "c_t", style: { bg: "#000000", color: "#FFFFFF" } }, { op: "set_clip", clips: ["c_t"], style: { bg: null } }], ctx));
+    expect(clipById(r.doc, "c_t")!.generator).toMatchObject({ style: { color: "#FFFFFF" } });
+    expect((clipById(r.doc, "c_t")!.generator as { style: object }).style).not.toHaveProperty("bg");
+    expect(r.results[1].summary).toBe("set title “Hi” to no backing box");
+    r = ok(applyBatch(twoClips(), [{ op: "add_clip", solid: "#1E90FF", track: "V2", start: 0, duration: 30, id: "c_sol" }, { op: "set_clip", clips: ["c_sol"], solid: "#FF00FF", color: "#00FF00" }], ctx));
+    expect(clipById(r.doc, "c_sol")).toMatchObject({ generator: { kind: "solid", color: "#FF00FF" }, color: "#00FF00" });
+    expect(fail(applyBatch(twoClips(), [{ op: "set_clip", clips: ["c_a"], solid: "#FF00FF" }], ctx)).message).toMatch(/not a solid color clip/);
+    r = ok(applyBatch(twoClips(), [{ op: "set_clip", clips: ["c_a"], speed: 2, ripple: false }], ctx));
+    expect(clipEnd(clipById(r.doc, "c_a")!)).toBe(45);
+    expect(clipById(r.doc, "c_b")!.start).toBe(90);
+    expect(r.summary).toMatch(/later clips stay put/);
+    expect(fail(applyBatch(twoClips(), [{ op: "set_clip", clips: ["c_a"], ripple: true, volume: 1 }], ctx)).message).toMatch(/only goes with speed/);
+  });
+
+  it("trim: by a signed offset on an edge", () => {
+    let r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "end", by: "-1s" }], ctx));
+    expect(clipEnd(clipById(r.doc, "c_b")!)).toBe(180);
+    r = ok(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "start", by: "+10f", ripple: false }], ctx));
+    expect(clipById(r.doc, "c_b")).toMatchObject({ start: 100, in: 40 });
+    expect(fail(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", by: 10 }], ctx)).message).toMatch(/needs edge/);
+    expect(fail(applyBatch(twoClips(), [{ op: "trim", clip: "c_b", edge: "end", by: 10, to: 20 }], ctx)).message).toMatch(/to or by/);
+  });
+
+  it("move: track_shift (+1 = up on screen, audio too), clamped and said so", () => {
+    let r = ok(applyBatch(story(), [{ op: "move", clips: ["c_a"], track_shift: 1 }], ctx));
+    expect(clipById(r.doc, "c_a")!.track).toBe("t_v2");
+    r = ok(applyBatch(story(), [{ op: "move", clips: ["c_a"], track_shift: 5 }], ctx));
+    expect(clipById(r.doc, "c_a")!.track).toBe("t_o1");
+    expect(r.summary).toMatch(/only 2 tracks up/);
+    r = ok(applyBatch(story(), [{ op: "add_track", kind: "audio", name: "A2" }, { op: "move", clips: ["c_song"], track_shift: -1 }], ctx));
+    expect(r.doc.tracks.find((t) => t.id === clipById(r.doc, "c_song")!.track)!.name).toBe("A2");
+    expect(fail(applyBatch(story(), [{ op: "move", clips: ["c_a"], track_shift: -1 }], ctx)).message).toMatch(/no picture track below/);
+    expect(fail(applyBatch(story(), [{ op: "move", clips: ["c_a"], track_shift: 1, track: "V2" }], ctx)).message).toMatch(/track or track_shift/);
+  });
+
+  it("remove_track: with_clips deletes a track and its clips; without it a track with clips is refused", () => {
+    const r = ok(applyBatch(story(), [{ op: "remove_track", track: "A1", with_clips: true }], ctx));
+    expect(r.doc.tracks.some((t) => t.id === "t_a1")).toBe(false);
+    expect(clipById(r.doc, "c_song")).toBeUndefined();
+    expect(r.summary).toBe("removed track A1 and its clip “Song.mp3”");
+    expect(fail(applyBatch(story(), [{ op: "remove_track", track: "A1" }], ctx)).message).toMatch(/with_clips: true/);
+  });
+
+  it("set_scene: roll moves the neighbour sharing the boundary; without it the scene is held", () => {
+    let r = ok(applyBatch(story(), [{ op: "set_scene", scene: "Bravo", end: 70, roll: true }], ctx));
+    expect(r.doc.scenes.map((s) => [s.id, s.start, s.end])).toEqual([
+      ["s_a", 0, 30],
+      ["s_b", 30, 70],
+      ["s_c", 70, 90],
+    ]);
+    r = ok(applyBatch(story(), [{ op: "set_scene", scene: "Bravo", start: 20, end: 70 }], ctx));
+    expect(r.summary).toBe("left scene “Bravo” as it was (held at 0:01–0:02 by its neighbours; roll: true moves them too)");
+    expect(fail(applyBatch(story(), [{ op: "set_scene", scene: "Bravo", roll: true, name: "B" }], ctx)).message).toMatch(/roll only goes with start or end/);
+  });
+
+  it('scenes_from_clips: name_from_clips false names them "Scene N"', () => {
+    let r = ok(applyBatch(twoClips(), [{ op: "scenes_from_clips", name_from_clips: false }], ctx));
+    expect([...r.doc.scenes].sort((a, b) => a.start - b.start).map((s) => s.name)).toEqual(["Scene 1", "Scene 2"]);
+    r = ok(applyBatch(twoClips(), [{ op: "scenes_from_clips" }], ctx));
+    expect([...r.doc.scenes].sort((a, b) => a.start - b.start).map((s) => s.name)).toEqual(["Intro", "Broll"]);
+    expect(fail(applyBatch(story(), [{ op: "scenes_from_clips", track: "Titles" }], ctx)).message).toMatch(/No new scenes/);
+  });
+
+  it("set_sequence: size changes with clips; fps only on an empty cut; even sizes", () => {
+    const r = ok(applyBatch(twoClips(), [{ op: "set_sequence", width: 1080, height: 1920 }], ctx));
+    expect(r.doc).toMatchObject({ width: 1080, height: 1920 });
+    expect(r.summary).toBe("set the sequence to 1080×1920");
+    expect(fail(applyBatch(twoClips(), [{ op: "set_sequence", width: 1081 }], ctx)).message).toMatch(/even/);
+    expect(fail(applyBatch(twoClips(), [{ op: "set_sequence", fps: 25 }], ctx)).message).toMatch(/no clips/);
+  });
+});
+
+describe("revert: keptFields", () => {
+  it("names each change it left alone", () => {
+    const pre = normalizeDoc(story());
+    const post = ok(applyBatch(pre, [{ op: "set_clip", clips: ["c_a"], volume: 0.5 }, { op: "set_scene", scene: "Bravo", name: "B2" }, { op: "set_sequence", background: "#101010" }], ctx)).doc;
+    let human = { ...post, background: "#202020", clips: post.clips.map((c) => (c.id === "c_a" ? { ...c, volume: 0.25 } : c)) };
+    human = { ...human, scenes: human.scenes.map((s) => (s.id === "s_b" ? { ...s, start: 35 } : s)) };
+    const r = revertWrites(human, [diffDocs(pre, post)]);
+    expect(r.keptFields.sort()).toEqual(["clip c_a volume", "doc background"]);
+    expect(r.kept).toBe(2);
+    expect(r.doc.scenes.find((s) => s.id === "s_b")!.name).toBe("Bravo");
+    const clean = revertWrites(post, [diffDocs(pre, post)]);
+    expect(clean.keptFields).toEqual([]);
   });
 });

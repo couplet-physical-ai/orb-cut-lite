@@ -118,6 +118,36 @@ export async function toCut(cut: CutRow, role: Role): Promise<Cut> {
   };
 }
 
+/**
+ * Create a cut owned by `caller` (POST /api/cuts and MCP `cut_create`): `doc` seeds it (validated,
+ * 422 when broken; default `emptyDoc()`); `imported` marks the first version as an import.
+ */
+export async function createCut(caller: Caller, p: { name: string; description?: string; doc: unknown; imported: boolean }): Promise<CutRow> {
+  let doc: CutDoc = emptyDoc();
+  if (p.doc) {
+    doc = normalizeDoc(p.doc as CutDoc);
+    const v = validateDoc(doc);
+    if (!v.ok) throw invalidDoc(v.errors);
+  }
+  await ensureUser(caller);
+  let duration: number | null = null;
+  try {
+    duration = sequenceDuration(doc);
+  } catch {
+    /* leave the cache empty */
+  }
+  const row = await one<CutRow>(`insert into cuts (name, description, owner_email, duration_frames, fps) values ($1, $2, $3, $4, $5) returning *`, [
+    p.name,
+    p.description ?? "",
+    caller.email,
+    duration,
+    typeof doc.fps === "number" ? doc.fps : null,
+  ]);
+  await seedCutState(row.id, doc, { name: row.name, description: row.description });
+  await snapshotCut(row.id, { kind: p.imported ? "import" : "auto", summary: p.imported ? "imported the cut" : "created the cut", by: { email: caller.email, name: caller.name } }).catch(warn("first version"));
+  return row;
+}
+
 /** a person's writes through the API, attributed to them */
 function originOf(caller: Caller): ServerOrigin {
   return { by: caller.email, name: caller.name, kind: "human" };
@@ -150,7 +180,7 @@ async function readBoundedJson<T>(c: Context, schema: ZodType<T>, limit: number)
   return r.data;
 }
 
-function invalidDoc(errors: { path: string; message: string }[]) {
+export function invalidDoc(errors: { path: string; message: string }[]) {
   return apiError(422, "The doc is not a valid orb-cut/1 document.", { code: "invalid_doc", errors: errors.slice(0, 50) });
 }
 
@@ -363,28 +393,7 @@ export function registerCutRoutes(app: Hono<AppEnv>): void {
   app.post("/api/cuts", async (c) => {
     const caller = requireCaller(c);
     const body = await readBoundedJson(c, createSchema, COLLAB_LIMITS.maxUpdateBytes);
-    let doc: CutDoc = emptyDoc();
-    if (body.doc) {
-      doc = normalizeDoc(body.doc);
-      const v = validateDoc(doc);
-      if (!v.ok) throw invalidDoc(v.errors);
-    }
-    await ensureUser(caller);
-    let duration: number | null = null;
-    try {
-      duration = sequenceDuration(doc);
-    } catch {
-      /* leave the cache empty */
-    }
-    const row = await one<CutRow>(`insert into cuts (name, description, owner_email, duration_frames, fps) values ($1, $2, $3, $4, $5) returning *`, [
-      body.name,
-      body.description ?? "",
-      caller.email,
-      duration,
-      typeof doc.fps === "number" ? doc.fps : null,
-    ]);
-    await seedCutState(row.id, doc, { name: row.name, description: row.description });
-    await snapshotCut(row.id, { kind: body.doc ? "import" : "auto", summary: body.doc ? "imported the cut" : "created the cut", by: { email: caller.email, name: caller.name } }).catch(warn("first version"));
+    const row = await createCut(caller, { name: body.name, description: body.description, doc: body.doc ?? null, imported: !!body.doc });
     return c.json(await toCut(row, "owner"), 201);
   });
 

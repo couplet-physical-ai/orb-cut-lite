@@ -73,7 +73,7 @@ function groupShift(cur: Fields, op: { set: Fields; prevSet: Fields }, group: st
 }
 
 /** the field patch of a set/doc undo op restricted to fields still holding the run's value */
-function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet: Fields; prevUnset?: string[] }, group?: string[]): { set: Fields; unset: string[]; prevSet: Fields; prevUnset: string[]; dropped: number } {
+function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet: Fields; prevUnset?: string[] }, group?: string[]): { set: Fields; unset: string[]; prevSet: Fields; prevUnset: string[]; dropped: number; droppedKeys: string[] } {
   // in an undo op, prevSet/prevUnset describe the doc as the run left it
   const runValue = (k: string): { has: boolean; v: unknown } => (op.prevUnset?.includes(k) ? { has: false, v: undefined } : { has: k in op.prevSet, v: op.prevSet[k] });
   const untouched = (k: string): boolean => {
@@ -83,7 +83,7 @@ function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet
   };
   const keys = [...Object.keys(op.set), ...(op.unset ?? [])];
   const groupOk = !group || group.filter((k) => keys.includes(k)).every(untouched);
-  const out = { set: {} as Fields, unset: [] as string[], prevSet: {} as Fields, prevUnset: [] as string[], dropped: 0 };
+  const out = { set: {} as Fields, unset: [] as string[], prevSet: {} as Fields, prevUnset: [] as string[], dropped: 0, droppedKeys: [] as string[] };
   // the group changed since, but the run only shifted it: undo the shift on the live values
   const shift = group && !groupOk ? groupShift(cur, op, group) : null;
   for (const k of keys) {
@@ -97,6 +97,7 @@ function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet
     const ok = group?.includes(k) ? groupOk : untouched(k);
     if (!ok) {
       out.dropped++;
+      out.droppedKeys.push(k);
       continue;
     }
     if (k in op.set) out.set[k] = op.set[k];
@@ -108,10 +109,17 @@ function keepUnchanged(cur: Fields, op: { set: Fields; unset?: string[]; prevSet
   return out;
 }
 
-/** undo ops (already inverted) filtered against `cur`; `kept` counts changes left alone */
-export function filterUndo(undo: readonly Op[], cur: CutDoc): { ops: Op[]; kept: number } {
+/** "clip", "scene", … for a collection (keptFields) */
+const NOUN: Record<Collection, string> = { tracks: "track", clips: "clip", scenes: "scene", chapters: "chapter", markers: "marker" };
+
+/**
+ * undo ops (already inverted) filtered against `cur`; `kept` counts changes left alone and
+ * `keptFields` names them: "clip c_ab12 start", "scene s_x end", "doc width", or the entity alone
+ * ("clip c_ab12") when the run added it and it changed since, or deleted it and its id is taken.
+ */
+export function filterUndo(undo: readonly Op[], cur: CutDoc): { ops: Op[]; kept: number; keptFields: string[] } {
   const ops: Op[] = [];
-  let kept = 0;
+  const keptFields: string[] = [];
   for (const op of undo) {
     switch (op.t) {
       case "remove": {
@@ -119,23 +127,23 @@ export function filterUndo(undo: readonly Op[], cur: CutDoc): { ops: Op[]; kept:
         const e = entityOf(cur, op.coll, op.entity.id);
         if (!e) continue;
         if (same(e, op.entity)) ops.push(op);
-        else kept++;
+        else keptFields.push(`${NOUN[op.coll]} ${op.entity.id}`);
         break;
       }
       case "add": {
         // the run deleted this entity: bring it back unless its id is taken again
-        if (entityOf(cur, op.coll, op.entity.id)) kept++;
+        if (entityOf(cur, op.coll, op.entity.id)) keptFields.push(`${NOUN[op.coll]} ${op.entity.id}`);
         else ops.push(op);
         break;
       }
       case "set": {
         const e = entityOf(cur, op.coll, op.id);
         if (!e) {
-          kept++;
+          keptFields.push(`${NOUN[op.coll]} ${op.id}`);
           continue;
         }
         const r = keepUnchanged(e, op, ATOMIC[op.coll]);
-        kept += r.dropped;
+        for (const k of r.droppedKeys) keptFields.push(`${NOUN[op.coll]} ${op.id} ${k}`);
         if (Object.keys(r.set).length || r.unset.length) {
           const next: Op = { t: "set", coll: op.coll, id: op.id, set: r.set, prevSet: r.prevSet };
           if (r.unset.length) next.unset = r.unset;
@@ -146,7 +154,7 @@ export function filterUndo(undo: readonly Op[], cur: CutDoc): { ops: Op[]; kept:
       }
       case "doc": {
         const r = keepUnchanged(cur as unknown as Fields, op);
-        kept += r.dropped;
+        for (const k of r.droppedKeys) keptFields.push(`doc ${k}`);
         if (Object.keys(r.set).length || r.unset.length) {
           const next: Op = { t: "doc", set: r.set, prevSet: r.prevSet };
           if (r.unset.length) next.unset = r.unset;
@@ -161,7 +169,7 @@ export function filterUndo(undo: readonly Op[], cur: CutDoc): { ops: Op[]; kept:
       }
     }
   }
-  return { ops, kept };
+  return { ops, kept: keptFields.length, keptFields };
 }
 
 export interface RevertResult {
@@ -170,6 +178,8 @@ export interface RevertResult {
   reverted: number;
   /** run changes left alone because someone changed them since */
   kept: number;
+  /** which: "clip c_ab12 start", "scene s_x end", "doc width" (newest write first) */
+  keptFields: string[];
   /** the result is valid by the model's rules */
   ok: boolean;
 }
@@ -181,16 +191,16 @@ export interface RevertResult {
 export function revertWrites(current: CutDoc, writes: readonly (readonly Op[])[]): RevertResult {
   let doc = current;
   let reverted = 0;
-  let kept = 0;
+  const keptFields: string[] = [];
   let ok = true;
   for (let i = writes.length - 1; i >= 0; i--) {
     const f = filterUndo(invertOps(writes[i]), doc);
-    kept += f.kept;
+    keptFields.push(...f.keptFields);
     if (!f.ops.length) continue;
     const m = rebaseOnto(doc, f.ops);
     reverted += f.ops.length - m.skipped.length;
     doc = m.doc;
     ok = m.ok;
   }
-  return { doc, reverted, kept, ok };
+  return { doc, reverted, kept: keptFields.length, keptFields, ok };
 }

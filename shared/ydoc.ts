@@ -161,11 +161,15 @@ export function cloneJson<T>(v: T): T {
   return v === null || typeof v !== "object" ? v : (JSON.parse(JSON.stringify(v)) as T);
 }
 
-/** JSON-equal (the model's `same`) */
+/**
+ * JSON-equal (the model's `same`), whatever the order of object keys: a value that went through
+ * Postgres jsonb (versions) or another JSON writer comes back with its keys reordered, and that is
+ * not a change (writing it would log "changed a clip" for nothing).
+ */
 export function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  return JSON.stringify(a) === JSON.stringify(b) || stableJson(a) === stableJson(b);
 }
 
 // ---------------------------------------------------------------- read

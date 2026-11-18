@@ -27,7 +27,6 @@ import {
   statusOf,
   TIME_EXAMPLES,
   type CapabilityDef,
-  type OpName,
 } from "../../shared/capabilities";
 import { commandSpecs, GLOBAL_FLAGS, inputJsonSchema, opCommandSpecs } from "../../shared/capabilities/cli";
 import { CLI_DONE } from "../../shared/capabilities/status-cli";
@@ -176,46 +175,20 @@ describe("the registry", () => {
 });
 
 describe("edit ops", () => {
-  const serverOps = SERVER_OP_SCHEMAS as unknown as Record<string, z.ZodType>;
-
-  it("cover every op the server implements, with the same fields or more", () => {
-    for (const op of SERVER_OP_NAMES) {
-      expect(OP_NAMES, `server op ${op} is missing from shared/capabilities/ops.ts`).toContain(op);
-      expect(OP_INFO[op as OpName].status, `${op} is implemented: status core`).toBe("core");
-    }
+  it("are ONE vocabulary: the server re-exports the shared schemas", () => {
+    expect(SERVER_OP_SCHEMAS).toBe(OP_SCHEMAS);
+    expect(SERVER_OP_NAMES).toEqual(OP_NAMES);
+    expect(OP_NAMES.length).toBe(31);
   });
 
-  it("mark exactly the fields and ops the server does not have yet as pending / new", () => {
+  it("are all implemented: status core, nothing pending, no (PENDING) left in the docs", () => {
     const problems: string[] = [];
     for (const op of OP_NAMES) {
       const info = OP_INFO[op];
-      if (info.status === "new") {
-        if (serverOps[op]) problems.push(`${op}: the server implements it now: set status "core"`);
-        continue;
-      }
-      const server = serverOps[op];
-      if (!server) {
-        problems.push(`${op}: status core but the server has no such op`);
-        continue;
-      }
-      const mine = Object.keys(propsOf(OP_SCHEMAS[op]));
-      const theirs = Object.keys(propsOf(server));
-      for (const f of theirs) if (!mine.includes(f)) problems.push(`${op}.${f}: the server accepts it, shared/capabilities/ops.ts does not`);
-      const extra = mine.filter((f) => !theirs.includes(f)).sort();
-      const pending = (info.pending ?? []).filter((p) => !p.includes(".") && !p.includes("=")).sort();
-      if (JSON.stringify(extra) !== JSON.stringify(pending)) problems.push(`${op}: fields only in shared ${JSON.stringify(extra)} must equal pending ${JSON.stringify(pending)}`);
-    }
-    expect(problems).toEqual([]);
-  });
-
-  it("say PENDING in the docs of exactly the pending fields", () => {
-    const problems: string[] = [];
-    for (const op of OP_NAMES) {
-      const pending = new Set((OP_INFO[op].pending ?? []).filter((p) => !p.includes(".") && !p.includes("=")));
-      for (const [f, p] of Object.entries(propsOf(OP_SCHEMAS[op]))) {
-        const says = /\(PENDING/.test(p.description ?? "");
-        if (pending.has(f) !== says) problems.push(`${op}.${f}: ${pending.has(f) ? "pending but its description does not say (PENDING)" : "says (PENDING) but is not pending"}`);
-      }
+      if (info.status !== "core") problems.push(`${op}: status ${info.status}, the server implements every op: set "core"`);
+      if (info.pending?.length) problems.push(`${op}: pending ${JSON.stringify(info.pending)}, the server implements every field`);
+      if (/\(PENDING/.test(OP_SCHEMAS[op].description ?? "")) problems.push(`${op}: its description still says (PENDING)`);
+      for (const [f, p] of Object.entries(propsOf(OP_SCHEMAS[op]))) if (/\(PENDING/.test(p.description ?? "")) problems.push(`${op}.${f}: its description still says (PENDING)`);
     }
     expect(problems).toEqual([]);
   });

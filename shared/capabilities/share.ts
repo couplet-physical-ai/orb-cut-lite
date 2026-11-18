@@ -22,6 +22,7 @@ export const share_get = capability({
   output: ShareOut,
   annotations: READ,
   role: "viewer",
+  errors: [],
   rest: ["GET /api/cuts/:id/members"],
   cli: { path: ["share"], aliases: [["share", "show"], ["share", "ls"], ["members"]], positionals: [{ field: "cut", label: "CUT", optional: true }] },
   examples: [{ title: "Who has access", mcp: { cut: "Launch teaser" }, cli: "ocl share" }],
@@ -43,7 +44,7 @@ export const share_set = capability({
   input: z.strictObject({
     cut,
     people: z
-      .array(z.strictObject({ email: Email.describe("who"), role: z.enum(["owner", "editor", "viewer"]).describe("their role; owner hands the cut over") }))
+      .array(z.strictObject({ email: Email.describe("their email address (exowatt.com)"), role: z.enum(["owner", "editor", "viewer"]).describe("their role; owner hands the cut over") }))
       .min(1)
       .max(50)
       .optional()
@@ -55,6 +56,7 @@ export const share_set = capability({
   output: ShareOut,
   annotations: SET,
   role: "editor",
+  errors: [],
   rest: ["PUT /api/cuts/:id/members", "PATCH /api/cuts/:id"],
   cli: [
     {
@@ -88,6 +90,7 @@ export const share_remove = capability({
   output: ShareOut,
   annotations: REMOVE,
   role: "viewer",
+  errors: [],
   rest: ["DELETE /api/cuts/:id/members/:email"],
   cli: { path: ["share", "rm"], aliases: [["share", "remove"], ["unshare"]], positionals: [{ field: "cut", label: "CUT", optional: true }, { field: "emails", label: "EMAIL", variadic: true }], confirm: true },
   examples: [{ title: "Remove Ada", mcp: { cut: "Launch teaser", emails: ["ada@exowatt.com"] }, cli: "ocl share rm ada@exowatt.com --yes" }],

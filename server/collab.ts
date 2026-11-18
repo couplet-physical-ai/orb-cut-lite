@@ -406,7 +406,7 @@ export interface VersionedWriteOptions {
 }
 
 export type VersionedWrite =
-  | { ok: true; written: ReturnType<typeof yd.commitCutDoc>; version: SnapshotResult }
+  | { ok: true; written: Awaited<ReturnType<typeof writeCutDoc>>; version: SnapshotResult }
   /** `ifVersion` was stale: nothing written; `current` is the latest version (and its doc) */
   | { ok: false; current: SnapshotResult };
 
@@ -1237,10 +1237,14 @@ export function logEntryFor(origin: ServerOrigin, summary: string): Omit<LogEntr
 
 /**
  * Replace the cut's timeline with `next` the way every writer must: repaired if invalid,
- * minimal diff, one activity-log entry (`summary`), one transaction. Returns the doc as written.
+ * minimal diff, one activity-log entry (`summary`), one transaction. Returns the doc as written (and `before`, the live doc it replaced).
  */
-export async function writeCutDoc(cutId: string, next: CutDoc, origin: ServerOrigin, summary: string): Promise<ReturnType<typeof yd.commitCutDoc>> {
-  return withCutDoc(cutId, origin, (ydoc) => yd.commitCutDoc(ydoc, next, { origin, log: logEntryFor(origin, summary) }));
+export async function writeCutDoc(cutId: string, next: CutDoc, origin: ServerOrigin, summary: string): Promise<ReturnType<typeof yd.commitCutDoc> & { before: CutDoc }> {
+  return withCutDoc(cutId, origin, (ydoc) => {
+    // the live doc right before this write, read in the same transaction (undo / batch ops)
+    const before = yd.ydocToCutDoc(ydoc);
+    return { ...yd.commitCutDoc(ydoc, next, { origin, log: logEntryFor(origin, summary) }), before };
+  });
 }
 
 /** the cut's timeline JSON: from memory when the doc is open, else from the stored state */

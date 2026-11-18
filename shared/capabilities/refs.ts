@@ -8,7 +8,7 @@
  */
 import { z } from "zod";
 
-export const CUT_REF_HELP = "the cut: its id (UUID), a unique id prefix (8+ characters), its editor URL (…/c/<id>), or its exact name (case-insensitive; must be unique among the cuts you can open)";
+export const CUT_REF_HELP = "its id (UUID), a unique id prefix (8+ characters), its editor URL (…/c/<id>), or its exact name (case-insensitive; must be unique among the cuts you can open)";
 export const CLIP_REF_HELP =
   'a clip: its id ("c_…"), its exact name, its title text, or its media\'s name when only one clip uses that media; or "<track>@<time>" (the clip on that track at that time, e.g. "V1@2s"), "<track>#<n>" (the n-th clip on that track, 1-based, in time order, e.g. "V1#3"), or "@selection" (the clips you have selected in the open editor)';
 export const TRACK_REF_HELP = 'a track: its id ("t_…"), its name ("V1", "Titles", "A1"; case-insensitive), or "#<n>" (n-th in cut_get order, 1-based)';

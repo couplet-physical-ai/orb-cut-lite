@@ -1,7 +1,8 @@
 /**
  * Terminal I/O for the CLI: results go to stdout (or one JSON document with --json), status,
  * progress and errors to stderr, so `ocl ls --json | jq` and `ocl export … > log` stay clean.
- * Progress redraws one line on a TTY and prints sparse lines otherwise.
+ * Progress, spinners and colour only on a terminal (stderr), never with --json or --quiet;
+ * `NO_COLOR` turns colour off. --quiet prints nothing but errors (and the --json result).
  */
 import type { Readable, Writable } from "node:stream";
 
@@ -45,37 +46,64 @@ export class Out {
   constructor(
     readonly io: Io,
     readonly asJson: boolean,
+    readonly quiet = false,
   ) {
     const noColor = !!io.env.NO_COLOR || io.env.TERM === "dumb";
     this.c = colors(!noColor && !!io.stdout.isTTY);
     this.ec = colors(!noColor && !!io.stderr.isTTY);
   }
 
-  /** a result line on stdout */
+  /** a result line on stdout (not with --quiet) */
   line(s = ""): void {
+    if (this.quiet) return;
     this.io.stdout.write(`${s}\n`);
   }
 
-  /** the result as JSON on stdout */
+  /** raw result text on stdout (not with --quiet) */
+  write(s: string): void {
+    if (this.quiet) return;
+    this.io.stdout.write(s);
+  }
+
+  /** the result as JSON on stdout (also with --quiet) */
   json(v: unknown): void {
     this.io.stdout.write(`${JSON.stringify(v, null, 2)}\n`);
   }
 
-  /** a status line on stderr (never mixed into results) */
+  /** a status line on stderr (never mixed into results; not with --quiet) */
   info(s = ""): void {
+    if (this.quiet) return;
+    this.io.stderr.write(`${s}\n`);
+  }
+
+  /** a status line on stderr only for people at a terminal (never with --json / --quiet) */
+  note(s: string): void {
+    if (this.quiet || this.asJson || !this.tty) return;
     this.io.stderr.write(`${s}\n`);
   }
 
   warn(s: string): void {
-    this.io.stderr.write(`${this.ec.yellow("warning:")} ${s}\n`);
+    if (this.quiet) return;
+    // on a terminal a progress line may be drawn: start clean
+    this.io.stderr.write(`${this.tty ? "\r\x1b[2K" : ""}${this.ec.yellow("warning:")} ${s}\n`);
+  }
+
+  /** an error line on stderr (always) */
+  error(s: string): void {
+    this.io.stderr.write(`${s}\n`);
   }
 
   get tty(): boolean {
     return !!this.io.stderr.isTTY;
   }
 
+  /** progress is drawn only on a terminal, never with --json / --quiet */
+  get showProgress(): boolean {
+    return this.tty && !this.asJson && !this.quiet;
+  }
+
   progress(label: string): Progress {
-    return new Progress(this, label);
+    return new Progress(this, label, this.showProgress);
   }
 }
 
@@ -141,16 +169,16 @@ export function truncate(s: string, n: number): string {
 
 // ---------------------------------------------------------------- progress
 
-/** One progress line: redrawn in place on a TTY, a line per 10 % (and the end) otherwise. */
+/** One progress line, redrawn in place on a terminal; silent otherwise (`on` false). */
 export class Progress {
   private lastDraw = 0;
-  private lastBucket = -1;
   private started = Date.now();
   private drawn = false;
 
   constructor(
     private readonly out: Out,
     private label: string,
+    private readonly on = true,
   ) {}
 
   setLabel(label: string): void {
@@ -159,40 +187,29 @@ export class Progress {
 
   /** done/total bytes (or units); total 0 = unknown */
   update(done: number, total: number, unit: "bytes" | "count" = "bytes", force = false): void {
+    if (!this.on) return;
     const now = Date.now();
     const pct = total > 0 ? Math.min(100, Math.floor((100 * done) / total)) : null;
-    if (this.out.tty) {
-      if (!force && now - this.lastDraw < 100) return;
-      this.lastDraw = now;
-      const secs = Math.max(0.001, (now - this.started) / 1000);
-      const amount = unit === "bytes" ? `${bytes(done)}${total ? ` / ${bytes(total)}` : ""}  ${bytes(done / secs)}/s` : `${done}${total ? ` / ${total}` : ""}`;
-      const bar = pct === null ? "" : `${bar20(pct)} ${String(pct).padStart(3)}%  `;
-      this.out.io.stderr.write(`\r\x1b[2K${this.label}  ${bar}${amount}`);
-      this.drawn = true;
-      return;
-    }
-    const bucket = pct === null ? -1 : Math.floor(pct / 10);
-    if (bucket === this.lastBucket || (pct === null && !force)) return;
-    this.lastBucket = bucket;
-    this.out.info(`${this.label}: ${pct ?? "?"}%`);
+    if (!force && now - this.lastDraw < 100) return;
+    this.lastDraw = now;
+    const secs = Math.max(0.001, (now - this.started) / 1000);
+    const amount = unit === "bytes" ? `${bytes(done)}${total ? ` / ${bytes(total)}` : ""}  ${bytes(done / secs)}/s` : `${done}${total ? ` / ${total}` : ""}`;
+    const bar = pct === null ? "" : `${bar20(pct)} ${String(pct).padStart(3)}%  `;
+    this.out.io.stderr.write(`\r\x1b[2K${this.label}  ${bar}${amount}`);
+    this.drawn = true;
   }
 
   /** a free-form status (render steps) */
   status(text: string): void {
-    if (this.out.tty) {
-      this.out.io.stderr.write(`\r\x1b[2K${this.label}  ${text}`);
-      this.drawn = true;
-    } else if (text !== this.lastText) {
-      this.out.info(`${this.label}: ${text}`);
-    }
-    this.lastText = text;
+    if (!this.on) return;
+    this.out.io.stderr.write(`\r\x1b[2K${this.label}  ${text}`);
+    this.drawn = true;
   }
-  private lastText = "";
 
-  /** end the line (the next output starts on a fresh line) */
+  /** end the line (the next output starts on a fresh line); `final` is a status line for people at a terminal */
   done(final?: string): void {
-    if (this.out.tty && this.drawn) this.out.io.stderr.write(`\r\x1b[2K`);
-    if (final) this.out.info(final);
+    if (this.on && this.drawn) this.out.io.stderr.write(`\r\x1b[2K`);
+    if (final && this.on) this.out.info(final);
     this.drawn = false;
   }
 }

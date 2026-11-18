@@ -1,13 +1,12 @@
-/** Pure pieces of the CLI: config resolution, the MCP answer parser, op files, the chat follower. */
+/** Pure pieces of the CLI: config resolution, the MCP answer parser, op batches, the chat follower. */
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { authHeaders, configPath, DEFAULT_URL, loadConfig, normalizeUrl, resolveIdentity, resolveServerUrl, saveConfig } from "../../cli/config";
 import { cutIdFromUrl } from "../../cli/context";
-import { parseOps } from "../../cli/commands/edit";
-import { slug } from "../../cli/commands/export";
-import { mimeFor } from "../../cli/commands/upload";
+import { normalizeOps } from "../../cli/edit";
+import { mimeFor, slug } from "../../cli/files";
 import { ChatFollower, wsUrlFor } from "../../cli/live";
 import { parseRpcAnswer } from "../../cli/mcp";
 import { ago, bytes, clock, table } from "../../cli/output";
@@ -25,16 +24,19 @@ describe("config", () => {
     expect(() => normalizeUrl("  ")).toThrow(/empty/);
   });
 
-  it("picks the server: flag > env > config > default", () => {
+  it("picks the server: flag > OCL_URL > ORB_CUT_LITE_URL > config > default", () => {
+    expect(resolveServerUrl(undefined, { OCL_URL: "localhost:3", ORB_CUT_LITE_URL: "localhost:1" }, {})).toBe("http://localhost:3");
     expect(resolveServerUrl(undefined, {}, {})).toBe(DEFAULT_URL);
     expect(resolveServerUrl(undefined, {}, { url: "http://127.0.0.1:8790" })).toBe("http://127.0.0.1:8790");
     expect(resolveServerUrl(undefined, { ORB_CUT_LITE_URL: "localhost:1" }, { url: "http://127.0.0.1:8790" })).toBe("http://localhost:1");
     expect(resolveServerUrl("localhost:2", { ORB_CUT_LITE_URL: "localhost:1" }, {})).toBe("http://localhost:2");
   });
 
-  it("picks the identity: --as > ORB_CUT_LITE_KEY > saved key > ORB_CUT_LITE_AS > saved dev_user", () => {
+  it("picks the identity: --as > OCL_KEY > ORB_CUT_LITE_KEY > saved key > OCL_AS > ORB_CUT_LITE_AS > saved dev_user", () => {
     const url = "http://127.0.0.1:8790";
     const cfg = { servers: { [url]: { key: GOOD_KEY, dev_user: "me@exowatt.com" } } };
+    expect(resolveIdentity(url, undefined, { OCL_KEY: "ocl_a", ORB_CUT_LITE_KEY: "ocl_b" }, cfg)).toMatchObject({ kind: "key", key: "ocl_a", source: "env", env: "OCL_KEY" });
+    expect(resolveIdentity(url, undefined, { OCL_AS: "x@exowatt.com", ORB_CUT_LITE_AS: "y@exowatt.com" }, {})).toMatchObject({ kind: "dev", email: "x@exowatt.com", env: "OCL_AS" });
     expect(resolveIdentity(url, "Alice@Exowatt.com", { ORB_CUT_LITE_KEY: "ocl_x" }, cfg)).toEqual({ kind: "dev", email: "alice@exowatt.com", source: "flag" });
     expect(resolveIdentity(url, undefined, { ORB_CUT_LITE_KEY: "ocl_env" }, cfg)).toMatchObject({ kind: "key", key: "ocl_env", source: "env" });
     expect(resolveIdentity(url, undefined, {}, cfg)).toMatchObject({ kind: "key", key: GOOD_KEY, source: "config" });
@@ -72,10 +74,12 @@ describe("helpers", () => {
     expect(() => parseRpcAnswer("", "text/event-stream")).toThrow(/no result/);
   });
 
-  it("reads op batches as an array or {ops}", () => {
-    expect(parseOps('[{"op":"split","at":"2s"}]', "f")).toEqual([{ op: "split", at: "2s" }]);
-    expect(parseOps('{"ops":[{"op":"split","at":"2s"}]}', "f")).toHaveLength(1);
-    expect(() => parseOps('{"op":"split"}', "f")).toThrow(/JSON array of ops/);
+  it("reads op batches as an array, {ops} or one op", () => {
+    expect(normalizeOps([{ op: "split", at: "2s" }])).toEqual([{ op: "split", at: "2s" }]);
+    expect(normalizeOps({ ops: [{ op: "split", at: "2s" }] })).toHaveLength(1);
+    expect(normalizeOps({ op: "split", at: "2s" })).toEqual([{ op: "split", at: "2s" }]);
+    expect(() => normalizeOps({ nope: 1 })).toThrow(/JSON array of ops/);
+    expect(() => normalizeOps([])).toThrow(/has no ops/);
   });
 
   it("formats sizes, clocks, ages and tables", () => {

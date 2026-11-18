@@ -21,9 +21,10 @@
  */
 import type { ContentBlockParam, Message, MessageParam, TextBlockParam, Tool, ToolResultBlockParam, ToolUseBlock } from "@anthropic-ai/sdk/resources/messages";
 import { normalizeDoc, sequenceDuration } from "../../shared/model/doc";
+import { describeChange } from "../../shared/model/describe";
 import { diffDocs, type Op } from "../../shared/model/ops";
 import type { CutDoc, CutMedia } from "../../shared/model/types";
-import { AGENT_COLOR, AGENT_LIMITS, AGENT_MODELS, AGENT_PERSON, type AgentModel, type AgentRun, type AgentRunStatus } from "../../shared/protocol/agent";
+import { AGENT_COLOR, AGENT_LIMITS, AGENT_MODELS, AGENT_PERSON, type AgentModel, type AgentRun, type AgentRunStatus, type AgentVia } from "../../shared/protocol/agent";
 import { normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import { JOB_LINGER_MS, type ChatMessage, type JobState } from "../../shared/protocol/collab";
 import { roleCanEdit, type Role } from "../../shared/protocol/cuts";
@@ -93,7 +94,7 @@ function toolDefs(canEdit: boolean): Tool[] {
       {
         name: "edit",
         description:
-          "Edit the live timeline with a batch of operations, applied in order and atomically (all or nothing), validated by the editor's own rules, and shown to everyone at once as one change under your name. Keep each batch to one understandable change. Clip/track/scene refs take ids or exact names; new clips can get an id (c_…) so later ops in the same batch can refer to them. On failure nothing is written and you get the errors: fix and retry.",
+          "Edit the live timeline with a batch of operations, applied in order and atomically (all or nothing), validated by the editor's own rules, and shown to everyone at once as one change under your name. Keep each batch to one understandable change. Refs take ids, exact names (clips also by title text or media name), \"V1@2s\" (the clip on V1 at 2 s), \"V1#3\" (the 3rd clip on V1), \"#2\" (the 2nd scene, chapter, marker or track) or \"@selection\" (what the asker has selected); new clips can get an id (c_…) so later ops in the same batch can refer to them. Times are frames or strings (\"2s\", \"45f\", \"0:02\" = 2 s, \"0:02;15\"); positions also take \"playhead\" (the asker's), \"end\", \"append\" and anchors (\"clip:Intro:end\", \"marker:Beat + 12f\"). On failure nothing is written and you get the errors with hints: fix and retry.",
         input_schema: editOpsJsonSchema() as Tool["input_schema"],
       },
       {
@@ -210,7 +211,8 @@ export interface StartRunInput {
   role: Role;
   prompt: string;
   model: AgentModel;
-  via?: "app" | "mcp";
+  /** where it was asked: the Agent panel, MCP (agent_ask) or the CLI (`ocl agent ask`) */
+  via?: AgentVia;
 }
 
 /** runs one person may have queued or running at once, over every cut (the LLM budget is shared) */
@@ -224,7 +226,7 @@ export async function startRun(p: StartRunInput): Promise<AgentRun> {
   if ((open?.n ?? 0) >= RUNS_PER_PERSON)
     throw apiError(429, `You already have ${open!.n} agent requests waiting or running; let one finish (or stop it) and ask again.`, { code: "too_many_runs" });
   const row = await insertRun({ cutId: p.cutId, by: { email: p.caller.email, name: p.caller.name, picture: p.caller.picture }, prompt, model: p.model, canEdit: roleCanEdit(p.role), via: p.via ?? "app" });
-  await appendChat(p.cutId, { role: "user", by: p.caller.email.toLowerCase(), name: p.caller.name, text: prompt, run_id: row.id, status: "done", ...(p.via === "mcp" ? { data: { via: "mcp" } } : {}) }).catch((err) =>
+  await appendChat(p.cutId, { role: "user", by: p.caller.email.toLowerCase(), name: p.caller.name, text: prompt, run_id: row.id, status: "done", ...(p.via && p.via !== "app" ? { data: { via: p.via } } : {}) }).catch((err) =>
     console.warn(`[agent] chat append failed for run ${row.id}:`, (err as Error).message),
   );
   await publishQueue(p.cutId);
@@ -290,7 +292,21 @@ export async function cancelRun(runId: string, caller: Pick<Caller, "email" | "n
 
 export const REVERT_SUMMARY = "reverted the agent's edit";
 
-export async function revertRun(runId: string, caller: Pick<Caller, "email" | "name">): Promise<AgentRun & { kept?: number }> {
+/** what `revertRun` answers: the run, plus what the revert changed (or would change) */
+export type RevertedRun = AgentRun & {
+  /** run changes left alone because someone changed them since */
+  kept?: number;
+  /** which: "clip c_ab12 start", "scene s_x end", "doc width" */
+  kept_fields?: string[];
+  /** what the revert changes, in words (`describeChange`): "moved 2 clips and deleted a clip"; "" = nothing */
+  change?: string;
+};
+
+/**
+ * Revert a finished run's edits (an editor of the cut). `dryRun`: the same checks and the same
+ * computation on the live doc, but nothing is claimed or written.
+ */
+export async function revertRun(runId: string, caller: Pick<Caller, "email" | "name">, opts: { dryRun?: boolean } = {}): Promise<RevertedRun> {
   const row = await getRun(runId);
   if (!row) throw apiError(404, "No such agent run.", { code: "not_found" });
   const access = await cutAccess(row.cut_id, caller.email);
@@ -300,23 +316,34 @@ export async function revertRun(runId: string, caller: Pick<Caller, "email" | "n
   if (row.reverted_at) throw apiError(409, "This request's edits were already reverted.", { code: "already_reverted" });
   if (!row.edits) throw apiError(409, "This request made no edits to revert.", { code: "no_edits" });
   const writes: Op[][] = row.edit_ops?.length ? row.edit_ops : row.pre_doc && row.post_doc ? [diffDocs(normalizeDoc(row.pre_doc), normalizeDoc(row.post_doc))] : [];
+  if (opts.dryRun) {
+    const cur = normalizeDoc(await readCutDoc(row.cut_id));
+    const r = revertWrites(cur, writes);
+    return { ...(await getAgentRun(runId))!, kept: r.kept, kept_fields: r.keptFields, change: r.reverted ? describeChange(cur, r.doc) : "" };
+  }
   // claim the revert first so two clicks never revert twice
   const claimed = await updateRun(runId, { reverted_at: new Date(), reverted_by: caller.email.toLowerCase() }, "and reverted_at is null");
   if (!claimed) throw apiError(409, "This request's edits were already reverted.", { code: "already_reverted" });
   const origin: ServerOrigin = { by: caller.email.toLowerCase(), name: caller.name, kind: "human", run_id: runId };
   let kept = 0;
+  let keptFields: string[] = [];
+  let change = "";
   try {
     await withCutDoc(row.cut_id, origin, (ydoc) => {
       const cur = normalizeDoc(yd.ydocToCutDoc(ydoc));
       const r = revertWrites(cur, writes);
       kept = r.kept;
-      if (r.reverted) yd.commitCutDoc(ydoc, r.doc, { origin, log: logEntryFor(origin, REVERT_SUMMARY) });
+      keptFields = r.keptFields;
+      if (r.reverted) {
+        change = describeChange(cur, r.doc);
+        yd.commitCutDoc(ydoc, r.doc, { origin, log: logEntryFor(origin, REVERT_SUMMARY) });
+      }
     });
   } catch (err) {
     await updateRun(runId, { reverted_at: null, reverted_by: null });
     throw err;
   }
-  return { ...(await getAgentRun(runId))!, kept };
+  return { ...(await getAgentRun(runId))!, kept, kept_fields: keptFields, change };
 }
 
 // ---------------------------------------------------------------- chat streaming
@@ -441,12 +468,15 @@ class AgentRunner {
     return v;
   }
 
+  /** the asker's live editor state (their newest, when they have the cut open in several tabs) */
   private askerState(): AwarenessState | null {
+    let best: AwarenessState | null = null;
     for (const raw of presenceOf(this.cutId)) {
       const s = normalizeAwareness(raw);
-      if (s?.user?.kind === "human" && s.user.email.toLowerCase() === this.asker.email.toLowerCase()) return s;
+      if (s?.user?.kind !== "human" || s.user.email.toLowerCase() !== this.asker.email.toLowerCase()) continue;
+      if (!best || (s.at ?? 0) > (best.at ?? 0)) best = s;
     }
-    return null;
+    return best;
   }
 
   private othersPresence(): unknown[] {
@@ -633,7 +663,7 @@ class AgentRunner {
       }
     } catch (err) {
       if (this.controller.signal.aborted) throw err;
-      const msg = err instanceof OpFail ? err.message : (err as { status?: number }).status === 503 ? "That isn't available right now (the media service is down); carry on without it." : `Tool error: ${(err as Error).message}`;
+      const msg = err instanceof OpFail ? `${err.message}${err.hint ? ` (${err.hint})` : ""}` : (err as { status?: number }).status === 503 ? "That isn't available right now (the media service is down); carry on without it." : `Tool error: ${(err as Error).message}`;
       return { content: msg, isError: true };
     }
   }
@@ -745,7 +775,8 @@ class AgentRunner {
       }
       const m = await this.media();
       const st = this.askerState();
-      const r = await commitOps(this.cutId, ops, this.origin, { media: m.media, mediaKnown: m.mediaKnown, playhead: st ? st.frame : null });
+      // "playhead" and "@selection" in ops are the asker's, when they are in the cut
+      const r = await commitOps(this.cutId, ops, this.origin, { media: m.media, mediaKnown: m.mediaKnown, playhead: st ? Math.max(0, Math.round(st.frame)) : null, selection: st ? st.selection : null });
       if (!r.ok) {
         const text = formatErrors(r.errors);
         return { text: `Edit not applied: ${r.errors[0]?.message ?? "invalid"}`, status: "error", out: { content: `Nothing was written. Fix these and try again:\n${text}`, isError: true } };

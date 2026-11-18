@@ -8,6 +8,10 @@
  * At most MEDIA_UPLOAD_SLOTS (default 4) bodies stream at once (each may hold a multipart part in
  * memory with S3); one more is refused at once with 429 `busy` (Retry-After) rather than queued.
  * The bytes declared by uploads in flight count against the free-disk check (507).
+ *
+ * Signed transfer PUTs (server/transfer.ts) call `receiveUpload`; URL imports and inline bytes
+ * (server/media/import.ts) take a slot with `takeUploadSlot` and stream through `receiveStream`:
+ * the same disk check, hashing, dedupe and queue.
  */
 import { createHash } from "node:crypto";
 import { HTTPException } from "hono/http-exception";
@@ -105,13 +109,12 @@ async function requireDisk(size: number): Promise<void> {
 
 const PG_UNIQUE = "23505";
 
-/** stream the request body into storage; the row becomes `processing` (or the deduped media is returned) */
-export async function receiveUpload(row: MediaRow, req: Request): Promise<Media> {
-  if (row.status !== "uploading") throw apiError(409, "This media is already uploaded.", { code: "already_uploaded" });
-  const declared = Number(row.size);
-  const len = Number(req.headers.get("content-length") ?? NaN);
-  if (Number.isFinite(len) && len > declared) throw apiError(413, `The body is ${len} bytes; ${declared} were declared.`, { code: "too_large" });
-  if (!req.body) throw apiError(400, "Send the file's bytes as the request body.", { code: "no_body" });
+/**
+ * Take an upload slot now, without awaiting (429 `busy` + Retry-After when all
+ * MEDIA_UPLOAD_SLOTS are taken); the returned function gives it back (calling it again is a no-op).
+ * URL imports and inline bytes (server/media/import.ts) hold one like an upload does.
+ */
+export function takeUploadSlot(): () => void {
   if (inflight.uploads >= mediaLimits.uploadSlots) {
     throw new HTTPException(429, {
       message: "busy",
@@ -121,26 +124,66 @@ export async function receiveUpload(row: MediaRow, req: Request): Promise<Media>
       }),
     });
   }
-  // take the slot before any await, so concurrent requests cannot all pass the check
   inflight.uploads++;
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    inflight.uploads--;
+  };
+}
+
+/** stream the request body into storage; the row becomes `processing` (or the deduped media is returned) */
+export async function receiveUpload(row: MediaRow, req: Request): Promise<Media> {
+  if (row.status !== "uploading") throw apiError(409, "This media is already uploaded.", { code: "already_uploaded" });
+  const declared = Number(row.size);
+  const len = Number(req.headers.get("content-length") ?? NaN);
+  if (Number.isFinite(len) && len > declared) throw apiError(413, `The body is ${len} bytes; ${declared} were declared.`, { code: "too_large" });
+  if (!req.body) throw apiError(400, "Send the file's bytes as the request body.", { code: "no_body" });
+  // take the slot before any await, so concurrent requests cannot all pass the check
+  const release = takeUploadSlot();
+  try {
+    return await receiveStream(row, { open: () => Readable.fromWeb(req.body as unknown as WebReadableStream<Uint8Array>), declared });
+  } finally {
+    release();
+  }
+}
+
+/** bytes for `receiveStream` */
+export interface StreamSource {
+  /** the bytes; called once, after the disk check passed */
+  open: () => Readable;
+  /** the most bytes it may have: checked against the free disk (507), counted in flight, a hard cap while streaming (413) */
+  declared: number;
+  /** the job label's verb: "Uploading" (default), "Importing" */
+  verb?: string;
+  /** the job's total bytes when it is not `declared` (0: unknown) */
+  total?: number;
+}
+
+/**
+ * With an upload slot held (`takeUploadSlot`): check the disk for `src.declared` bytes (507), count
+ * them in flight, and stream `src.open()` into storage exactly like an upload body (sha256, at most
+ * `declared` bytes, dedupe, then `processing` and the queue). `row` must be `uploading`.
+ */
+export async function receiveStream(row: MediaRow, src: StreamSource): Promise<Media> {
   let counted = 0;
   try {
-    await requireDisk(declared);
-    inflight.bytes += declared;
-    counted = declared;
-    return await streamUpload(row, req, declared);
+    await requireDisk(src.declared);
+    inflight.bytes += src.declared;
+    counted = src.declared;
+    return await streamUpload(row, src.open(), src.declared, src.verb ?? "Uploading", src.total ?? src.declared);
   } finally {
-    inflight.uploads--;
     inflight.bytes -= counted;
   }
 }
 
-async function streamUpload(row: MediaRow, req: Request, declared: number): Promise<Media> {
+async function streamUpload(row: MediaRow, src: Readable, declared: number, verb: string, total: number): Promise<Media> {
   const key = mediaKeys.original(row.cut_id, row.id);
   const hash = createHash("sha256");
   let bytes = 0;
   let lastReport = 0;
-  const job = { id: row.id, kind: "media" as const, label: `Uploading · ${row.name}`, total: declared, unit: "bytes" as const, by: row.created_by };
+  const job = { id: row.id, kind: "media" as const, label: `${verb} · ${row.name}`, total, unit: "bytes" as const, by: row.created_by };
   void publishJob(row.cut_id, { ...job, done: 0, state: "running" }, true);
   const meter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -155,8 +198,10 @@ async function streamUpload(row: MediaRow, req: Request, declared: number): Prom
       cb(null, chunk);
     },
   });
-  const src = Readable.fromWeb(req.body as unknown as WebReadableStream<Uint8Array>);
   src.on("error", (err) => meter.destroy(err));
+  // putStream attaches its pipeline only after an await (mkdir): an error before that must not be
+  // an unhandled 'error' event (a crash); the pipeline still sees the errored stream and rejects
+  meter.on("error", () => {});
   const body = src.pipe(meter);
   try {
     await storage().putStream(key, body, { contentType: row.mime });
