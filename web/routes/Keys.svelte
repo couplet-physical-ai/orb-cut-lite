@@ -2,12 +2,15 @@
   /**
    * /settings/keys: personal API keys (create, see the secret once, revoke), how to connect phi
    * or Claude Code to /mcp with one, and how to install the `ocl` command line that signs in with one.
+   * Inside Orb Cut Lite for Mac every call is the Mac's own key, which can't make or revoke keys:
+   * the page lists them, marks the Mac's, and sends you to the browser to manage them.
    */
   import { onMount } from "svelte";
   import type { ApiKey, CreateApiKeyResponse } from "../../shared/protocol";
   import AppHeader from "../components/AppHeader.svelte";
   import CopyButton from "../components/CopyButton.svelte";
   import { api, ApiFailure } from "../lib/api";
+  import { desktop } from "../lib/desktop.svelte";
   import { ago, stamp } from "../lib/format";
   import { mcpSnippets, MCP_URL } from "../lib/mcp-snippets";
 
@@ -73,9 +76,17 @@
   const snippet = $derived(snippets.find((s) => s.id === tab) ?? snippets[0]);
   const live = $derived((keys ?? []).filter((k) => !k.revoked_at));
   const revoked = $derived((keys ?? []).filter((k) => k.revoked_at));
-  // the installer is served by this server (public: /install.sh), so a local `ocl serve` shows its own
-  const installCmd = `curl -fsSL ${location.origin}/install.sh | sh`;
-  const installSteps = `${installCmd}\nocl login`;
+  // the installer is served by this server (public: /install.sh), so a local `ocl serve` shows its own;
+  // in the Mac app the page's origin is the app's loopback, so use the server it talks to
+  const installCmd = $derived(`curl -fsSL ${desktop.info?.server ?? location.origin}/install.sh | sh`);
+  const installSteps = $derived(`${installCmd}\nocl login`);
+  /** the name of the key this Mac signs in with (desktop mode) */
+  const macKey = $derived(desktop.info?.account?.key_name || null);
+  const MAC_APP_URL = "https://orb-cut-lite.docs.exowatt.com/desktop/";
+
+  function openKeysInBrowser() {
+    if (desktop.info) void desktop.openExternal(`${desktop.info.server}/settings/keys`);
+  }
 </script>
 
 <div class="page">
@@ -104,13 +115,22 @@
       </section>
     {/if}
 
-    <section class="block" aria-labelledby="new-key">
-      <h2 id="new-key" class="h2">New key</h2>
-      <form class="create" onsubmit={create}>
-        <input class="input" bind:value={name} placeholder="What it's for, e.g. phi on my laptop" maxlength="80" aria-label="Key name" disabled={!!unavailable} />
-        <button class="btn primary" disabled={creating || !!unavailable}>{creating ? "Creating…" : "Create key"}</button>
-      </form>
-    </section>
+    {#if desktop.info}
+      <section class="mac" aria-label="Keys on this Mac">
+        <p>
+          This Mac signs in with its own key{macKey ? ` (${macKey})` : ""}. Keys are created and revoked in the browser.
+        </p>
+        <button class="btn sm" onclick={openKeysInBrowser}>Open Keys in the browser</button>
+      </section>
+    {:else}
+      <section class="block" aria-labelledby="new-key">
+        <h2 id="new-key" class="h2">New key</h2>
+        <form class="create" onsubmit={create}>
+          <input class="input" bind:value={name} placeholder="What it's for, e.g. phi on my laptop" maxlength="80" aria-label="Key name" disabled={!!unavailable} />
+          <button class="btn primary" disabled={creating || !!unavailable}>{creating ? "Creating…" : "Create key"}</button>
+        </form>
+      </section>
+    {/if}
 
     <section class="block" aria-labelledby="your-keys">
       <h2 id="your-keys" class="h2">Your keys</h2>
@@ -121,12 +141,15 @@
       {:else}
         <ul class="keys">
           {#each live as k (k.id)}
-            <li>
+            {@const mine = !!macKey && k.name === macKey}
+            <li class:mine>
               <div class="kinfo">
-                <span class="k1"><b>{k.name}</b><code>{k.prefix}…</code></span>
+                <span class="k1"><b>{k.name}</b><code>{k.prefix}…</code>{#if mine}<span class="tag">This Mac</span>{/if}</span>
                 <span class="k2">Created {stamp(k.created_at)} · {k.last_used_at ? `last used ${ago(k.last_used_at)}` : "never used"}</span>
               </div>
-              {#if confirmRevoke === k.id}
+              {#if desktop.info}
+                <!-- keys are revoked in the browser -->
+              {:else if confirmRevoke === k.id}
                 <span class="rq">Revoke it? Anything using it stops working.</span>
                 <button class="btn sm ghost" onclick={() => (confirmRevoke = null)}>Cancel</button>
                 <button class="btn sm danger" onclick={() => revoke(k)} disabled={revoking === k.id}>{revoking === k.id ? "Revoking…" : "Revoke"}</button>
@@ -187,6 +210,13 @@
         Elsewhere it unpacks into <code>~/.local</code>. <code>ocl mcp</code> prints the agent setup above with your key.
       </p>
     </section>
+
+    {#if !desktop.info}
+      <section class="getmac" aria-label="Orb Cut Lite for Mac">
+        <span class="muted">Orb Cut Lite for Mac: the editor as a Mac app, signed in from this browser.</span>
+        <a href={MAC_APP_URL} target="_blank" rel="noopener">Get the Mac app</a>
+      </section>
+    {/if}
   </main>
 </div>
 
@@ -300,6 +330,48 @@
   .k2 {
     font-size: var(--t-xs);
     color: var(--text-3);
+  }
+  .mac {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    margin-top: 6px;
+    padding: 12px 14px;
+    border-radius: var(--r-md);
+    background: var(--raised);
+    color: var(--text-2);
+    font-size: var(--t-sm);
+    line-height: 1.5;
+  }
+  .mac p {
+    flex: 1;
+    min-width: 240px;
+  }
+  .keys li.mine {
+    background: var(--raised);
+  }
+  .tag {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--raised-2);
+    color: var(--text-2);
+    font-size: var(--t-xs);
+    font-weight: 550;
+  }
+  .getmac {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 12px;
+    margin-top: 40px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: var(--t-sm);
+  }
+  .getmac a {
+    color: var(--text);
   }
   .rq {
     font-size: var(--t-sm);

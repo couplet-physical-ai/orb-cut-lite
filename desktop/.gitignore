@@ -1,0 +1,3 @@
+# cargo / tauri build output
+/target/
+/gen/

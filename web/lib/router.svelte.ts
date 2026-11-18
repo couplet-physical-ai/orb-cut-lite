@@ -1,5 +1,6 @@
 /**
- * A tiny history router: `/`, `/c/:id`, `/w/:rid`, `/settings/keys`. The server answers every
+ * A tiny history router: `/`, `/c/:id`, `/w/:rid`, `/settings/keys`,
+ * `/desktop/connect` (the Mac app's browser sign-in). The server answers every
  * extension-less path with index.html, so deep links and reloads work.
  */
 
@@ -8,6 +9,7 @@ export type Route =
   | { name: "editor"; id: string }
   | { name: "watch"; rid: string }
   | { name: "keys" }
+  | { name: "desktopConnect" }
   | { name: "notfound"; path: string };
 
 export function parseRoute(pathname: string): Route {
@@ -18,6 +20,7 @@ export function parseRoute(pathname: string): Route {
   m = /^\/w\/([^/]+)$/.exec(p);
   if (m) return { name: "watch", rid: decodeURIComponent(m[1]) };
   if (p === "/settings/keys") return { name: "keys" };
+  if (p === "/desktop/connect") return { name: "desktopConnect" };
   return { name: "notfound", path: p };
 }
 

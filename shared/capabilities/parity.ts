@@ -296,8 +296,12 @@ export const REST_ROUTES: Record<string, Mapping> = {
   "GET /api/keys": cap("key_list"),
   "POST /api/keys": exempt("security", "key minting: browser (SSO) only, see APP_ACTIONS keys.create"),
   "DELETE /api/keys/:id": cap("key_revoke"),
+  "DELETE /api/keys/self": exempt("security", "Orb Cut Lite for Mac's sign-out: the key it calls with revokes itself; agents revoke keys by name with key_revoke (SSO)"),
+  "POST /api/desktop/codes": exempt("security", "Orb Cut Lite for Mac's sign-in: the person confirms the connection in the browser (SSO); agents never create credentials"),
+  "POST /api/desktop/exchange": exempt("security", "Orb Cut Lite for Mac's sign-in: the app trades its one-time code and PKCE verifier for its key; not an agent capability"),
   "GET /api/openapi.json": exempt("view", "the REST description for FluxBots and the catalog; MCP clients use tools/list"),
   "WS /collab": exempt("local", "the live document socket the browser edits through; cut_edit / cut_doc_put write the same doc"),
+  "WS /api/collab": exempt("local", "the same live document socket under /api, where the platform edge lets a personal key through (Orb Cut Lite for Mac); cut_edit / cut_doc_put write the same doc"),
 };
 
 /** capabilities no app action maps to, with why they exist (agent ergonomics, not new features) */

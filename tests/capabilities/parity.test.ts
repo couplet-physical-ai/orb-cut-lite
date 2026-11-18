@@ -224,7 +224,7 @@ describe("parity with the app", () => {
   });
 
   it("maps every REST endpoint (shared/protocol ENDPOINTS), and nothing stale", () => {
-    const extra = ["GET /api/openapi.json", "WS /collab"];
+    const extra = ["GET /api/openapi.json", "WS /collab", "WS /api/collab"];
     expect(ENDPOINTS.filter((e) => !(e in REST_ROUTES))).toEqual([]);
     expect(Object.keys(REST_ROUTES).filter((r) => !(ENDPOINTS as readonly string[]).includes(r) && !extra.includes(r))).toEqual([]);
   });

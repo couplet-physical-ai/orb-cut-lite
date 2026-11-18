@@ -173,6 +173,10 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
     `tests/web/preview-transform.test.ts` covers 24-25; the preview matched the export within 2 px
     for every layer kind at 1920x1080 in headless Copper (a logo at top_right 15 %, a title at
     top_left, an image at 50 %, a cover video, a solid, a boxed title, a lower third).
+27. **`platform/web.ts` openUrl in the Mac app.** Inside Orb Cut Lite for Mac
+    (`web/lib/desktop.svelte.ts` `desktop.isDesktop`), an absolute http(s) URL on another origin
+    opens in the Mac's default browser through the app (`desktop.openExternal`, `POST
+    /desktop/open`) instead of `window.open`; everything else (and the web) is unchanged.
 
 ## Tests
 

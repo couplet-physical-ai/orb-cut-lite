@@ -10,6 +10,10 @@
  *   time; revoked keys and keys of people outside the allowed domains authenticate nobody.
  * - `last_used_at` is written at most once a minute per key.
  * - Revoking a key also closes every live /collab connection it opened (4403, `closeKeyConnections`).
+ * - `DELETE /api/keys/self`: a key caller revokes the key it is calling with (the Mac app's sign-out);
+ *   nothing broader (a key still cannot list-revoke or mint). Any other caller: 400 `not_a_key`.
+ * - `mintKey` is the one way to make a key (`POST /api/keys`, and the Mac app's sign-in in
+ *   server/routes/desktop.ts); `KeyRow` / `toApiKey` are shared with it.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Hono } from "hono";
@@ -18,7 +22,7 @@ import { nameFromEmail } from "../../shared/protocol/common";
 import { API_KEY_PREFIX, looksLikeApiKey, type ApiKey, type CreateApiKeyResponse } from "../../shared/protocol/keys";
 import { emailAllowed, requireCaller, setApiKeyResolver, type AppEnv, type Caller } from "../auth";
 import { closeKeyConnections } from "../collab";
-import { dbConfigured, iso, maybeOne, query } from "../db";
+import { dbConfigured, getPool, iso, maybeOne, one, query, type Queryable } from "../db";
 import { apiError, isUuid, readJson } from "../http";
 import { isPlaceholderName, type NameSource, type PictureSource } from "../people";
 
@@ -49,7 +53,7 @@ export function hashSecret(secret: string): string {
   return createHash("sha256").update(secret, "utf8").digest("hex");
 }
 
-interface KeyRow {
+export interface KeyRow {
   id: string;
   owner_email: string;
   name: string;
@@ -60,8 +64,20 @@ interface KeyRow {
   revoked_at: Date | null;
 }
 
-function toApiKey(r: KeyRow): ApiKey {
+export function toApiKey(r: KeyRow): ApiKey {
   return { id: r.id, name: r.name, prefix: r.prefix, created_at: iso(r.created_at)!, last_used_at: iso(r.last_used_at), revoked_at: iso(r.revoked_at) };
+}
+
+/**
+ * Make a key for `owner` (lowercase email) named `name`: 409 `too_many_keys` when they already
+ * have `MAX_KEYS` active ones. `q`: a transaction's client to make it part of a larger change.
+ */
+export async function mintKey(owner: string, name: string, q: Queryable = getPool()): Promise<CreateApiKeyResponse> {
+  const live = await maybeOne<{ n: number }>("select count(*)::int as n from api_keys where owner_email = $1 and revoked_at is null", [owner], q);
+  if ((live?.n ?? 0) >= MAX_KEYS) throw apiError(409, `You already have ${MAX_KEYS} active keys; revoke one first.`, { code: "too_many_keys" });
+  const secret = newSecret();
+  const row = await one<KeyRow>("insert into api_keys (owner_email, name, key_hash, prefix) values ($1, $2, $3, $4) returning *", [owner, name, hashSecret(secret), secret.slice(0, PREFIX_CHARS)], q);
+  return { key: toApiKey(row), secret };
 }
 
 const lastTouch = new Map<string, number>();
@@ -116,14 +132,19 @@ export function registerKeyRoutes(app: Hono<AppEnv>): void {
     const caller = requireCaller(c);
     refuseKeys(caller);
     const body = await readJson(c, CreateKey);
-    const owner = caller.email.toLowerCase();
-    const live = await maybeOne<{ n: number }>("select count(*)::int as n from api_keys where owner_email = $1 and revoked_at is null", [owner]);
-    if ((live?.n ?? 0) >= MAX_KEYS) throw apiError(409, `You already have ${MAX_KEYS} active keys; revoke one first.`, { code: "too_many_keys" });
-    const secret = newSecret();
-    const row = await maybeOne<KeyRow>("insert into api_keys (owner_email, name, key_hash, prefix) values ($1, $2, $3, $4) returning *", [owner, body.name, hashSecret(secret), secret.slice(0, PREFIX_CHARS)]);
-    const out: CreateApiKeyResponse = { key: toApiKey(row!), secret };
+    const out = await mintKey(caller.email.toLowerCase(), body.name);
     c.header("cache-control", "no-store");
     return c.json(out, 201);
+  });
+
+  // before /:id ("self" is not a key id): the key a request is made with revokes itself
+  app.delete("/api/keys/self", async (c) => {
+    const caller = requireCaller(c);
+    if (caller.auth !== "key" || !caller.keyId)
+      throw apiError(400, "Only a personal key can revoke itself; sign-in sessions manage keys at /settings/keys.", { code: "not_a_key" });
+    await query("update api_keys set revoked_at = now() where id = $1 and owner_email = $2 and revoked_at is null", [caller.keyId, caller.email.toLowerCase()]);
+    closeKeyConnections(caller.keyId);
+    return c.body(null, 204);
   });
 
   app.delete("/api/keys/:id", async (c) => {

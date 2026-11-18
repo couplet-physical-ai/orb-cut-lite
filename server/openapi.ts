@@ -24,8 +24,12 @@ const TAGS: [RegExp, string][] = [
   [/\/renders|\/frame$/, "renders"],
   [/\/agent/, "agent"],
   [/^\/api\/keys/, "keys"],
+  [/^\/api\/desktop/, "desktop"],
   [/^\/api\/cuts/, "cuts"],
 ];
+
+/** answered without a session (no `security`): the credential is elsewhere (the exchange's body carries a one-time code) */
+const PUBLIC = new Set<Endpoint>(["GET /api/health", "POST /api/desktop/exchange"]);
 
 let cached: Record<string, unknown> | null = null;
 
@@ -55,13 +59,13 @@ export function openApiDocument(): Record<string, unknown> {
         [status]: { description: "OK", ...(method === "DELETE" ? {} : ok) },
         default: { description: "Error", content: { "application/json": { schema: { $ref: "#/components/schemas/ApiError" } } } },
       },
-      ...(e === "GET /api/health" ? { security: [] } : {}),
+      ...(PUBLIC.has(e) ? { security: [] } : {}),
       "x-orb-types": `shared/protocol ApiEndpoints["${e}"]`,
     };
   }
   cached = {
     openapi: "3.1.0",
-    info: { title: "Orb Cut Lite API", version: config.version, description: "Collaborative, agent-driven video editor. Types: shared/protocol in the repo. Live editing: WebSocket /collab (Hocuspocus, document cut:<uuid>)." },
+    info: { title: "Orb Cut Lite API", version: config.version, description: "Collaborative, agent-driven video editor. Types: shared/protocol in the repo. Live editing: WebSocket /collab, or /api/collab with a personal key (Hocuspocus, document cut:<uuid>)." },
     servers: config.baseUrl ? [{ url: config.baseUrl }] : [],
     security: [{ sso: [] }, { apiKey: [] }],
     components: {

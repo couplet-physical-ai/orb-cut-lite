@@ -15,8 +15,9 @@ Each area owns its files and talks to the others only through the contracts in t
 | core | `server/{index,app,auth,config,db,http,access,storage,static,migrate,openapi,services,workdir}.ts`, `server/routes/stubs.ts`, `shared/protocol/{index,common}.ts`, `scripts/**` | `0001_init.sql`: `users`, `cuts`, `cut_members`, `ydocs` |
 | collab | `server/collab.ts`, `server/routes/cuts.ts`, `shared/ydoc.ts`, `shared/protocol/{cuts,collab,awareness}.ts` | `0002_versions.sql`: `cut_versions` |
 | media and render | `server/routes/{media,renders}.ts`, `server/media/**`, `server/render/**`, `shared/protocol/{media,renders}.ts` | `0003_media.sql`: `media`, `renders` |
-| agent and MCP | `server/routes/{agent,keys}.ts`, `server/agent/**`, `server/mcp.ts`, `server/capabilities/**`, `server/transfer.ts`, `server/media/{import,ssrf}.ts`, `server/render/storyboard.ts`, `shared/protocol/{agent,keys}.ts`, `shared/capabilities/**` (the registry; `cli.ts` / `status-cli.ts` are the CLI's) | `0004_agent.sql`: `agent_runs`, `api_keys`; `0006_agent_surface.sql`: `edit_batches`, `idempotency_keys`, `app_secrets` |
+| agent and MCP | `server/routes/{agent,keys,desktop}.ts`, `server/agent/**`, `server/mcp.ts`, `server/capabilities/**`, `server/transfer.ts`, `server/media/{import,ssrf}.ts`, `server/render/storyboard.ts`, `shared/protocol/{agent,keys,desktop}.ts`, `shared/capabilities/**` (the registry; `cli.ts` / `status-cli.ts` are the CLI's) | `0004_agent.sql`: `agent_runs`, `api_keys`; `0006_agent_surface.sql`: `edit_batches`, `idempotency_keys`, `app_secrets`; `0009_desktop_codes.sql`: `desktop_codes` |
 | web | `web/**` (shell, routes, `web/editor/**`, `web/lib/**`, the vendored bay `web/cut/**`) | none |
+| Mac app | `desktop/**` (Tauri 2 shell + the authenticating loopback server, Rust; contract `desktop/CONTRACT.md`), `scripts/release-mac.sh`, `packaging/render-cask.sh` | none |
 | renderer | `renderer/**` (vendored Python, `renderer/VENDORED.md`) | none |
 | model | `shared/model/**` (vendored, pure TS; change only to re-sync from orb) | none |
 | platform | `app-manifest.yml`, `.woodpecker/**`, `mkdocs.yml`, `docs-requirements.txt`, `docs/**` | none |
@@ -35,6 +36,7 @@ registerMediaRoutes(app);  // server/routes/media.ts (also installs the media se
 registerRenderRoutes(app); // server/routes/renders.ts (render worker)
 registerAgentRoutes(app);  // server/routes/agent.ts (recovers agent runs once per process)
 registerKeyRoutes(app);    // server/routes/keys.ts (installs the ocl_ key resolver)
+registerDesktopRoutes(app); // server/routes/desktop.ts (Orb Cut Lite for Mac's sign-in)
 registerMcp(app);          // server/mcp.ts (/mcp)
 registerTransferRoutes(app); // server/transfer.ts (/transfer/*: signed URLs, no session auth)
 ```
@@ -52,7 +54,7 @@ Middleware, in order, on `/api/*`, `/mcp` and `/mcp/*`:
    `EXOWATT_APP_HOSTNAMES` name, `APP_BASE_URL`'s host (or, with dev identities, a loopback origin
    for a loopback host: Vite) is 403 `{code: "cross_site"}`. Only those two headers count (Node's
    fetch, i.e. the `ocl` CLI, sends `Sec-Fetch-Mode: cors` and neither of them: allowed). The
-   `/collab` upgrade applies the same `crossSiteReason` (403 before auth).
+   `/collab` (and `/api/collab`) upgrade applies the same `crossSiteReason` (403 before auth).
 2. A 9 MB body cap (`MAX_BODY_BYTES`, hono `bodyLimit`, counted while streaming): 413
    `{code: "too_large"}`. `PUT /api/media/:mid/content` (the raw upload) is exempt.
 3. `authMiddleware` sets `c.var.caller` (`Caller | null`).
@@ -60,8 +62,10 @@ Middleware, in order, on `/api/*`, `/mcp` and `/mcp/*`:
 JSON bodies: `readJson` (and the cuts module's bounded reader) refuse anything but
 `content-type: application/json` (or `+json`) with 415 `{code: "unsupported_media_type"}`; a
 new route that reads JSON must go through `readJson` (or call `requireJsonBody(c)` first).
-Public: `/api/health`, `/api/openapi.json`, `/preview`, `GET /install.sh`, `/pwa/*`, and `/transfer/*`
-(the token in the path is the credential: see "The agent surface" below). Errors:
+Public: `/api/health`, `/api/openapi.json`, `/preview`, `GET /install.sh`, `/pwa/*`, `/transfer/*`
+(the token in the path is the credential: see "The agent surface" below) and `POST
+/api/desktop/exchange` (the one-time code in the body is the credential; app-manifest
+`allow_paths_unauthenticated`). Errors:
 `throw apiError(status, detail, extra)`; any other exception becomes 500 `{detail, code:
 "internal"}`.
 
@@ -89,12 +93,14 @@ unless binary, ISO timestamps, integer frames, errors `{detail, code?, errors?}`
 | media | `media.ts` | `GET/POST /api/cuts/:id/media`, `PUT /api/media/:mid/content` (raw stream), `GET/DELETE /api/media/:mid`, `GET /api/media/:mid/{content,proxy}` (Range), `/poster` (jpeg), `/thumb?t=&h=` (jpeg), `/peaks` (json) + `/peaks.bin` (float32 LE low/high pairs) |
 | renders | `renders.ts` | `POST/GET /api/cuts/:id/renders`, `GET /api/renders/:rid`, `POST /api/renders/:rid/cancel`, `GET /api/renders/:rid/content` (Range, `?download=1`), `GET /api/cuts/:id/frame?f=&w=` (jpeg) |
 | agent | `agent.ts` | `POST/GET /api/cuts/:id/agent/runs`, `POST /api/agent/runs/:rid/cancel`, `POST /api/agent/runs/:rid/revert` |
-| keys | `keys.ts` | `GET/POST /api/keys`, `DELETE /api/keys/:id` |
-| live doc | `collab.ts`, `awareness.ts` | WebSocket `/collab`, document `cut:<uuid>`; `LogEntry`, `ChatMessage`, `JobState`, `CutInfo`, `AwarenessState`, `COLLAB_LIMITS`, `COLLAB_CLOSE` |
+| keys | `keys.ts` | `GET/POST /api/keys`, `DELETE /api/keys/self` (registered before `/:id`), `DELETE /api/keys/:id` |
+| Mac app sign-in | `desktop.ts` | `POST /api/desktop/codes`, `POST /api/desktop/exchange` (no session) |
+| live doc | `collab.ts`, `awareness.ts` | WebSocket `/collab` and the same socket at `/api/collab` (`COLLAB_API_PATH`), document `cut:<uuid>`; `LogEntry`, `ChatMessage`, `JobState`, `CutInfo`, `AwarenessState`, `COLLAB_LIMITS`, `COLLAB_CLOSE` |
 
 Status codes in use: 400, 401, 403 (role too low, or `cross_site`), 404, 409, 413 (`too_large`),
 415 (`unsupported_media_type`, or a media type that is not video/audio/image), 416, 422, 429
-(`too_many_runs`: agent; `busy` + `Retry-After: 5`: uploads), 500, 503, 507
+(`too_many_runs`: agent; `busy` + `Retry-After: 5`: uploads; `too_many_codes` / `rate_limited` +
+`Retry-After`: the Mac app's sign-in), 500, 503, 507
 (`insufficient_storage`: an upload would leave less than `MEDIA_MIN_FREE_BYTES` free). A cut the
 caller cannot see is 404, never 403.
 
@@ -145,8 +151,27 @@ Notable semantics:
   human trim rides along; 409 `run_active`, `no_edits`, `already_reverted`. The `edit` and `render`
   tools re-check the asker's current role before acting.
 - Keys: create/revoke need an SSO (or dev) caller (403 `key_cannot_manage_keys`); 25 active per
-  person (409 `too_many_keys`). Revoking closes the key's live `/collab` connections
-  (`closeKeyConnections`, 4403).
+  person (409 `too_many_keys`; `mintKey` is the one place keys are made). Revoking closes the
+  key's live `/collab` / `/api/collab` connections (`closeKeyConnections`, 4403). `DELETE
+  /api/keys/self`: a key caller revokes the key it calls with (the Mac app's sign-out; sockets
+  close, 4403) -> 204; any other caller 400 `not_a_key`. A key still never mints or revokes others.
+- Orb Cut Lite for Mac sign-in (`server/routes/desktop.ts`, `shared/protocol/desktop.ts`,
+  `desktop/CONTRACT.md`): `POST /api/desktop/codes` (SSO or dev; a key 403
+  `key_cannot_manage_keys`) takes `{state, challenge (PKCE S256), port (1024-65535), device (1-64
+  printable characters, trimmed)}` and answers `{code, redirect_url, expires_at}`: a one-time code
+  (32 random bytes base64url, stored as sha256 hex, bound to the person, state, challenge, device;
+  120 s), and the redirect ALWAYS `http://127.0.0.1:<port>/auth/callback?code&state`. 10 codes per
+  person per 10 minutes (429 `too_many_codes`, counted in the DB under a per-person
+  `pg_advisory_xact_lock`); rows a day past expiry are deleted when a code is made. `POST
+  /api/desktop/exchange` (no session) `{code, state, verifier}`: burns the code with one
+  conditional UPDATE, then checks state and the verifier in constant time; every failure (also an
+  owner outside the allowed domains) is the same 400 `invalid_code`. Success revokes the person's
+  active keys named `desktopKeyName(device)` (one key per Mac; sockets close after commit) and
+  mints `Orb Cut Lite for Mac (<device>)` in one transaction (409 `too_many_keys`) -> 201
+  `{secret, key, email, name}`, `cache-control: no-store`; logs the email and key prefix only.
+  In-memory limit: 20 a minute per client address (first `X-Forwarded-For` hop, else
+  `X-Real-IP`, else the socket), 300 a minute per server (429 `rate_limited`, `Retry-After`;
+  `setExchangeLimitsForTests`).
 - Renderer titles: lower thirds get the default box; centre/top titles only with `style.bg`
   (else a soft shadow), like the editor's preview.
 
@@ -220,7 +245,10 @@ AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, 
   connection turns read-only (the server re-sends `authenticated` with scope `readonly`); a person
   without access gets `permission-denied` and the socket closes.
 - Upgrade: a browser from another site (`crossSiteReason`: `Origin`, `Sec-Fetch-Site`) is 403
-  before auth; an unauthenticated one 401; a revoked key 401.
+  before auth; an unauthenticated one 401; a revoked key 401. `isCollabUpgrade` takes `/collab`
+  and `/api/collab` (and their sub-paths) alike: the platform edge passes a personal key's
+  `Authorization: Bearer` past SSO only under `/api`, so the Mac app (and scripts) use
+  `/api/collab`; the web app keeps `/collab` (`Cut.collab.path`).
 - Limits: `COLLAB_LIMITS.maxUpdateBytes` (8 MB) per message closes with 1009; growth past
   `maxDocBytes` (32 MB) closes with 4413. Close codes are `COLLAB_CLOSE`: `revoked` 4403,
   `archived` 4404, `updateTooBig` 1009, `docTooBig` 4413, `restarting` 1012. A client should not
@@ -447,7 +475,8 @@ a transaction: no BEGIN/COMMIT, `CREATE INDEX CONCURRENTLY`, `VACUUM`, `ALTER TY
 (use text + a check constraint) or session `SET`. Run on server start
 (`MIGRATE_ON_START`, default on), as the platform pre-start hook (`node dist/server/migrate.js`),
 and in DB tests. Shipped: `0001_init`, `0002_versions`, `0003_media`, `0004_agent`,
-`0005_user_profile_source`, `0006_agent_surface`, `0007_media_levels_uploads`, `0008_share_events`.
+`0005_user_profile_source`, `0006_agent_surface`, `0007_media_levels_uploads`, `0008_share_events`,
+`0009_desktop_codes`.
 
 ## Tests and local runs
 
@@ -510,4 +539,6 @@ Read by the server (defaults in brackets):
 The platform injects `DATABASE_URL`, `S3_*`, `ANTHROPIC_*` / `LLM_*` and `EXOWATT_AUTH_*`; the
 manifest sets `NODE_ENV`, `PORT`, `APP_BASE_URL`, `OCL_PYTHON`, `WORK_DIR` and declares the optional
 secret `BINGO_API_KEY`. `/collab` is a WebSocket on the
-app port (`websockets: true`) carrying the same SSO headers; `/mcp` is the MCP surface.
+app port (`websockets: true`) carrying the same SSO headers (`/api/collab` is the same socket for
+Bearer keys, which the edge passes only under `/api`); `/mcp` is the MCP surface;
+`/api/desktop/exchange` is in `allow_paths_unauthenticated`.

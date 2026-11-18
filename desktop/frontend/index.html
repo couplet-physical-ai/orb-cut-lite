@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- Orb Cut Lite for Mac: shown only when the app's local server could not start (src/lib.rs
+     startup_error sets window.__OCL_ERROR__). Normal windows load the loopback server instead. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Orb Cut Lite</title>
+    <style>
+      :root { color-scheme: dark; }
+      html, body { height: 100%; margin: 0; }
+      body { background: #0f1115; color: #eceef2; font: 14px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; display: grid; place-items: center; }
+      main { width: min(440px, calc(100vw - 48px)); text-align: center; }
+      h1 { font-size: 20px; font-weight: 640; margin: 0 0 8px; }
+      p { color: #a4aab6; margin: 0 0 6px; }
+      code { color: #eceef2; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Orb Cut Lite could not start</h1>
+      <p id="msg">Something went wrong while starting.</p>
+      <p>Quit and open it again. The log is in <code>~/Library/Logs/com.exowatt.orbcutlite/</code>.</p>
+    </main>
+    <script>
+      if (window.__OCL_ERROR__) document.getElementById("msg").textContent = window.__OCL_ERROR__;
+    </script>
+  </body>
+</html>

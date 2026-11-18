@@ -10,6 +10,8 @@ all of them from a `vX.Y.Z` tag. No GitHub Actions, no Docker.
 | `scripts/release.sh` | Build → check → (dry run \| publish): the tarball, its `.sha256`, the formula, the feed manifest; then the GitHub release, the feed and the tap. `--help` for every flag. |
 | `packaging/render-formula.sh` | Renders `Formula/orb-cut-lite.rb` for a version + sha256 (`--url` for a local test tap). |
 | `packaging/forca-feed-upload.sh` | Publishes files to the release feed (`forca.apps.exowatt.com`): chunked upload, finalize, fetch back and compare. |
+| `scripts/release-mac.sh` | Orb Cut Lite for Mac (`desktop/`): on an Apple-silicon Mac after the tag pipeline, build → check → zip → (dry run \| publish) to the GitHub release, the feed and the tap's cask. |
+| `packaging/render-cask.sh` | Renders `Casks/orb-cut-lite-app.rb` for a version + sha256 + feed release id (`--url` for a local test tap). |
 | `packaging/rr-release.sh` | The Roadrunner half: `build` (Dagger `node:22` container on the engine) and `publish` (pinned `gh`). |
 | `.woodpecker/release.yaml` | Tag `v*` → build + publish. Manual run with `RELEASE_BUILD=1` → build only. |
 | `scripts/install.sh` | `curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh \| sh` (served by the app, public). |
@@ -62,6 +64,34 @@ Publishing does, in order:
 3. **Tap**: `Formula/orb-cut-lite.rb` in `Exowatt-ExoDyne/homebrew-orb`, committed through the
    GitHub contents API as `orb-cut-lite X.Y.Z` (no git, no deploy key). `--tap DIR` writes it into a
    checkout instead; `--no-tap` skips it.
+
+## The Mac app
+
+Orb Cut Lite for Mac is built on a Mac, not by Roadrunner (no macOS runner, and no Docker
+anywhere), right after the tag pipeline published the release:
+
+```sh
+git fetch --tags && git checkout v0.3.0
+scripts/release-mac.sh v0.3.0 --dry-run     # build + check + zip + cask; publishes nothing
+scripts/release-mac.sh v0.3.0               # publish
+```
+
+It needs package.json, `desktop/tauri.conf.json` and `desktop/Cargo.toml` at the tag's version,
+a clean tree at the tag's commit, `gh` with write access and the feed token
+(`~/.config/exowatt/forca-feed-upload-token`, 0600). Publishing does, in order:
+
+1. **GitHub**: attaches `orb-cut-lite-app-X.Y.Z-macos-arm64.zip` (`ditto -c -k --keepParent` of
+   the ad-hoc signed `Orb Cut Lite.app`) and its `.sha256` to the existing `vX.Y.Z` release.
+2. **Release feed**: product `orb-cut-lite-app`, release `X.Y.Z-g<commit12>` (the same id as the
+   CLI's release; a feed release is immutable per product and source target and the tag pipeline
+   already finalized `orb-cut-lite`'s, so the app is its own product), status `lkg`: the immutable
+   `/releases/orb-cut-lite-app/<release>/downloads/<zip>`, and the aliases
+   `/downloads/orb-cut-lite-app-latest-macos-arm64.zip` and `/downloads/orb-cut-lite-app-version.json`.
+3. **Tap**: `Casks/orb-cut-lite-app.rb` in `Exowatt-ExoDyne/homebrew-orb`, committed through the
+   contents API as `orb-cut-lite-app X.Y.Z`. The cask downloads the feed's immutable zip (plain
+   curl: the feed is internal DNS, not behind SSO), `depends_on arch: :arm64`, `macos: :monterey`,
+   clears the quarantine flag in `postflight_steps` (`xattr -cr`: the app is ad-hoc signed, not
+   notarized), and has no `auto_updates` (`brew upgrade` is the update path).
 
 ## Homebrew
 

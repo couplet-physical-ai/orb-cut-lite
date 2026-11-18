@@ -1,7 +1,7 @@
 /**
  * The Hono app: /api/* (route modules), /mcp, /transfer/* (signed transfer URLs, server/transfer.ts), /preview, the SPA. Built by `createApp()` so tests
  * can drive it with `app.request(...)` without a socket; server/index.ts serves it and wires the
- * /collab WebSocket upgrade.
+ * /collab (and /api/collab) WebSocket upgrade.
  *
  * Route modules (server/routes/*.ts, server/mcp.ts) each export one `registerXRoutes(app)`; this
  * file mounts them once and never needs editing when a module grows.
@@ -28,6 +28,7 @@ import { registerMcp } from "./mcp";
 import { openApiDocument } from "./openapi";
 import { registerAgentRoutes } from "./routes/agent";
 import { registerCutRoutes } from "./routes/cuts";
+import { registerDesktopRoutes } from "./routes/desktop";
 import { registerKeyRoutes } from "./routes/keys";
 import { registerMediaRoutes } from "./routes/media";
 import { registerRenderRoutes } from "./routes/renders";
@@ -106,6 +107,8 @@ export function createApp(): Hono<AppEnv> {
   registerRenderRoutes(app);
   registerAgentRoutes(app);
   registerKeyRoutes(app);
+  // Orb Cut Lite for Mac's browser sign-in (/api/desktop/exchange needs no session)
+  registerDesktopRoutes(app);
   registerMcp(app);
   // signed transfer URLs: outside /api (token-only, no session, no body cap), before the SPA
   registerTransferRoutes(app);
