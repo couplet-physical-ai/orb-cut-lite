@@ -5,7 +5,8 @@ cut at the same time, frame by frame, and see each other's edits land live. It i
 Cut edit bay (media bin, viewer, multi-track timeline, story lanes, inspector) on a shared live
 timeline, with no simulation behind it.
 
-- App: <https://orb-cut-lite.apps.exowatt.com> (Exowatt SSO: anyone at Exowatt can sign in)
+- App: <https://orb-cut-lite.apps.exowatt.com> (Exowatt SSO: anyone at Exowatt can sign in), or
+  [Orb Cut Lite for Mac](desktop.md) (`brew install --cask orb-cut-lite-app`)
 - Repo: [Exowatt-Labs/orb-cut-lite](https://github.com/Exowatt-Labs/orb-cut-lite)
 - Docs: <https://orb-cut-lite.docs.exowatt.com>
 
@@ -37,6 +38,7 @@ command and error.
 | [The command line](cli.md) | install `ocl`, sign in, editing and scripting from a terminal |
 | [Reference](reference/mcp.md) | every MCP tool, edit op, `ocl` command, error code and time format |
 | [User guide](guide.md) | media, editing together, sharing, export, versions, shortcuts |
+| [Orb Cut Lite for Mac](desktop.md) | the Mac app: install with Homebrew, sign in, the media cache, sign out |
 | [The in-app agent](agent.md) | what to ask the Orb Agent, how it edits, models, revert, limits |
 | [REST API](api.md) | every endpoint, auth, errors |
 | [Troubleshooting](troubleshooting.md) | the messages you may see and what to do |

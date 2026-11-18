@@ -18,6 +18,7 @@ nav:
       - CLI: reference/cli.md
       - Errors, times and refs: reference/errors.md
   - User guide: guide.md
+  - Orb Cut Lite for Mac: desktop.md
   - The in-app agent: agent.md
   - REST API: api.md
   - Troubleshooting: troubleshooting.md
