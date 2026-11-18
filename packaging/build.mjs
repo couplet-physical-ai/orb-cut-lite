@@ -71,7 +71,7 @@ const common = {
   logLevel: values.quiet ? "warning" : "info",
   // optional native add-ons: required lazily inside try/catch by pg and ws
   external: ["pg-native", "bufferutil", "utf-8-validate"],
-  define: { __OCL_VERSION__: JSON.stringify(version) },
+  define: { __OCL_VERSION__: JSON.stringify(version), __OCL_SERVER_VERSION__: JSON.stringify(version) },
 };
 log("server bundle (esbuild)");
 await esbuild({

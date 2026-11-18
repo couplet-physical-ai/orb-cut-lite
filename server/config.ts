@@ -5,6 +5,9 @@
  * `dist/server/index.js` alike), so nothing absolute is baked into the build.
  */
 import { existsSync } from "node:fs";
+
+/** Set by scripts/build-server.mjs from package.json; undefined when run from source (tsx, vitest). */
+declare const __OCL_SERVER_VERSION__: string | undefined;
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,7 +59,7 @@ export const config = {
   host: str("HOST", "0.0.0.0"),
   port: int("PORT", 8000),
   baseUrl: str("APP_BASE_URL", ""),
-  version: str("APP_VERSION", str("npm_package_version", "0.1.0")),
+  version: str("APP_VERSION", str("npm_package_version", typeof __OCL_SERVER_VERSION__ === "string" ? __OCL_SERVER_VERSION__ : "0.0.0-dev")),
 
   databaseUrl: str("DATABASE_URL"),
   /** run migrations when the server starts (idempotent; the platform also runs them pre-start) */
