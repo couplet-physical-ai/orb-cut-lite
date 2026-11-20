@@ -8,7 +8,7 @@ no simulation behind it.
 - App: <https://orb-cut-lite.apps.exowatt.com> (Exowatt SSO)
 - Docs: <https://orb-cut-lite.docs.exowatt.com> (built from `docs/`)
 - MCP: `https://orb-cut-lite.apps.exowatt.com/mcp` (personal `ocl_` keys at `/settings/keys`)
-- Mac app: `brew install --cask orb-cut-lite-app` from the Exowatt-ExoDyne/homebrew-orb tap
+- Mac app: `brew install --cask orb-cut-lite-app` from the Exowatt-PhysicalAI/homebrew-orb tap
   ([docs/desktop.md](docs/desktop.md))
 
 ## Agent quick start
@@ -173,7 +173,7 @@ There are no GitHub Actions workflows in this repo; do not add any.
 
 ## Vendored code
 
-Copied from `Exowatt-ExoDyne/orb` at `e9a73570b4c3`:
+Copied from `Exowatt-PhysicalAI/orb` at `e9a73570b4c3`:
 
 - `shared/model/`, `web/cut/` (the bay, preview, platform shim) and their ported tests:
   `web/cut/VENDORED.md` lists the file map and every local change.

@@ -8,7 +8,7 @@
 #                                     --skip-build with a pinned gh: the GitHub release (GH_TOKEN =
 #                                     github_release_token, exowatt-woodpecker-bot), the release
 #                                     feed when FORCA_FEED_UPLOAD_TOKEN is set, then the formula in
-#                                     Exowatt-ExoDyne/homebrew-orb through the contents API
+#                                     Exowatt-PhysicalAI/homebrew-orb through the contents API
 #
 # The version is the tag (vX.Y.Z); a manual run (RELEASE_BUILD=1) builds $VERSION or package.json's
 # version and publishes nothing. Mirrors omega-star's client/scripts/rr-release.sh. No Docker on

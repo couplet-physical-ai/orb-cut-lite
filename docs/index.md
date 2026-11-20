@@ -93,10 +93,10 @@ ocl login        # paste a personal key from Settings > Keys
 ocl ls
 ```
 
-- On a Mac with Homebrew the installer taps `exowatt-exodyne/orb` and installs the
+- On a Mac with Homebrew the installer taps `exowatt-physicalai/orb` and installs the
   `orb-cut-lite` formula (Node, ffmpeg, Python and Pillow come with it). The release is private,
   so `gh` must be signed in (`gh auth login`). By hand:
-  `HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-exodyne/orb/orb-cut-lite`.
+  `HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-physicalai/orb/orb-cut-lite`.
 - Elsewhere it unpacks the release into `~/.local/share/orb-cut-lite`, links `~/.local/bin/ocl`
   and tells you which of Node 22.12+, ffmpeg and Python 3.11+ to install.
 - Re-run it to upgrade; `... | sh -s -- --uninstall` removes it (your settings and media stay).
@@ -109,7 +109,7 @@ The commands are in [The command line](cli.md) and the [CLI reference](reference
 
 ## Relation to Orb Studio
 
-Orb Cut Lite is built from the Orb Studio Cut editor (`Exowatt-ExoDyne/orb`, pinned commit
+Orb Cut Lite is built from the Orb Studio Cut editor (`Exowatt-PhysicalAI/orb`, pinned commit
 `e9a7357`). The edit model, the bay and the renderer are vendored from it, so:
 
 - The timeline is the same `orb-cut/1` JSON document: tracks, clips with integer frame

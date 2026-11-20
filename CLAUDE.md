@@ -40,7 +40,7 @@ DATABASE_URL=postgresql://felipearce@127.0.0.1:5433/ocl_<name> npm test   # incl
 CLI and releases: `cli/**` is the `ocl` command line (`npm run ocl -- --help`, tests in
 `tests/cli`, its own `cli/tsconfig.json`; see `cli/README.md`). `scripts/release.sh` builds the
 release tarball (`packaging/`, `packaging/README.md`) and `.woodpecker/release.yaml` publishes a
-pushed `vX.Y.Z` tag (GitHub release, release feed, Homebrew formula in Exowatt-ExoDyne/homebrew-orb).
+pushed `vX.Y.Z` tag (GitHub release, release feed, Homebrew formula in Exowatt-PhysicalAI/homebrew-orb).
 
 Dev identities: `?as=alice@exowatt.com` in the page URL (or `x-dev-user` header) only when
 `NODE_ENV` is `development` or `test` (unset = off). Scripted writes need `content-type:

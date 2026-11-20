@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Render the Homebrew cask for Orb Cut Lite for Mac (Casks/orb-cut-lite-app.rb in the
-# Exowatt-ExoDyne/homebrew-orb tap, next to the orb-cut-lite formula, which stays the CLI):
+# Exowatt-PhysicalAI/homebrew-orb tap, next to the orb-cut-lite formula, which stays the CLI):
 #
 #   packaging/render-cask.sh VERSION SHA256 RELEASE_ID [--url URL] > orb-cut-lite-app.rb
 #
