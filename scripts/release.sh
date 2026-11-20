@@ -28,14 +28,14 @@
 #      ~/.config/exowatt/forca-feed-upload-token, mode 0600): product orb-cut-lite, release
 #      X.Y.Z-g<commit12>, lkg, so /downloads/orb-cut-lite-install.sh and
 #      /downloads/orb-cut-lite-version.json point at it. Skipped with a notice otherwise.
-#   3. The tap: Formula/orb-cut-lite.rb in Exowatt-ExoDyne/homebrew-orb, committed through the
+#   3. The tap: Formula/orb-cut-lite.rb in Exowatt-PhysicalAI/homebrew-orb, committed through the
 #      GitHub contents API as "orb-cut-lite X.Y.Z" (or written into --tap DIR).
 # The Roadrunner pipeline (.woodpecker/release.yaml, packaging/rr-release.sh) runs the same steps
 # on a pushed vX.Y.Z tag. No Docker, no GitHub Actions.
 set -euo pipefail
 
 REPO=Exowatt-Labs/orb-cut-lite
-TAP_REPO=Exowatt-ExoDyne/homebrew-orb
+TAP_REPO=Exowatt-PhysicalAI/homebrew-orb
 FEED=${OCL_FEED_BASE_URL:-https://forca.apps.exowatt.com}
 FEED=${FEED%/}
 GH=${GH:-gh}

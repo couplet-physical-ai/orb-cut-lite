@@ -194,7 +194,7 @@ describe("docs/agents.md", () => {
     expect(server.url).toBe("https://orb-cut-lite.apps.exowatt.com/mcp");
     expect(server.headers.Authorization).toBe("Bearer ${OCL_KEY}");
     expect(GUIDE).toMatch(/claude mcp add --transport http orb-cut-lite https:\/\/orb-cut-lite\.apps\.exowatt\.com\/mcp/);
-    expect(GUIDE).toContain("brew install exowatt-exodyne/orb/orb-cut-lite");
+    expect(GUIDE).toContain("brew install exowatt-physicalai/orb/orb-cut-lite");
     expect(GUIDE).toContain("https://orb-cut-lite.apps.exowatt.com/install.sh");
   });
 

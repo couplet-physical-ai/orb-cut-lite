@@ -32,14 +32,14 @@
 #      (same release id): /releases/orb-cut-lite-app/<release>/downloads/<zip> (immutable, what the
 #      cask downloads) and the lkg aliases /downloads/orb-cut-lite-app-latest-macos-arm64.zip and
 #      /downloads/orb-cut-lite-app-version.json. Every file is fetched back and compared.
-#   3. Tap: Casks/orb-cut-lite-app.rb in Exowatt-ExoDyne/homebrew-orb, committed through the
+#   3. Tap: Casks/orb-cut-lite-app.rb in Exowatt-PhysicalAI/homebrew-orb, committed through the
 #      GitHub contents API as "orb-cut-lite-app X.Y.Z".
 # The build is made from the tagged commit: the working tree must be clean and HEAD must be the
 # tag's commit. No Docker, no GitHub Actions.
 set -euo pipefail
 
 REPO=Exowatt-Labs/orb-cut-lite
-TAP_REPO=Exowatt-ExoDyne/homebrew-orb
+TAP_REPO=Exowatt-PhysicalAI/homebrew-orb
 PRODUCT=orb-cut-lite-app
 FEED=${OCL_FEED_BASE_URL:-https://forca.apps.exowatt.com}
 FEED=${FEED%/}
@@ -258,4 +258,4 @@ case $tap_mode in
     ;;
   none) say "tap skipped (--no-tap)" ;;
 esac
-say "OK: brew upgrade --cask $PRODUCT (or brew install --cask exowatt-exodyne/orb/$PRODUCT)"
+say "OK: brew upgrade --cask $PRODUCT (or brew install --cask exowatt-physicalai/orb/$PRODUCT)"

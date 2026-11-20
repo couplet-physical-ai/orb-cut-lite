@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Render the Homebrew formula for one release of Orb Cut Lite (Formula/orb-cut-lite.rb in the
-# Exowatt-ExoDyne/homebrew-orb tap):
+# Exowatt-PhysicalAI/homebrew-orb tap):
 #
 #   packaging/render-formula.sh VERSION SHA256 [--url URL] > orb-cut-lite.rb
 #

@@ -61,7 +61,7 @@ Publishing does, in order:
    `/downloads/orb-cut-lite-version.json` (+ `orb-cut-lite-X.Y.Z.json`) and
    `/downloads/orb-cut-lite-latest.tar.gz` point at the newest. `install.sh` without Homebrew reads
    `orb-cut-lite-version.json` and needs no GitHub credentials. Skipped with a notice otherwise.
-3. **Tap**: `Formula/orb-cut-lite.rb` in `Exowatt-ExoDyne/homebrew-orb`, committed through the
+3. **Tap**: `Formula/orb-cut-lite.rb` in `Exowatt-PhysicalAI/homebrew-orb`, committed through the
    GitHub contents API as `orb-cut-lite X.Y.Z` (no git, no deploy key). `--tap DIR` writes it into a
    checkout instead; `--no-tap` skips it.
 
@@ -87,7 +87,7 @@ a clean tree at the tag's commit, `gh` with write access and the feed token
    already finalized `orb-cut-lite`'s, so the app is its own product), status `lkg`: the immutable
    `/releases/orb-cut-lite-app/<release>/downloads/<zip>`, and the aliases
    `/downloads/orb-cut-lite-app-latest-macos-arm64.zip` and `/downloads/orb-cut-lite-app-version.json`.
-3. **Tap**: `Casks/orb-cut-lite-app.rb` in `Exowatt-ExoDyne/homebrew-orb`, committed through the
+3. **Tap**: `Casks/orb-cut-lite-app.rb` in `Exowatt-PhysicalAI/homebrew-orb`, committed through the
    contents API as `orb-cut-lite-app X.Y.Z`. The cask downloads the feed's immutable zip (plain
    curl: the feed is internal DNS, not behind SSO), `depends_on arch: :arm64`, `macos: :monterey`,
    clears the quarantine flag in `postflight_steps` (`xattr -cr`: the app is ad-hoc signed, not
@@ -124,7 +124,7 @@ brew uninstall orb-cut-lite && brew untap ocltest/local && brew untrust --tap $t
    `gh api -X PUT repos/Exowatt-Labs/orb-cut-lite/collaborators/exowatt-woodpecker-bot -f permission=admin`
 2. **`github_release_token`** (repo secret, tag events only): the bot's GitHub token. It creates the
    release here and commits the formula to the tap (the `woodpecker-bot` team already has push on
-   `Exowatt-ExoDyne/homebrew-orb`). The token is never printed:
+   `Exowatt-PhysicalAI/homebrew-orb`). The token is never printed:
 
    ```sh
    WP=https://ci.dev.exowatt.com/api; AUTH="Authorization: Bearer $(cat ~/.config/exowatt/ci/woodpecker-api-token)"

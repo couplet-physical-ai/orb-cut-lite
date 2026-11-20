@@ -16,12 +16,12 @@ like; both edit the same cuts.
 
 ## Install
 
-The app is a cask in the Exowatt-ExoDyne/homebrew-orb tap, next to the `orb-cut-lite` formula (the
+The app is a cask in the Exowatt-PhysicalAI/homebrew-orb tap, next to the `orb-cut-lite` formula (the
 `ocl` command line). The tap is a private GitHub repo, so git needs a GitHub credential once:
 
 ```sh
 gh auth setup-git     # once per machine
-brew tap exowatt-exodyne/orb https://github.com/Exowatt-ExoDyne/homebrew-orb.git
+brew tap exowatt-physicalai/orb https://github.com/Exowatt-PhysicalAI/homebrew-orb.git
 brew install --cask orb-cut-lite-app
 ```
 

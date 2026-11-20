@@ -18,10 +18,10 @@ On the Exowatt network or VPN:
 curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
 ```
 
-- On a Mac with Homebrew the installer taps `exowatt-exodyne/orb` and installs the
+- On a Mac with Homebrew the installer taps `exowatt-physicalai/orb` and installs the
   `orb-cut-lite` formula (Node, ffmpeg, Python and Pillow come with it). The release is private,
   so `gh` must be signed in (`gh auth login`). By hand:
-  `HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-exodyne/orb/orb-cut-lite`.
+  `HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-physicalai/orb/orb-cut-lite`.
 - Elsewhere it unpacks the release into `~/.local/share/orb-cut-lite`, links `~/.local/bin/ocl`
   and tells you which of Node 22.12+, ffmpeg and Python 3.11+ to install.
 - Re-run it to upgrade; `... | sh -s -- --uninstall` removes it (your settings and media stay).

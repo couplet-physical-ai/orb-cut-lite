@@ -1,7 +1,7 @@
 # Release (Roadrunner): a pushed vX.Y.Z tag builds orb-cut-lite-X.Y.Z.tar.gz in a Dagger node:22
 # container and publishes it: the GitHub release (as exowatt-woodpecker-bot), the internal release
 # feed (forca.apps.exowatt.com, when the forca_feed_upload_token secret exists) and the Homebrew
-# formula in Exowatt-ExoDyne/homebrew-orb. Same steps as `scripts/release.sh --publish` on a laptop;
+# formula in Exowatt-PhysicalAI/homebrew-orb. Same steps as `scripts/release.sh --publish` on a laptop;
 # a release that already has the tarball is left as it is (see scripts/release.sh --help).
 #
 # Manual run with the variable RELEASE_BUILD=1 (optionally VERSION=X.Y.Z): build only, nothing is

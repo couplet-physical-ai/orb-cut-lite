@@ -1077,7 +1077,7 @@ function renderCli(locals: LocalCommand[]): string {
     "## Install and sign in",
     "",
     "```sh",
-    "brew install exowatt-exodyne/orb/orb-cut-lite        # macOS (gh must be signed in)",
+    "brew install exowatt-physicalai/orb/orb-cut-lite        # macOS (gh must be signed in)",
     `curl -fsSL ${APP_URL}/install.sh | sh      # anywhere`,
     "ocl login                                            # paste a key from Settings > Keys",
     "```",

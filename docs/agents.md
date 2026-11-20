@@ -81,7 +81,7 @@ no OAuth and no session. Check the connection with the `whoami` tool, then ask y
 
 ```sh
 # macOS with Homebrew (the release is private: gh must be signed in)
-HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-exodyne/orb/orb-cut-lite
+HOMEBREW_GITHUB_API_TOKEN=$(gh auth token) brew install exowatt-physicalai/orb/orb-cut-lite
 # anywhere (macOS, Linux); re-run to upgrade
 curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
 ocl login           # paste the key when asked; it is saved for this server

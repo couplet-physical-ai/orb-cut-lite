@@ -17,14 +17,14 @@ type and choices, examples and the JSON it prints. The full reference is
 curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
 ```
 
-On a Mac with Homebrew that taps `exowatt-exodyne/orb` and installs the `orb-cut-lite` formula
+On a Mac with Homebrew that taps `exowatt-physicalai/orb` and installs the `orb-cut-lite` formula
 (Node, ffmpeg, Python 3.14 and Pillow come with it). Elsewhere it unpacks the release into
 `~/.local/share/orb-cut-lite` and links `~/.local/bin/ocl`. By hand with Homebrew:
 
 ```sh
 export HOMEBREW_GITHUB_API_TOKEN="$(gh auth token)"   # the release is private
-brew tap exowatt-exodyne/orb https://github.com/Exowatt-ExoDyne/homebrew-orb.git
-brew install exowatt-exodyne/orb/orb-cut-lite
+brew tap exowatt-physicalai/orb https://github.com/Exowatt-PhysicalAI/homebrew-orb.git
+brew install exowatt-physicalai/orb/orb-cut-lite
 ```
 
 The hosted app and the release feed are reachable only on the Exowatt network (office or VPN).

@@ -4,7 +4,7 @@
 #   curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh
 #   curl -fsSL https://orb-cut-lite.apps.exowatt.com/install.sh | sh -s -- --uninstall
 #
-# macOS with Homebrew: taps exowatt-exodyne/orb and installs (or upgrades) the orb-cut-lite formula,
+# macOS with Homebrew: taps exowatt-physicalai/orb and installs (or upgrades) the orb-cut-lite formula,
 # which brings Node, ffmpeg, Python and Pillow. The release is private: HOMEBREW_GITHUB_API_TOKEN
 # is taken from `gh auth token` when it is not set (never printed).
 # Elsewhere (Linux, no Homebrew, or --no-brew): downloads the release tarball from the internal
@@ -21,8 +21,8 @@
 set -eu
 
 REPO=Exowatt-Labs/orb-cut-lite
-TAP=${OCL_TAP:-exowatt-exodyne/orb}
-TAP_URL=${OCL_TAP_URL:-https://github.com/Exowatt-ExoDyne/homebrew-orb.git}
+TAP=${OCL_TAP:-exowatt-physicalai/orb}
+TAP_URL=${OCL_TAP_URL:-https://github.com/Exowatt-PhysicalAI/homebrew-orb.git}
 FEED=${OCL_FEED:-https://forca.apps.exowatt.com}
 FEED=${FEED%/}
 PREFIX=${OCL_INSTALL_DIR:-$HOME/.local/share/orb-cut-lite}
