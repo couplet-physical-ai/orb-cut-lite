@@ -5,8 +5,11 @@ large media is needed; the render checks use the tiny synthetic clips. The estim
 on ffmpeg 9 / 5.1) is in renderer/README.md (Memory)."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -158,6 +161,11 @@ class Commands(unittest.TestCase):
                       0, "video", str(S.sources()["red"]), 0, 30, 0, 30, [], {})
         img = R.Layer({"id": "i", "start": 0, "in": 0, "out": 30, "speed": 1.0, "fit": "contain", "opacity": 1.0},
                       1, "image", str(S.sources()["still"]), 0, 30, 0, 30, [], {})
+        ctx.pull = True  # ffmpeg 7.x: the video is a movie source decoding with those threads
+        graph = Path(next(a for a in R.segment_command(ctx, [vid, img], 10, 20, threads=2)
+                          if str(a).endswith(".txt"))).read_text()
+        self.assertIn(":dec_threads=2,", graph)
+        ctx.pull = False  # other versions: an -i input
         cmd = R.segment_command(ctx, [vid, img], 10, 20, threads=2)
         i = cmd.index(str(S.sources()["red"]))
         self.assertEqual(cmd[i - 6:i - 4], ["-threads", "2"])  # the video's decoder, before its -ss
@@ -171,6 +179,152 @@ class Commands(unittest.TestCase):
         self.assertEqual(args[args.index("-threads") + 1], "2")
         self.assertEqual(args[args.index("-rc-lookahead") + 1], "20")
         self.assertNotIn("-rc-lookahead", R.video_encode_args(R.PRESETS["final"], "final", 30, 1920, 1080))
+
+
+class PulledSources(unittest.TestCase):
+    """ffmpeg 7.x (cut-lite): a segment's videos are `movie` sources in the graph, not -i inputs (7.x decodes -i inputs
+    ahead into the graph: 1.9 GB for the 8-layer segment of cut b4fdb6c2). Unit-level: the commands for major 7."""
+
+    def ctx(self, major):
+        with mock.patch.object(R, "ffmpeg_major", lambda: major), mock.patch.object(R, "has_filter", lambda n: True):
+            return ctx_for(160, 90)
+
+    def test_only_ffmpeg_7_pulls(self):
+        self.assertEqual({m: self.ctx(m).pull for m in (0, 5, 6, 7, 8, 9)},
+                         {0: False, 5: False, 6: False, 7: True, 8: False, 9: False})
+        with mock.patch.object(R, "ffmpeg_major", lambda: 7), mock.patch.object(R, "has_filter", lambda n: False):
+            self.assertFalse(ctx_for(160, 90).pull)  # an ffmpeg without the movie filter keeps -i
+
+    def test_the_section_on_7_has_no_video_inputs(self):
+        ctx = self.ctx(7)
+        sec = the_section()
+        for L in sec:
+            L.path = f"/media/{L.clip['id']}.mp4"
+        still = R.Layer({"id": "i", "start": 207, "in": 0, "out": 52, "speed": 1.0, "fit": "contain", "opacity": 1.0},
+                        9, "image", "/media/still.png", 207, 259, 207, 259, [], {})
+        src = (0, R.Fraction(1, 15360), 0, ())
+        with mock.patch.object(R, "_video_source", lambda p: src):
+            cmd = R.segment_command(ctx, [*sec, still], 207, 259, threads=1)
+        self.assertEqual(cmd.count("-i"), 1)  # only the still
+        self.assertNotIn("-noaccurate_seek", cmd)
+        graph = Path(next(a for a in cmd if str(a).endswith(".txt"))).read_text()
+        self.assertEqual(graph.count("movie=filename="), 8)
+        self.assertIn("movie=filename=/media/card.mp4:si=0:seek_point=2.600000:dec_threads=1,"
+                      "tpad=stop=1:stop_mode=clone,setpts=PTS-39936,setpts=PTS/1.0-0.001/TB,", graph)
+        self.assertIn("[0:v:0]", graph)  # the still is input 0
+        self.assertEqual(graph.count("trim=end_frame="), 8)
+        with mock.patch.object(R, "_video_source", lambda p: None):  # ffprobe can't tell: -i as before
+            cmd = R.segment_command(ctx, sec, 207, 259, threads=1)
+        self.assertEqual(cmd.count("-i"), 8)
+        nine = R.segment_command(self.ctx(9), sec, 207, 259, threads=1)
+        self.assertEqual(nine.count("-i"), 8)
+
+    def test_the_offset_is_ffmpegs(self):
+        """av_rescale_q(ss + start time, 1/1000000, time base): to nearest, halves away from zero."""
+        L = layer(CARD)
+        for tb, start_us, ss, want in ((R.Fraction(1, 15360), 0, "2.600000", "PTS-39936"),
+                                       (R.Fraction(1, 12288), 0, "2.933333", "PTS-36045"),
+                                       (R.Fraction(1, 90000), -23220, "2.600000", "PTS-231910"),
+                                       (R.Fraction(1, 90000), 0, "0.000150", "PTS-14"),
+                                       (R.Fraction(1, 90000), -300, "0.000150", "PTS+14"),
+                                       (R.Fraction(1, 30), 0, "0.000000", "PTS+0")):
+            with mock.patch.object(R, "_video_source", lambda p, s=(0, tb, start_us, ()): s):
+                chain = R._movie_chain(L, ss, None)
+            self.assertEqual(chain[-1], f"setpts={want}", (tb, start_us, ss))
+            self.assertIn(":dec_threads=0", chain[0])  # no plan: the decoder's own threads
+
+    def test_autorotate_is_ffmpegs(self):
+        def sd(m):
+            rows = [m[i:i + 3] for i in (0, 3, 6)]
+            text = "\n" + "".join(f"{i:08x}: " + "".join(f"{x:11d}" for x in r) + "\n" for i, r in enumerate(rows))
+            return [{"side_data_type": "Display Matrix", "displaymatrix": text}]
+        one, z, w = 65536, 0, 1 << 30
+        # the matrices `-display_rotation R [-display_hflip|-display_vflip]` writes
+        cases = {(z, -one, z, one, z, z, z, z, w): ("transpose=cclock",),  # 90
+                 (z, -one, z, -one, z, z, z, z, w): ("transpose=clock_flip",),  # 90, hflip
+                 (-one, z, z, z, -one, z, z, z, w): ("hflip", "vflip"),  # 180
+                 (z, one, z, -one, z, z, z, z, w): ("transpose=clock",),  # 270
+                 (one, z, z, z, -one, z, z, z, w): ("vflip",),  # vflip (or 180, hflip)
+                 (one, z, z, z, one, z, z, z, w): (),
+                 (56755, -32767, z, 32767, 56755, z, z, z, w): ("rotate=330.000000*PI/180",)}  # 30
+        for m, want in cases.items():
+            self.assertEqual(R._autorotate(sd(list(m))), want, m)
+        self.assertEqual(R._autorotate([]), ())
+        self.assertIsNone(R._autorotate([{"side_data_type": "Display Matrix", "displaymatrix": "?"}]))
+
+    def test_file_names_are_escaped_twice(self):
+        self.assertEqual(R._lavfi_value("/m/a.mp4"), "/m/a.mp4")
+        self.assertEqual(R._lavfi_value("/m/o'd d:x,[1];.mp4"), "/m/o\\\\\\'d\\\\\\ d\\\\:x\\,\\[1\\]\\;.mp4")
+
+
+@functools.lru_cache(maxsize=1)
+def pull_sources():
+    """Sources that test _movie_chain's sameness: 24 fps with B-frames and a keyframe every 2 s (a seek decodes from
+    far before), a file that starts at 0.4 s, a name the graph must escape, display matrices (ffmpeg >= 6)."""
+    d = S.scratch("cutrender-pull-")
+    pal = S.sources()["pal"]
+    out = {"b24": d / "b24.mp4", "late": d / "late.mp4", "odd": d / "o'dd, [x]; y:z.mp4"}
+    S.ff("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=4", "-c:v", "libx264", "-g", "48", "-bf", "2",
+         "-pix_fmt", "yuv420p", str(out["b24"]))
+    S.ff("-i", str(pal), "-c", "copy", "-output_ts_offset", "0.4", str(out["late"]))
+    shutil.copy(pal, out["odd"])
+    for name, args in (("r90", ["-display_rotation", "90"]), ("r90h", ["-display_rotation", "90", "-display_hflip"]),
+                       ("r180", ["-display_rotation", "180"]), ("r270", ["-display_rotation", "270"]),
+                       ("rv", ["-display_vflip"]), ("r30", ["-display_rotation", "30"])):
+        try:
+            S.ff(*args, "-i", str(pal), "-c", "copy", str(d / f"{name}.mp4"))
+            out[name] = d / f"{name}.mp4"
+        except subprocess.CalledProcessError:  # ffmpeg 5.1 can't write a display matrix
+            out[name] = pal
+    return out
+
+
+@unittest.skipUnless(S.HAVE_FFMPEG and R.has_filter("movie"), "needs ffmpeg with the movie filter")
+class PulledSourcesSamePictures(unittest.TestCase):
+    """Every segment's frames from `movie` sources (ffmpeg 7.x's path) are those of -i inputs, bit for bit: seeks into
+    B-frame GOPs, speed, fades and crossfades, a start time, a source ending inside a segment, rotations, odd names."""
+
+    def test_every_segment(self):
+        src = pull_sources()
+        d = S.mkdoc([])
+        d["tracks"] = [{"id": f"t_v{k}", "kind": "video", "name": f"V{k}", "muted": False, "locked": False,
+                        "hidden": False} for k in range(1, 6)]
+        small = lambda x, y, s=0.45: {"transform": {"x": x, "y": y, "scale": s}}  # noqa: E731
+        d["clips"] = [
+            {"id": "a", "track": "t_v1", "media": "m_b24", "start": 0, "in": 31, "out": 111, "fade_out": 10},
+            {"id": "b", "track": "t_v1", "media": "m_late", "start": 70, "in": 3, "out": 63,
+             "transition_in": {"kind": "crossfade", "frames": 10}},
+            {"id": "c", "track": "t_v2", "media": "m_r90h", "start": 10, "in": 2, "out": 47, "speed": 1.5,
+             **small(0.3, 0.3)},
+            {"id": "d", "track": "t_v3", "media": "m_odd", "start": 20, "in": 40, "out": 100, **small(0.7, 0.3, 0.4)},
+            {"id": "e", "track": "t_v4", "media": "m_r30", "start": 25, "in": 7, "out": 40, **small(0.5, 0.7)},
+            {"id": "f", "track": "t_v5", "media": "m_still", "start": 30, "in": 0, "out": 20, **small(0.8, 0.8, 0.3)},
+            {"id": "g", "track": "t_v2", "media": "m_r90", "start": 60, "in": 11, "out": 50, "speed": 0.75,
+             **small(0.3, 0.7)},
+            {"id": "h", "track": "t_v3", "media": "m_r180", "start": 90, "in": 0, "out": 30, **small(0.7, 0.7)},
+            {"id": "i", "track": "t_v4", "media": "m_r270", "start": 100, "in": 5, "out": 30, "fade_in": 6,
+             **small(0.5, 0.5)},
+            {"id": "j", "track": "t_v5", "media": "m_rv", "start": 95, "in": 0, "out": 35, "opacity": 0.6},
+            # b24 is 4 s (120 frames here): it ends at frame 70, inside this clip and a segment
+            {"id": "k", "track": "t_v5", "media": "m_b24", "start": 52, "in": 102, "out": 140, **small(0.2, 0.8)}]
+        d = D.normalized(d)
+        media = R.media_table(None, {f"m_{k}": v for k, v in {**S.sources(), **src}.items()})
+        layers, _ = R.plan(d, media)
+        tmp = S.scratch()
+        plain, pulled = R._Ctx(d, 160, 90, tmp, None), R._Ctx(d, 160, 90, tmp, None)
+        plain.pull, pulled.pull = False, True
+        segs = R.segments(layers, 0, D.duration(d))
+        self.assertGreater(len(segs), 12)
+        for a, b, act in segs:
+            if not act:
+                continue
+            want = subprocess.run(R.segment_command(plain, act, a, b, threads=1), capture_output=True, check=True)
+            cmd = R.segment_command(pulled, act, a, b, threads=1)
+            self.assertNotIn("-noaccurate_seek", cmd)  # every video is a movie source
+            got = subprocess.run(cmd, capture_output=True, check=True)
+            self.assertEqual(len(got.stdout), (b - a) * plain.frame_bytes, (a, b))
+            self.assertEqual(hashlib.md5(got.stdout).hexdigest(), hashlib.md5(want.stdout).hexdigest(),
+                             (a, b, [L.clip["id"] for L in act]))
 
 
 def staggered_doc():

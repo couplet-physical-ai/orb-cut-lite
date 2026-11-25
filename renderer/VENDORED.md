@@ -86,6 +86,15 @@ present plumbing).
    (`_complete` probes video and image entries for them). The composited frames are identical bit
    for bit (hashed before x264 on ffmpeg 5.1 and 9). README *Memory* has the rules and the
    measurements; `tests/test_memory.py` the tests.
+7. **Pulled sources on ffmpeg 7.x** (cut-lite, 2026-11-24): the server runs Debian trixie's ffmpeg
+   7.1.5, whose threaded `-i` inputs let the 8-layer segment of cut b4fdb6c2 buffer 1.8-1.9 GB
+   (composites waiting for a layer still decoding up to its in point), so the export got the service
+   OOM-killed again after item 6. When `ffmpeg_major() == 7` (`_Ctx.pull`), `segment_command` reads
+   each video layer with a `movie` source in the graph (`_movie_chain`: same stream, seek, timestamp
+   offset, autorotate and end of stream as `-ss T -noaccurate_seek -i FILE`; `_video_source` probes
+   the file once, `_autorotate` mirrors ffmpeg 7.1's `configure_input_video_filter`, `_lavfi_value`
+   escapes the path). Frames identical bit for bit (the film's segments hashed on 7.1 and 9.0;
+   `PulledSourcesSamePictures`); other versions unchanged.
 
 ### `titles.py`
 
@@ -151,7 +160,7 @@ present plumbing).
 ### `proxy.py` (new) — keyframes verified on ffmpeg 5.1
 
 - Unchanged 2026-11-17: its keyframes are exactly every 5 frames from 0 on ffmpeg 5.1.2 (Debian
-  bookworm's line, what CI and production run) and on Homebrew 9.0.2 (packet `K` flags and decoded
+  bookworm's line, what CI ran then; production runs Debian trixie's 7.1.5) and on Homebrew 9.0.2 (packet `K` flags and decoded
   `key_frame`). A Roadrunner failure that looked like `[0, 6, 11, …]` was ffprobe 5.1 printing frame
   0's x264 SEI side data as an extra blank `-of csv` line; the server test helper
   (`tests/fixtures/media/make.ts` `keyframes`) now reads `-of json`. `test_cli.test_proxy` asserts

@@ -22,10 +22,12 @@ How (frame-accurate for any number of clips):
 * Audio is one graph per 32 clips (sample-accurate: atrim/adelay in samples, amix normalize=0) into
   a float WAV, mixed again when there are more batches; the encoder muxes it as AAC.
 * cut-lite: memory. The processes of a render (this python, the encoder, the segments) fit a budget
-  (ORB_RENDER_MEMORY_MB, default 900 MB): see memory_plan.
+  (ORB_RENDER_MEMORY_MB, default 900 MB): see memory_plan. On ffmpeg 7.x a segment reads its videos
+  with `movie` sources in its graph, not -i inputs (the same frames): see _movie_chain.
 """
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import math
@@ -43,7 +45,7 @@ from pathlib import Path
 
 from . import doc as cutdoc
 from .errors import Cancelled, OrbError
-from .probe import ffmpeg_exe, ffmpeg_major, probe, script_args
+from .probe import ffmpeg_exe, ffmpeg_major, ffprobe_exe, has_filter, probe, script_args
 from .titles import render_title
 
 # gop_s: the longest keyframe interval (seconds). Short GOPs make every seek cheap (a seek decodes at most
@@ -319,6 +321,8 @@ class _Ctx:
         # cut-lite: ffmpeg >= 6 queues 8 packets (here: 8 raw frames) for each output's muxer thread unless told
         # otherwise (an output -thread_queue_size; 5.1 refuses it there)
         self.out_queue = ["-thread_queue_size", "1"] if major >= 6 else []
+        # cut-lite: ffmpeg 7.x reads a segment's videos with `movie` sources inside the graph (see _movie_chain)
+        self.pull = major == 7 and has_filter("movie")
         self.n_scripts = 0
         self.warned = set()
 
@@ -351,6 +355,99 @@ def _title_png(ctx, layer, warn):
     return ctx.titles[cid]
 
 
+# --------------------------------------------------------------------------- ffmpeg 7.x: pulled sources (cut-lite)
+#
+# ffmpeg 7.0 and 7.1 demux and decode every -i input in threads of its own, and the filter graph's thread takes whichever
+# input's frames are ready (fftools/ffmpeg_sched.c, ffmpeg_filter.c). While one layer is slow to give its first frame
+# (it decodes from a keyframe long before its in point: frieze-4pass has a single keyframe, so a seek 2.9 s in decodes
+# 70 frames first), the other layers' frames keep flowing into the graph and their composites (1080p RGBA, 8 MB each)
+# wait at that layer's overlay: up to the whole segment. The 8-layer segment of cut b4fdb6c2 held 1.8-1.9 GB this way
+# on Debian trixie's ffmpeg 7.1.5 (0.4 GB for its first frame, about 36 MB more a frame), at any pace the encoder read;
+# -thread_queue_size, -filter_threads, -filter_complex_threads and malloc settings did not change it. ffmpeg 5.1 reads
+# one packet of the input the graph asks for at a time; 8.1 and 9 do not run ahead like this.
+# So on 7.x a segment's videos are `movie` sources inside the graph, decoded in the graph's thread only when an overlay
+# asks for their next frame (as 5.1 does): that segment then holds 0.43 GB and takes about as long. Each gives exactly
+# the frames `-ss T -noaccurate_seek -i FILE` + [k:v:0] gives: the same stream and seek (the keyframe at or before
+# T + the file's start time), timestamps moved by the offset ffmpeg's demuxer adds (rounded as it rounds), the display
+# matrix applied as ffmpeg's autorotate applies it, and the last frame lasting its duration at the end of the file
+# (tpad clones it at its own timestamp, so the stream ends where ffmpeg's decoder ends it).
+
+
+def _c_round(x):
+    return math.copysign(math.floor(abs(x) + 0.5), x)
+
+
+def _autorotate(side_data):
+    """The filters ffmpeg's autorotate puts after a video input with this stream side data (ffmpeg 7.1,
+    configure_input_video_filter), or None when it has a display matrix this can't read."""
+    sd = next((d for d in side_data if d.get("side_data_type") == "Display Matrix"), None)
+    if sd is None:
+        return ()
+    try:
+        m = [int(x) for row in str(sd["displaymatrix"]).strip().splitlines() for x in row.split(":", 1)[1].split()]
+    except (KeyError, IndexError, ValueError):
+        return None
+    if len(m) != 9:
+        return None
+    s0, s1 = math.hypot(m[0] / 65536, m[3] / 65536), math.hypot(m[1] / 65536, m[4] / 65536)
+    if s0 == 0 or s1 == 0:  # av_display_rotation_get: NAN, and ffmpeg adds nothing
+        return ()
+    theta = -_c_round(-math.atan2(m[1] / 65536 / s1, m[0] / 65536 / s0) * 180 / math.pi)  # get_rotation
+    theta -= 360 * math.floor(theta / 360 + 0.9 / 360)
+    if abs(theta - 90) < 1:
+        return ("transpose=" + ("cclock_flip" if m[3] > 0 else "clock"),)
+    if abs(theta - 180) < 1:
+        return tuple(f for f, on in (("hflip", m[0] < 0), ("vflip", m[4] < 0)) if on)
+    if abs(theta - 270) < 1:
+        return ("transpose=" + ("clock_flip" if m[3] < 0 else "cclock"),)
+    if abs(theta) > 1:
+        return (f"rotate={theta:f}*PI/180",)
+    return ("vflip",) if abs(theta) < 1 and m[4] < 0 else ()
+
+
+@functools.lru_cache(maxsize=512)
+def _video_source(path):
+    """(index, time base, start time in microseconds, autorotate filters) of a file's first video stream (what
+    [k:v:0] reads), or None when ffprobe can't tell: that layer then stays an -i input."""
+    try:
+        r = subprocess.run([ffprobe_exe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+                            str(path)], capture_output=True, timeout=120, check=False)
+        info = json.loads(r.stdout or b"{}")
+        v = next(s for s in info.get("streams") or [] if s.get("codec_type") == "video")
+        tb, fr = Fraction(v["time_base"]), Fraction(v["r_frame_rate"])
+        start = (info.get("format") or {}).get("start_time")
+        start_us = round(float(start) * 1e6) if start not in (None, "N/A") else 0
+        index = int(v["index"])
+    except (OSError, subprocess.SubprocessError, OrbError, StopIteration, KeyError, TypeError, ValueError,
+            ZeroDivisionError):
+        return None
+    rot = _autorotate(v.get("side_data_list") or [])
+    if tb <= 0 or fr <= 0 or rot is None:  # tpad needs the frame rate
+        return None
+    return index, tb, start_us, rot
+
+
+def _lavfi_value(s):
+    """`s` as a filter option's value in a filter graph: escaped for the option parser, then for the graph's."""
+    once = re.sub(r"([\\':\s])", r"\\\1", str(s))
+    return re.sub(r"([\\'\[\],;\s])", r"\\\1", once)
+
+
+def _movie_chain(L, ss, threads):
+    """The filters that give video layer L's frames exactly as `-ss <ss> -noaccurate_seek -i L.path` + [k:v:0] gives
+    them, from a `movie` source (ffmpeg 7.x, above), or None (L stays an -i input). ss: the -ss string (6 decimals)."""
+    src = _video_source(L.path)
+    if src is None:
+        return None
+    index, tb, start_us, rotate = src
+    whole, _, frac = ss.partition(".")
+    us = int(whole) * 1_000_000 + int(frac.ljust(6, "0")[:6]) + start_us
+    num = tb.numerator * 1_000_000  # av_rescale_q(us, 1/1000000, tb): to nearest, halves away from zero
+    off = (abs(us) * tb.denominator + num // 2) // num * (1 if us >= 0 else -1)
+    return [f"movie=filename={_lavfi_value(L.path)}:si={index}:seek_point={ss}:dec_threads={threads or 0}", *rotate,
+            "tpad=stop=1:stop_mode=clone", f"setpts=PTS{-off:+d}"]
+
+
 def segment_command(ctx, active, a, b, warn=None, threads=None):
     """The ffmpeg command that writes frames [a, b) of the picture as raw yuv420p to stdout.
 
@@ -359,7 +456,10 @@ def segment_command(ctx, active, a, b, warn=None, threads=None):
     draws its block there itself, titles.py); without one, the graph is exactly upstream's.
 
     cut-lite: `threads` decoder threads per video input (`-threads N`; None: ffmpeg's default, cores + 1 frame
-    threads each, which is what made an 8-layer segment take 1.3 GB). The pictures are the same either way."""
+    threads each, which is what made an 8-layer segment take 1.3 GB). The pictures are the same either way.
+
+    cut-lite: on ffmpeg 7.x (ctx.pull) the videos are `movie` sources in the graph instead of -i inputs (_movie_chain:
+    the same frames, without 7.x buffering a many-layer segment)."""
     W, H = ctx.W, ctx.H
     inputs, lines = [], [f"color=c={ctx.bg}:s={W}x{H}:r={ctx.fps_s},format=rgba[b0]"]
     cur, k = "b0", -1
@@ -370,15 +470,21 @@ def segment_command(ctx, active, a, b, warn=None, threads=None):
         tf = cutdoc.transform_of(c) if L.source != "title" else None
         fw, fh = (max(2, round(W * tf[2])), max(2, round(H * tf[2]))) if tf else (W, H)
         if L.source == "video":
-            k += 1
             t = (c["in"] + (o - L.start) * c["speed"]) / ctx.fps_f
-            dec = ["-threads", str(threads)] if threads else []
-            inputs += [*dec, "-ss", f"{max(0.0, t):.6f}", "-noaccurate_seek", "-i", L.path]
-            src = f"[{k}:v:0]"
+            ss = f"{max(0.0, t):.6f}"
+            movie = _movie_chain(L, ss, threads) if ctx.pull else None
+            if movie:
+                src = ""
+            else:
+                k += 1
+                dec = ["-threads", str(threads)] if threads else []
+                inputs += [*dec, "-ss", ss, "-noaccurate_seek", "-i", L.path]
+                src = f"[{k}:v:0]"
             # cut-lite: trim=end_frame ends the layer's input once the segment has its frames, so ffmpeg stops
             # decoding it (a fast input no longer decodes ahead into the graph while a slow one holds it up)
-            chain = [f"setpts=PTS/{c['speed']!r}-{EPS}/TB", f"fps=fps={ctx.fps_s}:round=up", "trim=start=0",
-                     "setpts=PTS-STARTPTS", f"trim=end_frame={b - o}", *_fit(c["fit"], fw, fh), "format=rgba"]
+            chain = [*(movie or []), f"setpts=PTS/{c['speed']!r}-{EPS}/TB", f"fps=fps={ctx.fps_s}:round=up",
+                     "trim=start=0", "setpts=PTS-STARTPTS", f"trim=end_frame={b - o}", *_fit(c["fit"], fw, fh),
+                     "format=rgba"]
         elif L.source in ("image", "title"):
             path = L.path if L.source == "image" else _title_png(ctx, L, warn)
             if not path:

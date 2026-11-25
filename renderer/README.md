@@ -8,8 +8,8 @@ JSON lines from its stdout, kill it with SIGTERM to cancel.
 PYTHONPATH=renderer python3 -m cutrender <command> [options]
 ```
 
-Needs Python ≥ 3.11 (stdlib only), ffmpeg + ffprobe with libx264 (5.1 or newer; Debian bookworm's
-5.1.2 and Homebrew's 9.0 are both tested), and optionally Pillow (titles are drawn with Pillow when
+Needs Python ≥ 3.11 (stdlib only), ffmpeg + ffprobe with libx264 (5.1 or newer; Debian trixie's 7.1.5,
+the server's, Debian bookworm's 5.1 and Homebrew's 9.0 are tested), and optionally Pillow (titles are drawn with Pillow when
 it imports, else with ffmpeg's `drawtext`, else left out with a `warning` event). Fonts: titles
 are drawn in Inter, the editor preview's font, from `renderer/fonts` (Inter Display 4.1: SemiBold
 for the title, Medium for the subtitle, OFL; shipped with the repo and the release tarball, so no
@@ -196,16 +196,35 @@ each render in it from the media's size and pixel format (probed):
 - One segment can't shrink below what its layers need with one decoder thread each (a 1080p card, a
   1080p ProRes 4444 overlay and six small windows: about 0.55 GB on ffmpeg 9). A bigger section
   still runs, alone, over the budget.
-- **ffmpeg 7.x** is the exception: it buffers most of a many-layer segment's frames in the filter
-  graph (8.1 and 9 do not; 5.1 has no such threads), 2.1 GB for the section above, which no setting
-  here bounds. Use ffmpeg 5.1, 6.x or >= 8.1 for the renderer (`ORB_FFMPEG`).
+- **ffmpeg 7.x (the server's: Debian trixie, 7.1.5)** demuxes and decodes every `-i` input in a
+  thread of its own, and its filter graph thread takes whichever input's frames are ready. When one
+  layer is slow to give its first frame (it decodes from a keyframe long before its in point:
+  `frieze-4pass` has one keyframe, so a seek 2.9 s in decodes 70 frames first), the other layers'
+  frames keep coming and their composites (1080p RGBA, 8 MB each) wait at that layer's overlay, up to
+  the whole segment: the 8-layer segment above held 1.8-1.9 GB (0.4 GB for one frame, then about
+  36 MB a frame), at any pace x264 read it. `-thread_queue_size`, `-filter_threads`,
+  `-filter_complex_threads` and glibc malloc settings don't change it. 5.1 reads one packet of the
+  input the graph asks for at a time; 8.1 and 9 don't run ahead like this. So on 7.x (and only
+  there: `ffmpeg_major() == 7`) a segment's videos are `movie` sources inside the graph, decoded in
+  the graph's thread only when an overlay asks for their next frame (`movie=…:si=…:seek_point=…:
+  dec_threads=N`, then ffmpeg's autorotate filters, `tpad=stop=1:stop_mode=clone`,
+  `setpts=PTS-<offset>`): the same stream, the same seek (the keyframe at or before the in point plus
+  the file's start time), timestamps moved by the offset ffmpeg's demuxer adds (rounded as it
+  rounds), the display matrix applied as ffmpeg applies it, and the file's last frame lasting its
+  duration (the clone sits on the last frame's timestamp, so the stream ends where ffmpeg's decoder
+  ends it). Stills and titles stay `-i` inputs; a video ffprobe can't read stays one too. The
+  pictures are the same bit for bit (`PulledSourcesSamePictures` compares every segment of a doc
+  with seeks into B-frame GOPs, speed, fades, crossfades, a start time, a source ending mid-segment,
+  every rotation and an odd file name; the film below hashes the same on 7.1 and 9.0). Only a
+  variable-frame-rate source that ends inside a segment could differ, in when its last frame ends
+  (tpad uses the stream's frame rate, ffmpeg the last packet's duration).
 
 Measured on the section that took the server down (cut b4fdb6c2, frames 129-259: that card, overlay
 and windows, a new window every 13 frames; `--preset final`), before → after:
 
 | Where | Peak memory | Wall |
 | --- | --- | --- |
-| Debian bookworm, ffmpeg 5.1.9 (the server's), 2 CPUs, cgroup peak | 1.19 → 0.64 GB | 5.9 → 6.7 s |
+| Debian bookworm, ffmpeg 5.1.9, 2 CPUs, cgroup peak | 1.19 → 0.64 GB | 5.9 → 6.7 s |
 | same, 4 CPUs | 1.76 → 0.65 GB | 4.1 → 5.5 s |
 | same, 4 CPUs, capped at 1.5 GB | OOM-killed at frames 181-194 → 0.65 GB, done | |
 | Linux arm64, ffmpeg 6.1 / 9.0, 2 CPUs, cgroup peak | 1.54 / 1.44 → 0.69 / 0.88 GB | 11.2 / 8.2 → 12.3 / 8.5 s |
@@ -215,6 +234,23 @@ An ordinary cut (three 10 s 1080p clips, crossfades, a lower third; 870 frames) 
 2 CPUs: final 0.87 → 0.83 GB, 33.5 → 33.4 s (the same x264 settings); preview 0.37 → 0.35 GB,
 12.0 → 12.4 s. On the 12-core Mac with a 900 MB budget: final 2.3 → 0.89 GB, 9.0 → 14 s; with the
 Mac's default (3 GB on 24 GB): 1.7 GB, 8.9 s.
+
+On the server's ffmpeg (Debian trixie, ffmpeg 7.1.5, 2 CPUs, a 1.5 GB cap without swap: `--cpus 2
+--memory 1536m`, the service less what Node holds), cut b4fdb6c2, `--preset final` unless said, peak
+process-tree RSS, the budget alone (6e3bf4b) → with movie sources:
+
+| What | Peak memory | Wall | Pictures |
+| --- | --- | --- | --- |
+| the section, frames 129-259 | OOM-killed at frames 207-259 (2.1-2.3 GB uncapped) → 0.78-0.79 GB | 4.9-5.2 s (uncapped) → 5.5-5.8 s | same md5 |
+| the whole film, 1658 frames | OOM-killed at 7 s (2.2-2.3 GB uncapped) → 0.82-0.85 GB | 25.8-28.6 s (uncapped) → 26.1-26.4 s | same md5 |
+| the section, preview | 0.98 → 0.72 GB | 3.0 → 3.4 s | same md5 |
+| the whole film, preview | 1.03 → 0.73 GB | 11.6 → 11.7 s | same md5 |
+| the ordinary cut above, final / preview | 1.13 → 0.99 GB / 0.49 → 0.43 GB | 33.0-33.4 → 33.0-33.2 s / 11.9 → 12.3 s | same md5 |
+
+The film's heaviest segment now holds 0.44 GB (estimated 0.54). The ordinary cut stays over
+900 MB because 7.1's x264 encoder holds about 90 MB more than `encoder_bytes` (calibrated on
+ffmpeg 9) once it is the bottleneck (545 MB at 3 threads and lookahead 40): within the service
+(1.8 GiB with Node's 0.1 GB), not within the budget.
 
 ### `frame`
 

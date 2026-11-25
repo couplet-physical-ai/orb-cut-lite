@@ -6,13 +6,17 @@ For the app's owners. Developer setup is in the repo's `README.md`; module contr
 ## Deployment
 
 - Internal app `orb-cut-lite` on the Exowatt platform (`app-manifest.yml`): Node runtime, one
-  LXC container (`deploy_mode: lxc`; 2 GB RAM, a 16 GB disk shared with the app), port 8000,
+  LXC container (`deploy_mode: lxc`; Debian trixie, 2 CPUs, 2 GB RAM, a 16 GB disk shared with the
+  app; the app runs as a systemd service with `MemoryMax` 1.8 GiB and no swap), port 8000,
   health check `/api/health`. Public without SSO: `/api/health`, `/preview`, `/api/openapi.json`.
 - Services: **PostgreSQL** (cuts, members, live documents, versions, media and render rows, agent
   runs, keys) and **MinIO** (S3: media originals, proxies, posters, peaks, renders).
 - System packages: `ffmpeg`, `python3`, `python3-pil`, `fonts-dejavu-core` (the renderer; Debian
-  bookworm's ffmpeg 5.1. Not ffmpeg 7.x: it buffers many-layer sections in memory beyond any render
-  budget, see `renderer/README.md`, Memory; 8.1 and newer are fine). Titles
+  trixie's ffmpeg 7.1.5: libavformat 61.7, libavcodec 61.19, x264 core 164; Python 3.13). On
+  ffmpeg 7.x the renderer reads a segment's videos with `movie` sources inside the filter graph,
+  because 7.x's `-i` inputs let a many-layer section buffer up to 1.9 GB (an export of cut b4fdb6c2
+  got the service OOM-killed); the pictures are the same bit for bit (`renderer/README.md`,
+  Memory). ffmpeg 5.1, 6.x, 8.1 and 9 keep `-i` inputs. Titles
   in exports are drawn in Inter, the editor preview's font, from the repo's `renderer/fonts`
   (Inter Display 4.1 SemiBold + Medium, OFL), so they need no system font; DejaVu is only the
   fallback if those files are missing. `ORB_TITLE_FONT_DIR` points the renderer at another
