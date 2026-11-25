@@ -127,7 +127,7 @@ def _rate(text):
 
 def probe(path):
     """What a media file holds: {kind, mime, width, height, fps, duration_s, duration_frames, has_audio,
-    has_video, codec}. `duration_frames` counts frames at the file's own `fps` (so seconds =
+    has_video, codec, format, pix_fmt}. `duration_frames` counts frames at the file's own `fps` (so seconds =
     duration_frames / fps); audio files use fps 30; images have neither."""
     path = Path(path)
     r = run([ffprobe_exe(), "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
@@ -157,7 +157,8 @@ def probe(path):
             continue
     out = {"kind": kind, "mime": mime_of(path), "width": None, "height": None, "fps": None, "duration_s": None,
            "duration_frames": None, "has_audio": a is not None, "has_video": v is not None and kind != "audio",
-           "codec": (v or a or {}).get("codec_name"), "format": fmt_name}  # cut-lite: + format
+           "codec": (v or a or {}).get("codec_name"), "format": fmt_name,  # cut-lite: + format
+           "pix_fmt": (v or {}).get("pix_fmt")}  # cut-lite: the decoded picture's format (render memory estimates)
     if v is not None:
         w, h = v.get("width"), v.get("height")
         rot = 0

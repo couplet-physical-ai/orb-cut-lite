@@ -43,8 +43,10 @@ def _only_at(d, n):
 
 
 def _read_frames(ctx, act, a, b, warn):
-    """Run the segment [a, b) and return its last complete frame (None when it gave none)."""
-    cmd = R.segment_command(ctx, act, a, b, warn)
+    """Run the segment [a, b) and return its last complete frame (None when it gave none).
+
+    cut-lite: decoder threads within half the render memory budget (the server draws two frames at once)."""
+    cmd = R.segment_command(ctx, act, a, b, warn, R.decoder_threads(ctx, act, R.memory_budget() / 2))
     seg = R._Seg(cmd, b - a, ctx.tmp)
     try:
         buf = bytearray(ctx.frame_bytes)

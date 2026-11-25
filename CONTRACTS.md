@@ -338,7 +338,7 @@ through `render/cli.ts` (`python -m cutrender`, `OCL_PYTHON`/`PYTHON`, `ORB_FFMP
   server); `TMPDIR` is the job's scratch dir (`WORK_DIR/tmp/<pid>-<job>-*`) or
   `WORK_DIR/pytmp/<pid>` (wiped on first use; dead pids' swept at worker start); environment is
   an allowlist: `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
-  ORB_FFPROBE, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH`
+  ORB_FFPROBE, ORB_RENDER_MEMORY_MB, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH`
   (+ `PYTHONUNBUFFERED=1` for the renderer). Cancel: SIGTERM to the renderer, SIGKILL of the
   group 10 s later.
 - Media and render error messages carry no stderr tails (logged as `[renderer] …`); a scratch
@@ -524,6 +524,7 @@ Read by the server (defaults in brackets):
 | `BINGO_PHOTO_HOSTS` | extra photo hosts for directory pictures and the `img-src` CSP |
 | `OCL_PYTHON`, else `PYTHON` [`python3`] | the renderer's python |
 | `ORB_FFMPEG` | ffmpeg (ffprobe beside it), for the server and the renderer |
+| `ORB_RENDER_MEMORY_MB` [900; macOS: an eighth of the RAM if more] | what one render's processes may use together (renderer/README.md, Memory) |
 | `RENDERER_DIR` [`renderer`], `WEB_DIR` [`dist/web`], `MIGRATIONS_DIR` [`migrations`] | paths |
 | `MEDIA_CACHE_BYTES` [4 GiB], `THUMB_CACHE_BYTES` [256 MiB] | local caches under `WORK_DIR/cache` |
 | `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk reserve for uploads (507; uploads in flight count) |

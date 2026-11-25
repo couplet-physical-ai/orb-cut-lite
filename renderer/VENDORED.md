@@ -72,6 +72,20 @@ present plumbing).
    `render_title` gets, so `style.size` is pixels at 1080 lines, the editor's and the registry's
    unit (upstream used doc pixels: a 720p or 1080x1920 cut's export title was a different size
    than its preview). Identical for every 1080-line doc.
+6. **Memory budget** (cut-lite, 2026-11-24): a section with 8 video layers on screen got the
+   server's whole service OOM-killed (3.3 GB on 12 cores, 1.2-1.8 GB on ffmpeg 5.1 with 2-4 CPUs).
+   `memory_plan` (with `memory_budget`, `segment_bytes`, `encoder_bytes`, `frame_bytes`,
+   `decoder_threads`, `cpu_count`) fits a render in `ORB_RENDER_MEMORY_MB` (default 900): x264
+   `-threads` (its own 1.5 a core while it fits, at least 2) and, only when that is not enough,
+   `-rc-lookahead` (never below the GOP; `PRESETS[...]["lookahead"]` holds x264's preset values);
+   `-threads N` (1-4) per video input in `segment_command`; upstream's fixed `AHEAD` look-ahead
+   is now an upper bound, `render()` starting segments ahead (`top_up`) only while their estimates
+   fit. `segment_command` also ends each video chain with `trim=end_frame` (the input stops
+   decoding once the segment has its frames) and, on ffmpeg >= 6, gives the pipe output
+   `-thread_queue_size 1`. `Layer.info` carries the media's width/height/pix_fmt/codec
+   (`_complete` probes video and image entries for them). The composited frames are identical bit
+   for bit (hashed before x264 on ffmpeg 5.1 and 9). README *Memory* has the rules and the
+   measurements; `tests/test_memory.py` the tests.
 
 ### `titles.py`
 
@@ -119,7 +133,8 @@ present plumbing).
 ### `probe.py`
 
 - `probe()`'s result gains `"format"` (ffprobe's `format_name`), so the CLI can name a MIME type
-  for files stored without an extension.
+  for files stored without an extension, and `"pix_fmt"` (the video stream's, for render's memory
+  estimates; the `probe` command does not print it).
 - `poster()` gains `max_bytes=POSTER_MAX` (was the constant); the default is unchanged (96 KiB).
 - Audio posters draw the waveform in teal `WAVE_COLOR = "7EE0C3"` (the web bin's waveform colour)
   instead of upstream's brand orange `0xFF7212` (integration wave, 2026-11-17: orange is the

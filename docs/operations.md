@@ -10,7 +10,9 @@ For the app's owners. Developer setup is in the repo's `README.md`; module contr
   health check `/api/health`. Public without SSO: `/api/health`, `/preview`, `/api/openapi.json`.
 - Services: **PostgreSQL** (cuts, members, live documents, versions, media and render rows, agent
   runs, keys) and **MinIO** (S3: media originals, proxies, posters, peaks, renders).
-- System packages: `ffmpeg`, `python3`, `python3-pil`, `fonts-dejavu-core` (the renderer). Titles
+- System packages: `ffmpeg`, `python3`, `python3-pil`, `fonts-dejavu-core` (the renderer; Debian
+  bookworm's ffmpeg 5.1. Not ffmpeg 7.x: it buffers many-layer sections in memory beyond any render
+  budget, see `renderer/README.md`, Memory; 8.1 and newer are fine). Titles
   in exports are drawn in Inter, the editor preview's font, from the repo's `renderer/fonts`
   (Inter Display 4.1 SemiBold + Medium, OFL), so they need no system font; DejaVu is only the
   fallback if those files are missing. `ORB_TITLE_FONT_DIR` points the renderer at another
@@ -64,6 +66,7 @@ Optional knobs (defaults in brackets):
 | `MEDIA_TIMEOUT_FACTOR` [4], `MEDIA_TIMEOUT_MIN_MS` [per step], `MEDIA_TIMEOUT_MAX_MS` [12 h] | step time limits (see Limits) |
 | `MEDIA_PEAKS_MAX_SECONDS` [6 h] | longer audio gets no waveform (the media is still ready) |
 | `ORB_FFMPEG` | the ffmpeg to use (ffprobe beside it); else `ffmpeg` on `PATH` |
+| `ORB_RENDER_MEMORY_MB` [900] | the memory one render's processes (the renderer, its x264 encoder, its compositing ffmpegs) may use together. 900 MB leaves the Node server room in the service's 1.8 GiB (`MemoryMax`, no swap): a render that outgrew it got the whole service OOM-killed. The renderer fits each render in it (x264 threads, decoder threads, how many compositing ffmpegs run ahead; see `renderer/README.md`, Memory). Raise it only with the service's limit. On macOS (`ocl serve`) the default is an eighth of the RAM when that is more |
 | `BINGO_API_KEY` (manifest secret, optional), `BINGO_URL` [`https://bingo.apps.exowatt.com`] | the people directory: the Share search, and people's names and photos (the platform's SSO token carries only the email). Each person is looked up by exact email (`/api/v1/people/by-email/…`, nothing else is sent), cached in memory 6 h (not found: 30 min), at most 1.5 s of waiting per uncached person. Fails open: without a key, or while Bingo is down or slow, names fall back to the email ("Farce") and the Share search lists only people who have used the app; one `[people] Bingo profile lookup failed (…)` warning per 5 min, never the key |
 | `BINGO_PHOTO_HOSTS` (optional) | extra photo hosts (comma-separated, `*.example.com` for subdomains) for directory photos and the page's `img-src` CSP; built in: `lightspeed-photos.share.exowatt.com`, `avatars.slack-edge.com`, `secure.gravatar.com`, `*.googleusercontent.com`. A photo on any other host is dropped (initials instead) |
 | `COLLAB_STORE_DEBOUNCE_MS` [2000], `COLLAB_STORE_MAX_DEBOUNCE_MS` [10000] | how soon a live change is written to the database |
@@ -82,7 +85,7 @@ Optional knobs (defaults in brackets):
 | --- | --- |
 | Upload | 8 GB per file; refused (507) when it would leave less than `MEDIA_MIN_FREE_BYTES` free; at most `MEDIA_UPLOAD_SLOTS` (4) streaming at once (429 `busy`) |
 | Media processing | one job at a time per server (probe, poster, peaks first; proxies after) |
-| Renders | one at a time per server; others queue |
+| Renders | one at a time per server; others queue; at most `ORB_RENDER_MEMORY_MB` (900 MB) of memory for the render's processes |
 | Timeline frames (`/frame`, agent looks) | 2 drawn at once, 5 s each, small in-memory cache |
 | Media steps | `clamp(media seconds × MEDIA_TIMEOUT_FACTOR × share, floor, MEDIA_TIMEOUT_MAX_MS)`: probe 2 min; poster share 1/10, floor 2 min; peaks 1/4, 2 min; edit proxy 1, 5 min; render 2 × the range, 10 min (1 h of media: poster 24 min, peaks 1 h, proxy 4 h, render 8 h); filmstrip thumbs 20 s. A step over its limit is killed and the job fails with a readable error; the queue moves on |
 | Agent | one run per cut at a time; at most 3 queued or running per person (429 `too_many_runs`); 40 tool steps, 10 min, 600k tokens per run |
@@ -121,7 +124,7 @@ Optional knobs (defaults in brackets):
   `WORK_DIR/pytmp/<pid>` (wiped when the server starts using it; those of dead processes are swept
   when the workers start). Size the disk for it like `WORK_DIR/tmp`.
 - Children see only `PATH, HOME, LANG, LC_ALL, LC_CTYPE, TZ, TMPDIR, PYTHONPATH, ORB_FFMPEG,
-  ORB_FFPROBE, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (plus
+  ORB_FFPROBE, ORB_RENDER_MEMORY_MB, ORB_TITLE_FONT_DIR, FONTCONFIG_FILE, FONTCONFIG_PATH, LD_LIBRARY_PATH` (plus
   `PYTHONUNBUFFERED=1` for the renderer): no API keys, S3 or database credentials.
 - Every child leads its own process group; when it ends (done, cancelled, timed out, killed) what
   is left of the group is killed, and so are the groups still running when the server exits.

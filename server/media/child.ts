@@ -2,8 +2,8 @@
  * Child processes of the media and render workers (ffmpeg, ffprobe, the Python renderer):
  *
  * - **Environment allowlist** (`childEnv`): a child sees PATH, HOME, the locale, TMPDIR, PYTHONPATH,
- *   ORB_FFMPEG / ORB_FFPROBE and the font/library lookup variables; never the server's secrets
- *   (ANTHROPIC_*, LLM_*, S3_*, DATABASE_URL, EXOWATT_*, ...). TMPDIR is always under WORK_DIR (a
+ *   ORB_FFMPEG / ORB_FFPROBE, ORB_RENDER_MEMORY_MB and the font/library lookup variables; never the
+ *   server's secrets (ANTHROPIC_*, LLM_*, S3_*, DATABASE_URL, EXOWATT_*, ...). TMPDIR is always under WORK_DIR (a
  *   job's scratch directory, else `WORK_DIR/pytmp/<pid>`), so nothing lands in the system temp dir.
  * - **Process groups** (`spawnChild`): every child leads its own process group (`detached`), and
  *   when it exits the whole group is SIGKILLed, so an ffmpeg the renderer started cannot outlive it
@@ -26,6 +26,8 @@ export const CHILD_ENV_ALLOW: readonly string[] = [
   "PYTHONPATH",
   "ORB_FFMPEG",
   "ORB_FFPROBE",
+  // the renderer's memory budget for one render (MB; renderer/README.md, Memory)
+  "ORB_RENDER_MEMORY_MB",
   // fonts for the renderer's titles (ORB_TITLE_FONT_DIR: another Inter dir than renderer/fonts; fontconfig
   // for ffmpeg drawtext) and shared libraries of a non-system ffmpeg
   "ORB_TITLE_FONT_DIR",

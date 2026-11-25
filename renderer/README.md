@@ -13,7 +13,8 @@ Needs Python ≥ 3.11 (stdlib only), ffmpeg + ffprobe with libx264 (5.1 or newer
 it imports, else with ffmpeg's `drawtext`, else left out with a `warning` event). Fonts: titles
 are drawn in Inter, the editor preview's font, from `renderer/fonts` (Inter Display 4.1: SemiBold
 for the title, Medium for the subtitle, OFL; shipped with the repo and the release tarball, so no
-system font is needed anywhere); `ORB_TITLE_FONT_DIR=/dir` uses that directory's
+system font is needed anywhere); `ORB_RENDER_MEMORY_MB` is a render's memory budget (default 900; see
+[Memory](#memory-cut-lite)); `ORB_TITLE_FONT_DIR=/dir` uses that directory's
 `InterDisplay-SemiBold.ttf` / `InterDisplay-Medium.ttf` first. Only when neither has them: Helvetica Neue on a Mac, else Inter / Noto
 Sans / Liberation Sans / DejaVu Sans (`fonts-dejavu-core` on the server). `ORB_FFMPEG=/path/to/ffmpeg` picks the ffmpeg (ffprobe is taken from beside it), else
 `ffmpeg` on `PATH`, else Homebrew's.
@@ -166,8 +167,54 @@ scenes in the range; markers outside the range are left out.
 
 Cost: the sound is mixed first, then the picture is cut into segments wherever the set of
 visible clips changes; each segment is one ffmpeg compositing process piping raw frames into one
-x264 encoder, with up to `min(4, cpus/2)` segment processes started ahead. On the 2-vCPU server
-that is 1 ahead: about 3 ffmpeg processes at once. Run one render at a time.
+x264 encoder, with up to `min(4, cpus/2)` segment processes started ahead while they fit the memory
+budget (below). On the 2-vCPU server that is at most 1 ahead: about 3 ffmpeg processes at once. Run
+one render at a time.
+
+#### Memory (cut-lite)
+
+A render's processes (the renderer, its x264 encoder, its segment ffmpegs) keep to a budget:
+`ORB_RENDER_MEMORY_MB` (MB, at least 256). Unset (or not a number) it is **900**: the server runs the
+renderer inside its systemd service (`MemoryMax` 1.8 GiB, no swap), and a render that outgrew what
+the Node server leaves got the whole service OOM-killed. On macOS (`ocl serve`) the default is an
+eighth of the RAM when that is more, so a Mac renders about as fast as before. `memory_plan` fits
+each render in it from the media's size and pixel format (probed):
+
+- **Decoders**: each video input decodes with `-threads N` (1-4, at most the cores) instead of
+  ffmpeg's cores + 1 frame threads; a segment with many layers gets 1. Each layer's chain ends with
+  `trim=end_frame` so its input stops decoding once the segment has its frames, and ffmpeg >= 6
+  queues one raw frame for the pipe instead of 8 (`-thread_queue_size 1` on the output).
+- **Look-ahead**: segments start ahead only while the ones in flight fit what the encoder leaves, so
+  an 8-layer segment runs alone while 1-2-layer ones still pipeline (at most `min(4, cpus/2)`).
+- **Encoder**: x264's own thread count (1.5 a core) while it fits; else fewer (at least 2); only then
+  a shorter `rc-lookahead`, never below the GOP (15 frames at 30 fps). mb-tree never looks past a
+  keyframe, so that only shortens the VBV's planning horizon. The preview preset (lookahead 10) is
+  never shortened. The CRF, VBV, preset and GOP never change.
+- More cores never mean more than the budget. The composited pictures are the same bit for bit
+  whatever the budget (checked: every frame the segments hand to x264 hashes the same as before).
+  x264's output was never bit-reproducible run to run (frame threads), so the MP4s differ in bits.
+- One segment can't shrink below what its layers need with one decoder thread each (a 1080p card, a
+  1080p ProRes 4444 overlay and six small windows: about 0.55 GB on ffmpeg 9). A bigger section
+  still runs, alone, over the budget.
+- **ffmpeg 7.x** is the exception: it buffers most of a many-layer segment's frames in the filter
+  graph (8.1 and 9 do not; 5.1 has no such threads), 2.1 GB for the section above, which no setting
+  here bounds. Use ffmpeg 5.1, 6.x or >= 8.1 for the renderer (`ORB_FFMPEG`).
+
+Measured on the section that took the server down (cut b4fdb6c2, frames 129-259: that card, overlay
+and windows, a new window every 13 frames; `--preset final`), before → after:
+
+| Where | Peak memory | Wall |
+| --- | --- | --- |
+| Debian bookworm, ffmpeg 5.1.9 (the server's), 2 CPUs, cgroup peak | 1.19 → 0.64 GB | 5.9 → 6.7 s |
+| same, 4 CPUs | 1.76 → 0.65 GB | 4.1 → 5.5 s |
+| same, 4 CPUs, capped at 1.5 GB | OOM-killed at frames 181-194 → 0.65 GB, done | |
+| Linux arm64, ffmpeg 6.1 / 9.0, 2 CPUs, cgroup peak | 1.54 / 1.44 → 0.69 / 0.88 GB | 11.2 / 8.2 → 12.3 / 8.5 s |
+| macOS, ffmpeg 9.0, 12 cores, process tree RSS, budget 900 | 3.0-3.2 → 0.87-0.89 GB | 1.9 → 2.8 s |
+
+An ordinary cut (three 10 s 1080p clips, crossfades, a lower third; 870 frames) on bookworm with
+2 CPUs: final 0.87 → 0.83 GB, 33.5 → 33.4 s (the same x264 settings); preview 0.37 → 0.35 GB,
+12.0 → 12.4 s. On the 12-core Mac with a 900 MB budget: final 2.3 → 0.89 GB, 9.0 → 14 s; with the
+Mac's default (3 GB on 24 GB): 1.7 GB, 8.9 s.
 
 ### `frame`
 

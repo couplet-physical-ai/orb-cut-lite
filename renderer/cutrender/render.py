@@ -12,8 +12,8 @@ How (frame-accurate for any number of clips):
   segment is one small ffmpeg graph (a background `color` source, then every visible layer
   overlaid bottom to top) that writes raw yuv420p frames to a pipe; Python relays exactly the
   segment's frame count into one x264 encoder (padding with the last frame if a source runs
-  short). Gaps are the background frame, without ffmpeg. The next segment's ffmpeg starts while
-  the current one streams.
+  short). Gaps are the background frame, without ffmpeg. The next segments' ffmpegs start while
+  the current one streams (cut-lite: as many as the memory budget allows, see memory_plan).
 * A layer's source time for timeline frame t is (in + (t - start) * speed) / fps: the source frame
   shown is the latest with a timestamp <= that time (seek, setpts=PTS/speed, fps=round=up). A
   fade or a transition is a ramp of alpha (or, for dip to black, of brightness); a segment that
@@ -21,15 +21,19 @@ How (frame-accurate for any number of clips):
   so ramps are exact across segment cuts.
 * Audio is one graph per 32 clips (sample-accurate: atrim/adelay in samples, amix normalize=0) into
   a float WAV, mixed again when there are more batches; the encoder muxes it as AAC.
+* cut-lite: memory. The processes of a render (this python, the encoder, the segments) fit a budget
+  (ORB_RENDER_MEMORY_MB, default 900 MB): see memory_plan.
 """
 from __future__ import annotations
 
-import collections
 import itertools
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -45,16 +49,30 @@ from .titles import render_title
 # gop_s: the longest keyframe interval (seconds). Short GOPs make every seek cheap (a seek decodes at most
 # gop_s of frames), which is what keeps synced playback (the present page, Studio's monitors) smooth; the
 # VBV cap (_vbv) keeps 1 s peaks within what a slow shareable-link connection can carry.
+# lookahead (cut-lite): x264's own rc-lookahead for that x264 preset (veryfast 10, medium 40); memory_plan may
+# shorten it, never below the GOP.
 PRESETS = {
-    "preview": {"max_width": 960, "crf": 28, "x264": "veryfast", "audio_bitrate": "128k", "gop_s": 0.5},
-    "final": {"max_width": None, "crf": 20, "x264": "medium", "audio_bitrate": "192k", "gop_s": 0.5},
+    "preview": {"max_width": 960, "crf": 28, "x264": "veryfast", "audio_bitrate": "128k", "gop_s": 0.5,
+                "lookahead": 10},
+    "final": {"max_width": None, "crf": 20, "x264": "medium", "audio_bitrate": "192k", "gop_s": 0.5,
+              "lookahead": 40},
 }
 VBV_REF_MBPS = 6.0  # the cap at 1920x1080, 30 fps; scaled by pixel rate
 VBV_MIN_MBPS, VBV_MAX_MBPS = 4.0, 20.0
 SR = 48000
 EPS = 0.001  # seconds: a source frame this close after a frame's time still counts as on it
 AUDIO_BATCH = 32
-AHEAD = max(1, min(4, (os.cpu_count() or 2) // 2))  # segment processes started ahead of the encoder
+
+
+def cpu_count():
+    """The CPUs this process may run on (its affinity on Linux: a container's cpuset), at least 1."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+AHEAD = max(1, min(4, cpu_count() // 2))  # at most this many segment processes started ahead of the encoder
 MANIFEST_SCHEMA = "orb-cut-render/1"
 # cut-lite: the raw frames on the encoder's pipe are already BT.709 TV range (the segments convert them);
 # say so on the input, or ffmpeg >= 8 reads them as unspecified (BT.601) and converts them again to the
@@ -86,6 +104,7 @@ class Layer:
     vis0: int
     vis1: int
     ramps: list = field(default_factory=list)
+    info: dict = field(default_factory=dict)  # cut-lite: the media's width, height, pix_fmt, codec (memory estimates)
 
 
 @dataclass
@@ -135,18 +154,22 @@ def gop_frames(fps, preset):
     return max(1, round(float(fps) * PRESETS[preset]["gop_s"]))
 
 
-def video_encode_args(cfg, preset, fps, w, h, key_args=()):
+def video_encode_args(cfg, preset, fps, w, h, key_args=(), threads=None, lookahead=None):
     """The libx264 arguments of a render: CRF capped by VBV, a short closed GOP (x264's default is
     closed), keyframes forced at chapter/scene starts (key_args), High profile.
 
     The VBV buffer starts half full (1 s at maxrate, not x264's 90 %), so the first second of the file
-    -- what a viewer joining over a slow link fetches first -- can't burst to ~2.5x maxrate."""
+    -- what a viewer joining over a slow link fetches first -- can't burst to ~2.5x maxrate.
+
+    cut-lite: `threads` x264 threads (None: x264's 1.5 a core), `lookahead` its rc-lookahead (None: the
+    preset's); memory_plan picks both."""
     g = gop_frames(fps, preset)
     maxrate, bufsize = _vbv(w, h, fps)
+    mem = (["-threads", str(threads)] if threads else []) + (["-rc-lookahead", str(lookahead)] if lookahead else [])
     return ["-c:v", "libx264", "-preset", cfg["x264"], "-crf", str(cfg["crf"]),
             "-maxrate", f"{maxrate}k", "-bufsize", f"{bufsize}k", "-rc_init_occupancy", f"{maxrate}k",
             "-pix_fmt", "yuv420p", "-profile:v", "high",
-            "-g", str(g), "-keyint_min", str(g), *key_args]
+            "-g", str(g), "-keyint_min", str(g), *mem, *key_args]
 
 
 def media_table(media_list=None, paths=None):
@@ -161,8 +184,10 @@ def media_table(media_list=None, paths=None):
 
 
 def _complete(entry):
-    """Fill kind/has_audio/has_video by probing when the cloud didn't say."""
-    if entry.get("kind") and entry.get("has_audio") is not None and entry.get("has_video") is not None:
+    """Fill kind/has_audio/has_video by probing when the cloud didn't say (cut-lite: and a picture's width,
+    height, pix_fmt and codec, which the memory estimates use)."""
+    known = entry.get("kind") and entry.get("has_audio") is not None and entry.get("has_video") is not None
+    if known and (entry["kind"] == "audio" or not entry["has_video"] or entry.get("width")):
         return entry
     pr = probe(entry["path"])
     entry["kind"] = entry.get("kind") or pr["kind"]
@@ -170,6 +195,9 @@ def _complete(entry):
         entry["has_audio"] = pr["has_audio"]
     if entry.get("has_video") is None:
         entry["has_video"] = pr["has_video"] or pr["kind"] == "image"
+    for k in ("width", "height", "pix_fmt", "codec"):
+        if entry.get(k) is None:
+            entry[k] = pr.get(k)
     return entry
 
 
@@ -247,7 +275,8 @@ def plan(doc, media, warn=None):
                         warn(f"clip {c['id']}: this renderer does not draw {src!r} generators yet; left out")
                 elif entry and entry.get("has_video"):
                     src = "image" if entry["kind"] == "image" else "video"
-                    layers.append(Layer(c, index[tid], src, entry["path"], s0, e0, vis0, vis1, rv))
+                    info = {k: entry.get(k) for k in ("width", "height", "pix_fmt", "codec")}
+                    layers.append(Layer(c, index[tid], src, entry["path"], s0, e0, vis0, vis1, rv, info))
             if (entry and entry.get("has_audio") and entry["kind"] != "image" and not track["muted"]
                     and c["volume"] > 0):
                 sounds.append(Sound(c, entry["path"], s0, vis0, vis1, ra))
@@ -287,6 +316,9 @@ class _Ctx:
         self.frame_bytes = W * H * 3 // 2
         major = ffmpeg_major()
         self.vsync = ["-fps_mode", "passthrough"] if major >= 5 or major == 0 else ["-vsync", "passthrough"]
+        # cut-lite: ffmpeg >= 6 queues 8 packets (here: 8 raw frames) for each output's muxer thread unless told
+        # otherwise (an output -thread_queue_size; 5.1 refuses it there)
+        self.out_queue = ["-thread_queue_size", "1"] if major >= 6 else []
         self.n_scripts = 0
         self.warned = set()
 
@@ -319,12 +351,15 @@ def _title_png(ctx, layer, warn):
     return ctx.titles[cid]
 
 
-def segment_command(ctx, active, a, b, warn=None):
+def segment_command(ctx, active, a, b, warn=None, threads=None):
     """The ffmpeg command that writes frames [a, b) of the picture as raw yuv420p to stdout.
 
     cut-lite: a clip with a transform (x, y, scale) is fitted by its `fit` into the frame scaled by `scale`
     (one resample: the fitted picture times `scale`), then overlaid with its centre at (x * W, y * H) (a title
-    draws its block there itself, titles.py); without one, the graph is exactly upstream's."""
+    draws its block there itself, titles.py); without one, the graph is exactly upstream's.
+
+    cut-lite: `threads` decoder threads per video input (`-threads N`; None: ffmpeg's default, cores + 1 frame
+    threads each, which is what made an 8-layer segment take 1.3 GB). The pictures are the same either way."""
     W, H = ctx.W, ctx.H
     inputs, lines = [], [f"color=c={ctx.bg}:s={W}x{H}:r={ctx.fps_s},format=rgba[b0]"]
     cur, k = "b0", -1
@@ -337,10 +372,13 @@ def segment_command(ctx, active, a, b, warn=None):
         if L.source == "video":
             k += 1
             t = (c["in"] + (o - L.start) * c["speed"]) / ctx.fps_f
-            inputs += ["-ss", f"{max(0.0, t):.6f}", "-noaccurate_seek", "-i", L.path]
+            dec = ["-threads", str(threads)] if threads else []
+            inputs += [*dec, "-ss", f"{max(0.0, t):.6f}", "-noaccurate_seek", "-i", L.path]
             src = f"[{k}:v:0]"
+            # cut-lite: trim=end_frame ends the layer's input once the segment has its frames, so ffmpeg stops
+            # decoding it (a fast input no longer decodes ahead into the graph while a slow one holds it up)
             chain = [f"setpts=PTS/{c['speed']!r}-{EPS}/TB", f"fps=fps={ctx.fps_s}:round=up", "trim=start=0",
-                     "setpts=PTS-STARTPTS", *_fit(c["fit"], fw, fh), "format=rgba"]
+                     "setpts=PTS-STARTPTS", f"trim=end_frame={b - o}", *_fit(c["fit"], fw, fh), "format=rgba"]
         elif L.source in ("image", "title"):
             path = L.path if L.source == "image" else _title_png(ctx, L, warn)
             if not path:
@@ -372,7 +410,8 @@ def segment_command(ctx, active, a, b, warn=None):
     lines.append(f"[{cur}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[out]")
     script = ctx.script(";\n".join(lines))
     return [ffmpeg_exe(), "-v", "error", "-nostdin", "-hide_banner", *inputs, *script_args(script),
-            "-map", "[out]", "-frames:v", str(b - a), *ctx.vsync, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]
+            "-map", "[out]", "-frames:v", str(b - a), *ctx.vsync, *ctx.out_queue, "-f", "rawvideo", "-pix_fmt",
+            "yuv420p", "pipe:1"]
 
 
 def background_frame(ctx):
@@ -399,6 +438,167 @@ def segments(layers, r0, r1):
     for a, b in itertools.pairwise(cuts):
         out.append((a, b, [L for L in layers if L.vis0 <= a and L.vis1 >= b]))
     return out
+
+
+# --------------------------------------------------------------------------- memory (cut-lite)
+#
+# The server runs the renderer inside its systemd service (MemoryMax 1.8 GiB, no swap): when a render's processes
+# outgrow what the Node server leaves, the kernel kills the whole service. A section with 8 video layers on screen
+# (a 1080p card, a 1080p ProRes 4444 overlay, six small windows) took 3.3 GB on a 12-core machine: every input
+# decoded with cores + 1 frame threads (1.3 GB for the 8-layer segment, 0.55 GB for 2 layers), 4 segments ran
+# ahead at once, and x264 at its default 1.5 threads per core held 0.76 GB. So memory_plan fits a render in
+# ORB_RENDER_MEMORY_MB. The estimates below are the decoded frames each process holds, calibrated on ffmpeg 9.0
+# with every queue full (a segment waiting on its pipe); ffmpeg 5.1 (the server's), without the threads and queues
+# of >= 7, holds less. ffmpeg 7.x is the exception: it lets a many-layer segment buffer most of its frames in the
+# graph (8.1 and 9 do not), which no estimate here covers. Measurements: renderer/README.md (Memory).
+
+MEMORY_MB = 900  # ORB_RENDER_MEMORY_MB's default: the renderer beside the Node server in a 1.8 GiB service
+_MB = 1 << 20
+PROC_MB = 20  # an ffmpeg before any frame: code, libraries, contexts
+PY_MB = 30  # this python
+INPUT_MB = 12  # per input: demuxer, decoder and filter contexts, packets
+HELD = 4  # decoded frames an input holds besides those of its decoding threads (the queue to the filter graph)
+DPB = 7  # reference and reordering frames of an inter-coded source (H.264, HEVC, VP9, ...)
+OUT_HELD = 10  # raw frames a segment holds for its pipe (8 queued to the rawvideo encoder, the muxer's, one)
+ENC_QUEUED = 24  # raw frames the encoder's ffmpeg queues (demuxer, decoder, filter: 8 each)
+SEG_SHARE = 0.25  # the segments keep at least this share of the budget, or what the heaviest needs alone
+ENC_THREADS_MIN = 2  # x264 threads memory_plan keeps (one thread encodes at half the speed)
+DEC_THREADS_MAX = 4  # decoder threads per input at most (decoding is rarely what limits a render)
+INTRA_CODECS = frozenset({"prores", "dnxhd", "mjpeg", "png", "rawvideo", "v210", "qtrle", "ffv1", "utvideo",
+                          "huffyuv", "ffvhuff", "cfhd", "hap", "jpeg2000", "tiff", "bmp", "gif", "webp"})
+_DEEP = re.compile(r"p9|p1[0-6]|[0-9](le|be)$|48|64|p01|y21")
+
+
+def memory_budget():
+    """The memory (bytes) a render's processes may use together: ORB_RENDER_MEMORY_MB (at least 256; anything that
+    is not a number counts as unset). Unset: 900 MB (the server: Linux, inside its 1.8 GiB service); on macOS (a
+    workstation: `ocl serve`) an eighth of the RAM when that is more, so a Mac renders about as fast as before."""
+    raw = os.environ.get("ORB_RENDER_MEMORY_MB", "").strip()
+    try:
+        mb = float(raw) if raw else None
+    except ValueError:
+        mb = None
+    if mb is None or not math.isfinite(mb):  # unset, not a number, nan, inf
+        mb = MEMORY_MB
+        if sys.platform == "darwin":
+            try:
+                mb = max(mb, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 8 / _MB)
+            except (ValueError, OSError):
+                pass
+    return int(max(256.0, mb) * _MB)
+
+
+def frame_bytes(w, h, pix_fmt=None):
+    """Bytes of one decoded w x h picture in `pix_fmt` (ffprobe's name; unknown: 4 a pixel)."""
+    f = (pix_fmt or "").lower()
+    if not f:
+        return int(w * h * 4)
+    if any(k in f for k in ("420", "411", "nv12", "nv21", "p010", "p012", "p016")):
+        n = 1.5
+    elif any(k in f for k in ("422", "440", "nv16", "nv20", "yuyv", "uyvy", "yvyu", "y210", "y212", "v210")):
+        n = 2.0
+    elif f.startswith(("gray", "y8", "pal8", "mono")):
+        n = 1.0
+    elif f.startswith("ya"):  # grey + alpha
+        n = 2.0
+    elif f.startswith(("rgba", "bgra", "argb", "abgr", "rgb0", "bgr0", "0rgb", "0bgr", "gbrap", "x2")):
+        n = 4.0
+    else:  # 4:4:4 and RGB
+        n = 3.0
+    if f.startswith("yuva"):
+        n += 1.0
+    depth = 4 if "f32" in f else 2 if _DEEP.search(f) else 1
+    return int(w * h * n * depth)
+
+
+def _layer_bytes(ctx, L, threads):
+    """What a layer adds to its segment's ffmpeg: its input's frames (a video: HELD + one a decoding thread, and
+    unless it is intra-only another a thread + DPB; a still: two), its fitted RGBA picture (two) and the two
+    composite frames its overlay holds."""
+    W, H = ctx.W, ctx.H
+    tf = cutdoc.transform_of(L.clip) if L.source != "title" else None
+    fw, fh = (max(2, round(W * tf[2])), max(2, round(H * tf[2]))) if tf else (W, H)
+    own = 2 * fw * fh * 4 + 2 * W * H * 4
+    if L.source == "solid":
+        return own
+    if L.source == "title":  # a full-frame RGBA PNG
+        return INPUT_MB * _MB + 2 * W * H * 4 + own
+    i = L.info or {}
+    fb = frame_bytes(i.get("width") or W, i.get("height") or H, i.get("pix_fmt"))
+    if L.source == "image":
+        return INPUT_MB * _MB + 2 * fb + own
+    threads = max(1, threads)
+    held = HELD + threads + (0 if i.get("codec") in INTRA_CODECS else threads + DPB)
+    return INPUT_MB * _MB + held * fb + own
+
+
+def segment_bytes(ctx, active, threads=1):
+    """Estimated peak memory (bytes) of segment_command's ffmpeg for these layers with `threads` decoder threads
+    per video input: the process, the frames waiting for its pipe, the background, the layers."""
+    W, H = ctx.W, ctx.H
+    if not active:
+        return 0
+    return (PROC_MB * _MB + OUT_HELD * (W * H * 3 // 2) + W * H * 4
+            + sum(_layer_bytes(ctx, L, threads) for L in active))
+
+
+def encoder_bytes(W, H, threads, lookahead):
+    """Estimated peak memory (bytes) of the encoder's ffmpeg: its queued raw frames and x264's frames (a picture
+    with its lowres copies, about 2 raw frames each: the lookahead, 8 for B-frames and references, 3.5 a thread)."""
+    raw = W * H * 3 // 2
+    return PROC_MB * _MB + int(raw * (ENC_QUEUED + 2 * (lookahead + 8 + 3.5 * threads)))
+
+
+def decoder_threads(ctx, active, share, cpus=None):
+    """Decoder threads per video input for a segment: the most (1 to min(DEC_THREADS_MAX, cpus)) whose estimate
+    fits `share` bytes, else 1."""
+    n = max(1, min(DEC_THREADS_MAX, cpu_count() if cpus is None else cpus))
+    while n > 1 and segment_bytes(ctx, active, n) > share:
+        n -= 1
+    return n
+
+
+@dataclass
+class MemoryPlan:
+    budget: int  # bytes for the whole render (this python, the encoder, the segments)
+    enc_threads: int  # x264 threads
+    lookahead: int | None  # x264 rc-lookahead (None: the preset's own)
+    seg_budget: int  # bytes the segment processes in flight may use together
+    seg_threads: list  # decoder threads per video input, per segment
+    seg_bytes: list  # the estimate of each segment (0: a gap)
+
+
+def memory_plan(ctx, segs, preset, budget=None, cpus=None):
+    """Fit a render in `budget` bytes (default memory_budget()); `segs` as segments() gives them.
+
+    * The segments keep what the heaviest one needs alone with one decoder thread per input, at least SEG_SHARE
+      of the budget; the encoder gets the rest: x264's own thread count (1.5 a core) down to ENC_THREADS_MIN
+      while it does not fit, then (only then) a shorter rc-lookahead, never below the GOP: mb-tree never looks
+      past a keyframe, so only the VBV's planning horizon gets shorter.
+    * Each segment decodes with as many threads per input (up to DEC_THREADS_MAX, the cores) as fit half of
+      what the segments have, so another can run ahead of it.
+    * render() starts segments ahead (at most AHEAD) only while the ones in flight fit `seg_budget`: an 8-layer
+      segment runs alone, 1-2-layer ones still pipeline. The one the encoder needs always starts.
+    More cores never mean more than the budget."""
+    budget = memory_budget() if budget is None else int(budget)
+    cpus = cpu_count() if cpus is None else max(1, int(cpus))
+    cfg = PRESETS[preset]
+    W, H = ctx.W, ctx.H
+    rest = budget - PY_MB * _MB - 2 * ctx.frame_bytes
+    heaviest = max([segment_bytes(ctx, act, 1) for _a, _b, act in segs] or [0])
+    enc_room = rest - max(heaviest, int(budget * SEG_SHARE))
+    t = max(1, cpus * 3 // 2)
+    t_min = min(ENC_THREADS_MIN, t)
+    la = cfg["lookahead"]
+    la_min = min(la, gop_frames(ctx.fps_f, preset))
+    while t > t_min and encoder_bytes(W, H, t, la) > enc_room:
+        t -= 1
+    while la > la_min and encoder_bytes(W, H, t, la) > enc_room:
+        la -= 1
+    seg_budget = rest - encoder_bytes(W, H, t, la)
+    threads = [decoder_threads(ctx, act, seg_budget / 2, cpus) for _a, _b, act in segs]
+    sizes = [segment_bytes(ctx, act, n) for (_a, _b, act), n in zip(segs, threads)]
+    return MemoryPlan(budget, t, None if la == cfg["lookahead"] else la, seg_budget, threads, sizes)
 
 
 class _Seg:
@@ -668,7 +868,7 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
     tmp = Path(tempfile.mkdtemp(prefix="orb-cut-render-"))
     ff = ffmpeg_exe()
     enc = seg = enc_err = None
-    pending = collections.deque()
+    pending = {}  # segment index -> its running _Seg (None: a gap), started but not streamed yet
     try:
         ctx = _Ctx(d, W, H, tmp, cancel)
         fps = ctx.fps_f
@@ -684,18 +884,19 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
         keys = sorted({x["start"] for x in man["chapters"] + man["scenes"] if x["start"] > 0})[:1000]
         key_args = ["-force_key_frames", ",".join(f"{k / fps:.6f}" for k in keys)] if keys else []
         part = out_dir / f".{name}.mp4.part"
+        segs = segments(layers, r0, r1)
+        mem = memory_plan(ctx, segs, preset)  # cut-lite: x264 threads/lookahead, decoder threads, look-ahead
         enc_err = tempfile.TemporaryFile(dir=tmp)  # noqa: SIM115 - closed in finally
         enc_cmd = [ff, "-v", "error", "-hide_banner", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}",
                    "-framerate", ctx.fps_s, *RAW_INPUT_COLOR, "-i", "pipe:0", "-i", str(wav), *meta_args,
                    "-map", "0:v:0", "-map", "1:a:0",
-                   *video_encode_args(cfg, preset, fps, W, H, key_args),
+                   *video_encode_args(cfg, preset, fps, W, H, key_args, mem.enc_threads, mem.lookahead),
                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
                    "-c:a", "aac", "-b:a", cfg["audio_bitrate"], "-ar", str(SR), "-ac", "2",
                    "-metadata", f"title={title or name}",
                    "-movflags", "+faststart", "-f", "mp4", str(part)]
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=enc_err, bufsize=0)
         bg = None
-        segs = segments(layers, r0, r1)
         frames_total, done = r1 - r0, 0
         last_report = 0.0
         buf = bytearray(ctx.frame_bytes)
@@ -706,7 +907,18 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
             if i >= len(segs) or not segs[i][2]:
                 return None
             a, b, act = segs[i]
-            return _Seg(segment_command(ctx, act, a, b, warn), b - a, tmp)
+            return _Seg(segment_command(ctx, act, a, b, warn, mem.seg_threads[i]), b - a, tmp)
+
+        nxt = 0  # the next segment to start
+
+        def top_up(i):
+            """Start segment i if it is not yet, then the ones after it (at most AHEAD) while all those in flight
+            fit mem.seg_budget (cut-lite; upstream always kept AHEAD running ahead)."""
+            nonlocal nxt
+            while nxt < len(segs) and (nxt <= i or (nxt - i <= AHEAD and (
+                    sum(mem.seg_bytes[j] for j in pending) + mem.seg_bytes[nxt] <= mem.seg_budget))):
+                pending[nxt] = start(nxt)
+                nxt += 1
 
         def write(data):
             try:
@@ -717,16 +929,13 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                 raise OrbError("the encoder stopped: " + " / ".join(
                     enc_err.read().decode("utf-8", "replace").strip().splitlines()[-4:])) from None
 
-        # segments start AHEAD ahead of the one streaming (ffmpeg's start-up and seeking overlap the
-        # encoder; each blocks on its full pipe until its turn)
-        for j in range(min(AHEAD, len(segs))):
-            pending.append(start(j))
+        # segments start ahead of the one streaming (ffmpeg's start-up and seeking overlap the encoder; each
+        # blocks on its full pipe until its turn), as many as the memory plan allows
         for i, (a, b, act) in enumerate(segs):
             if cancel.is_set():
                 raise Cancelled("render cancelled")
-            seg = pending.popleft()
-            if i + AHEAD < len(segs):
-                pending.append(start(i + AHEAD))
+            top_up(i)
+            seg = pending.pop(i)
             n = b - a
             if seg is None:
                 if bg is None:
@@ -775,7 +984,7 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
         os.replace(tmpm, man_path)
         report("finish", 1.0, f"wrote {out}")
     except BaseException:
-        for p in [seg, *pending]:
+        for p in [seg, *pending.values()]:
             if p is not None:
                 p.kill()
         if enc is not None and enc.poll() is None:
@@ -795,4 +1004,4 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
             shutil.rmtree(tmp, ignore_errors=True)
     return {"path": str(out), "manifest_path": str(man_path), "manifest": man, "frames": r1 - r0, "width": W,
             "height": H, "fps": d["fps"], "seconds": round(time.monotonic() - t_start, 3), "preset": preset,
-            "range": [r0, r1], "layers": len(layers), "sounds": len(sounds), "segments": len(segs)}
+            "range": [r0, r1], "layers": len(layers), "sounds": len(sounds), "segments": len(segs), "memory": mem}
