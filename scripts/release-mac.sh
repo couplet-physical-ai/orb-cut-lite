@@ -120,6 +120,7 @@ app_name="Orb Cut Lite.app"
 # ---------------------------------------------------------------- build and check
 
 bundle=desktop/target/aarch64-apple-darwin/release/bundle/macos/$app_name
+# a text requirement for codesign -R (the leading = marks it as text, not a file)
 req="=identifier \"com.exowatt.orbcutlite\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$team\""
 check_app() { # $1: path to the .app, $2: built (Tauri's ad-hoc output) or shipped (as a user gets it)
   local plist=$1/Contents/Info.plist exe sig
@@ -139,7 +140,7 @@ check_app() { # $1: path to the .app, $2: built (Tauri's ad-hoc output) or shipp
   fi
   # as a user's Mac judges it: Exowatt's Developer ID for this bundle id, hardened runtime,
   # notarized with the ticket stapled, accepted by Gatekeeper
-  codesign --verify --deep --strict -R="$req" "$1" || die "$1 is not signed by Exowatt's Developer ID ($team)"
+  codesign --verify --deep --strict -R "$req" "$1" || die "$1 is not signed by Exowatt's Developer ID ($team)"
   codesign -dv "$1" 2>&1 | grep -q '^CodeDirectory .*flags=0x10000(runtime)' || die "$1 has no hardened runtime"
   xcrun stapler validate -q "$1" || die "$1 has no stapled notarization ticket"
   spctl -a -t exec -vv "$1" 2>&1 | grep -q 'source=Notarized Developer ID' || die "Gatekeeper does not accept $1 as Notarized Developer ID"
@@ -165,7 +166,11 @@ else
   if $signed; then
     # sign inside out (hardened runtime, no entitlements: the app needs none), notarize, staple,
     # then zip the stapled app (ditto); the log keeps the notary submission id
-    "$macsign" release "$bundle" --identifier-prefix com.exowatt.orbcutlite. --zip "$out/$zip" 2>&1 | tee "$out/macsign.log" \
+    # (Apple's notary service can take hours: OCL_NOTARY_TIMEOUT, default 3 h; a timeout prints the
+    # submission id: exo-macsign notary-wait <id>, exo-macsign staple the app, ditto-zip it into
+    # DIR with its .sha256 and publish with --skip-build)
+    "$macsign" release "$bundle" --identifier-prefix com.exowatt.orbcutlite. --timeout "${OCL_NOTARY_TIMEOUT:-10800}" \
+      --zip "$out/$zip" 2>&1 | tee "$out/macsign.log" \
       || die "Developer ID signing or notarization failed (see above; nothing was zipped)"
     grep '^submission-id:' "$out/macsign.log" | sed 's/^/release-mac: notary /' || true
   else
