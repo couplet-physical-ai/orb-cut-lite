@@ -141,9 +141,12 @@ check_app() { # $1: path to the .app, $2: built (Tauri's ad-hoc output) or shipp
   # as a user's Mac judges it: Exowatt's Developer ID for this bundle id, hardened runtime,
   # notarized with the ticket stapled, accepted by Gatekeeper
   codesign --verify --deep --strict -R "$req" "$1" || die "$1 is not signed by Exowatt's Developer ID ($team)"
-  codesign -dv "$1" 2>&1 | grep -q '^CodeDirectory .*flags=0x10000(runtime)' || die "$1 has no hardened runtime"
+  # (captured, not piped into grep -q: an early grep exit fails the pipe under pipefail)
+  sig=$(codesign -dv "$1" 2>&1) || true
+  [[ $sig == *"flags=0x10000(runtime)"* ]] || die "$1 has no hardened runtime"
   xcrun stapler validate -q "$1" || die "$1 has no stapled notarization ticket"
-  spctl -a -t exec -vv "$1" 2>&1 | grep -q 'source=Notarized Developer ID' || die "Gatekeeper does not accept $1 as Notarized Developer ID"
+  sig=$(spctl -a -t exec -vv "$1" 2>&1) || die "Gatekeeper rejects $1: $sig"
+  [[ $sig == *"source=Notarized Developer ID"* ]] || die "Gatekeeper does not accept $1 as Notarized Developer ID: $sig"
   say "checked $1: $version, arm64, web app bundled, Developer ID ($team), notarized and stapled"
 }
 
