@@ -64,11 +64,8 @@ ${url_stanza}
 
   app "Orb Cut Lite.app"
 
-  # Why: the bundle is ad-hoc signed (no Apple Developer ID, not notarized), so Gatekeeper refuses
-  # to launch it until the download quarantine flag is cleared.
-  postflight_steps do
-    run "/usr/bin/xattr", args: ["-cr", "{{appdir}}/Orb Cut Lite.app"]
-  end
+  # No quarantine workaround: the app is signed with Exowatt's Developer ID and notarized, with the
+  # ticket stapled, so Gatekeeper opens it as Homebrew installs it.
 
   # Why: the app keeps its key (credentials.json, 0600) and settings in Application Support, the
   # media cache in Caches, its log in Logs and the webview's data under the bundle id. Exports

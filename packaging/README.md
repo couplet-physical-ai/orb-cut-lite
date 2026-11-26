@@ -72,16 +72,37 @@ anywhere), right after the tag pipeline published the release:
 
 ```sh
 git fetch --tags && git checkout v0.3.0
-scripts/release-mac.sh v0.3.0 --dry-run     # build + check + zip + cask; publishes nothing
+scripts/release-mac.sh v0.3.0 --dry-run     # build + sign + notarize + check + zip + cask; publishes nothing
 scripts/release-mac.sh v0.3.0               # publish
 ```
 
 It needs package.json, `desktop/tauri.conf.json` and `desktop/Cargo.toml` at the tag's version,
-a clean tree at the tag's commit, `gh` with write access and the feed token
-(`~/.config/exowatt/forca-feed-upload-token`, 0600). Publishing does, in order:
+a clean tree at the tag's commit, `gh` with write access, the feed token
+(`~/.config/exowatt/forca-feed-upload-token`, 0600) and the signing credentials (below).
+
+### Signing and notarization
+
+Every release of the app is signed with `Developer ID Application: Exowatt Inc (62D5L6T44Y)`,
+notarized and stapled; a failure stops the release before anything is zipped (`--dry-run
+--unsigned` is the only unsigned build, for local tests). Tauri builds the app ad hoc
+(`signingIdentity "-"`, no keychain), then `packaging/macos/exo-macsign release` (vendored verbatim
+from [Exowatt-Labs/exo-macsign](https://github.com/Exowatt-Labs/exo-macsign) `093d334`; rcodesign +
+the .p12 file, never a keychain) signs it inside out with the hardened runtime and a secure
+timestamp, notarizes it, staples the ticket and zips the stapled app. No entitlements: the app is a
+WKWebView (JIT runs in WebKit's processes), a loopback server and outgoing HTTPS, none of which
+need one. Credentials (never printed): `EXO_MACSIGN_P12_BASE64`, `EXO_MACSIGN_P12_PASSWORD`,
+`EXO_MACSIGN_ASC_KEY_P8_BASE64`, `EXO_MACSIGN_ASC_KEY_ID`, `EXO_MACSIGN_ASC_ISSUER`,
+`EXO_MACSIGN_TEAM_ID`, else the files in `~/.config/exowatt-apple-signing/` (0700, files 0600);
+rcodesign 0.29+ on `PATH` (`packaging/macos/exo-macsign install-rcodesign`). The script runs
+`exo-macsign doctor` before building; the notary submission id is in `<out>/macsign.log`. Check a
+download with `spctl -a -vv -t exec "Orb Cut Lite.app"` (`source=Notarized Developer ID`),
+`xcrun stapler validate` and `codesign --verify --deep --strict`.
+
+Publishing does, in order:
 
 1. **GitHub**: attaches `orb-cut-lite-app-X.Y.Z-macos-arm64.zip` (`ditto -c -k --keepParent` of
-   the ad-hoc signed `Orb Cut Lite.app`) and its `.sha256` to the existing `vX.Y.Z` release.
+   the signed, notarized and stapled `Orb Cut Lite.app`) and its `.sha256` to the existing
+   `vX.Y.Z` release.
 2. **Release feed**: product `orb-cut-lite-app`, release `X.Y.Z-g<commit12>` (the same id as the
    CLI's release; a feed release is immutable per product and source target and the tag pipeline
    already finalized `orb-cut-lite`'s, so the app is its own product), status `lkg`: the immutable
@@ -90,8 +111,8 @@ a clean tree at the tag's commit, `gh` with write access and the feed token
 3. **Tap**: `Casks/orb-cut-lite-app.rb` in `Exowatt-PhysicalAI/homebrew-orb`, committed through the
    contents API as `orb-cut-lite-app X.Y.Z`. The cask downloads the feed's immutable zip (plain
    curl: the feed is internal DNS, not behind SSO), `depends_on arch: :arm64`, `macos: :monterey`,
-   clears the quarantine flag in `postflight_steps` (`xattr -cr`: the app is ad-hoc signed, not
-   notarized), and has no `auto_updates` (`brew upgrade` is the update path).
+   no quarantine workaround (the app is notarized), and no `auto_updates` (`brew upgrade` is the
+   update path).
 
 ## Homebrew
 

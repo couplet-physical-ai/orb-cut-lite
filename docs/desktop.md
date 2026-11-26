@@ -31,20 +31,14 @@ you are away from the office.
 
 Without Homebrew: download `orb-cut-lite-app-latest-macos-arm64.zip` from
 <https://forca.apps.exowatt.com/downloads/orb-cut-lite-app-latest-macos-arm64.zip>, unzip it, move
-**Orb Cut Lite** to Applications and clear the quarantine flag once:
+**Orb Cut Lite** to Applications and open it.
 
-```sh
-xattr -cr "/Applications/Orb Cut Lite.app"
-```
+### Signed and notarized
 
-### Unsigned, like Orb Studio
-
-The app is ad-hoc signed: Exowatt has no Apple Developer ID for it, so it is not notarized. macOS
-refuses to open a downloaded app like that ("Apple could not verify…") until the download's
-quarantine flag is cleared. The Homebrew cask does that for you after every install and upgrade
-(`xattr -cr`); with the zip, run the `xattr` line above. Nothing else is different: the app does
-not ask for any permission beyond the ones a browser would (your Downloads folder when you
-download an export).
+The app is signed with Exowatt's Apple Developer ID (Exowatt Inc, team 62D5L6T44Y) and notarized
+by Apple, with the ticket stapled, so macOS opens it straight from Homebrew or the zip (no
+quarantine workaround). It does not ask for any permission beyond the ones a browser would (your
+Downloads folder when you download an export).
 
 ## First sign-in
 
@@ -148,7 +142,7 @@ page. Other web pages in your browser and other programs on the Mac cannot use i
 
 | You see | Do this |
 | --- | --- |
-| "Orb Cut Lite can't be opened" / "Apple could not verify…" | Installed from the zip: `xattr -cr "/Applications/Orb Cut Lite.app"`. With Homebrew: `brew reinstall --cask orb-cut-lite-app`. |
+| "Orb Cut Lite can't be opened" / "Apple could not verify…" | An old (0.3.0 or earlier, ad-hoc signed) copy: `brew upgrade --cask orb-cut-lite-app`, or download the zip again. |
 | `brew install` fails to download from `forca.apps.exowatt.com` | You are off the Exowatt network: connect to the VPN and retry. |
 | The app shows the sign-in page again | Its key was revoked (in the Keys page, or by signing in again on this Mac elsewhere). Sign in again. |
 | "Orb Cut Lite can't reach …" | The server is unreachable (VPN, Wi-Fi). Cached media still plays for a few minutes; editing resumes when the connection is back. |

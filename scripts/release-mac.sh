@@ -3,9 +3,11 @@
 # Roadrunner tag pipeline already made (.woodpecker/release.yaml: the vX.Y.Z GitHub release, the
 # CLI tarball on the feed, the orb-cut-lite formula). Runs on an Apple-silicon Mac, like Orb Studio.
 #
-#   scripts/release-mac.sh vX.Y.Z --dry-run     build + check + zip + cask; publishes nothing
-#   scripts/release-mac.sh vX.Y.Z               build + check + publish
+#   scripts/release-mac.sh vX.Y.Z --dry-run     build + sign + notarize + check + zip + cask; publishes nothing
+#   scripts/release-mac.sh vX.Y.Z               build + sign + notarize + check + publish
 #
+#   --unsigned     with --dry-run only: keep Tauri's ad-hoc signature, no Developer ID, no Apple
+#                  (a local test build without the signing credentials)
 #   --out DIR      default: dist/release-mac (gitignored)
 #   --skip-build   reuse DIR's zip (re-publish exactly the same bytes)
 #   --no-github    don't attach the zip to the GitHub release
@@ -18,8 +20,13 @@
 # Output in DIR: orb-cut-lite-app-X.Y.Z-macos-arm64.zip (+ .sha256), orb-cut-lite-app-version.json
 # (the feed's manifest), orb-cut-lite-app.rb (the cask).
 #
-# The app is ad-hoc signed (tauri.conf.json bundle.macOS.signingIdentity "-"): no Apple Developer
-# ID, no notarization, no updater signing; the cask clears the quarantine flag (xattr -cr).
+# Signing: Tauri builds the app ad hoc (tauri.conf.json bundle.macOS.signingIdentity "-": no
+# keychain), then packaging/macos/exo-macsign (rcodesign + the .p12 file, never a keychain) signs
+# it with Exowatt's Developer ID (team 62D5L6T44Y) with the hardened runtime and a secure
+# timestamp, notarizes it, staples the ticket and zips the stapled app. Credentials: EXO_MACSIGN_*
+# in the environment, else ~/.config/exowatt-apple-signing/ (packaging/README.md). A signing or
+# notary failure fails the release before anything is zipped. The app has no updater (Homebrew
+# is the update path), so there is no updater signature.
 #
 # Publishing (needs `gh` signed in with write access, and the feed token
 # $FORCA_FEED_UPLOAD_TOKEN or ~/.config/exowatt/forca-feed-upload-token, mode 0600):
@@ -51,7 +58,7 @@ cd "$root"
 die() { echo "release-mac: $*" >&2; exit 1; }
 say() { echo "release-mac: $*"; }
 
-tag='' out='' dry_run=false skip_build=false github=true feed=true tap_mode=api tap='' clobber=false
+tag='' out='' dry_run=false skip_build=false github=true feed=true tap_mode=api tap='' clobber=false signed=true
 while [ "$#" -gt 0 ]; do
   case $1 in
     v[0-9]*) tag=$1 ;;
@@ -63,7 +70,8 @@ while [ "$#" -gt 0 ]; do
     --no-tap) tap_mode=none ;;
     --tap) tap=${2:?--tap needs a directory}; tap_mode=dir; shift ;;
     --clobber) clobber=true ;;
-    -h | --help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --unsigned) signed=false ;;
+    -h | --help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument $1 (see --help)" ;;
   esac
   shift
@@ -72,6 +80,9 @@ done
 version=${tag#v}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "the tag must be vX.Y.Z, got '$tag'"
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "run this on an Apple-silicon Mac"
+$signed || $dry_run || die "--unsigned builds are for --dry-run only: releases are signed and notarized"
+macsign=${EXO_MACSIGN:-$root/packaging/macos/exo-macsign}
+team=62D5L6T44Y
 
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
@@ -109,7 +120,8 @@ app_name="Orb Cut Lite.app"
 # ---------------------------------------------------------------- build and check
 
 bundle=desktop/target/aarch64-apple-darwin/release/bundle/macos/$app_name
-check_app() { # $1: path to the .app
+req="=identifier \"com.exowatt.orbcutlite\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$team\""
+check_app() { # $1: path to the .app, $2: built (Tauri's ad-hoc output) or shipped (as a user gets it)
   local plist=$1/Contents/Info.plist exe sig
   [ -f "$plist" ] || die "$1 has no Info.plist"
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$version" ] || die "$1 is not version $version"
@@ -119,9 +131,19 @@ check_app() { # $1: path to the .app
   [ "$(lipo -archs "$exe")" = arm64 ] || die "$exe is not arm64-only ($(lipo -archs "$exe"))"
   [ -f "$1/Contents/Resources/web/index.html" ] || die "$1 does not bundle the web app (Resources/web)"
   codesign --verify --deep --strict "$1" || die "$1 does not pass codesign --verify"
-  sig=$(codesign -dv "$1" 2>&1 | sed -n 's/^Signature=//p')
-  [ "$sig" = adhoc ] || die "$1 is not ad-hoc signed (Signature=$sig)"
-  say "checked $1: $version, arm64, web app bundled, ad-hoc signed"
+  if [ "$2" = built ] || ! $signed; then
+    sig=$(codesign -dv "$1" 2>&1 | sed -n 's/^Signature=//p')
+    [ "$sig" = adhoc ] || die "$1 is not Tauri's ad-hoc build (Signature=$sig)"
+    say "checked $1: $version, arm64, web app bundled, ad-hoc signed"
+    return 0
+  fi
+  # as a user's Mac judges it: Exowatt's Developer ID for this bundle id, hardened runtime,
+  # notarized with the ticket stapled, accepted by Gatekeeper
+  codesign --verify --deep --strict -R="$req" "$1" || die "$1 is not signed by Exowatt's Developer ID ($team)"
+  codesign -dv "$1" 2>&1 | grep -q '^CodeDirectory .*flags=0x10000(runtime)' || die "$1 has no hardened runtime"
+  xcrun stapler validate -q "$1" || die "$1 has no stapled notarization ticket"
+  spctl -a -t exec -vv "$1" 2>&1 | grep -q 'source=Notarized Developer ID' || die "Gatekeeper does not accept $1 as Notarized Developer ID"
+  say "checked $1: $version, arm64, web app bundled, Developer ID ($team), notarized and stapled"
 }
 
 if $skip_build; then
@@ -129,12 +151,27 @@ if $skip_build; then
   say "using $out/$zip"
 else
   [ -d node_modules ] || die "node_modules is missing: run npm ci first"
+  if $signed; then
+    # before the build: credentials, certificate and rcodesign (prints no secret)
+    "$macsign" doctor >"$out/macsign-doctor.log" 2>&1 || {
+      cat "$out/macsign-doctor.log" >&2
+      die "this Mac cannot sign: fix what exo-macsign doctor says (rcodesign: $macsign install-rcodesign), or --dry-run --unsigned for a local test"
+    }
+  fi
   say "building $app_name $version"
   npm run --silent desktop:build
-  check_app "$bundle"
+  check_app "$bundle" built
   rm -f "$out/$zip" "$out/$zip.sha256"
-  # ditto keeps the bundle's symlinks, permissions and code signature (what Orb Studio ships)
-  ditto -c -k --keepParent "$bundle" "$out/$zip"
+  if $signed; then
+    # sign inside out (hardened runtime, no entitlements: the app needs none), notarize, staple,
+    # then zip the stapled app (ditto); the log keeps the notary submission id
+    "$macsign" release "$bundle" --identifier-prefix com.exowatt.orbcutlite. --zip "$out/$zip" 2>&1 | tee "$out/macsign.log" \
+      || die "Developer ID signing or notarization failed (see above; nothing was zipped)"
+    grep '^submission-id:' "$out/macsign.log" | sed 's/^/release-mac: notary /' || true
+  else
+    say "--unsigned: Tauri's ad-hoc signature, NOT notarized (a local test build)"
+    ditto -c -k --keepParent "$bundle" "$out/$zip"
+  fi
   printf '%s  %s\n' "$(sha256 "$out/$zip")" "$zip" >"$out/$zip.sha256"
 fi
 want=$(cut -d' ' -f1 "$out/$zip.sha256")
@@ -145,7 +182,7 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/ocl-app-check.XXXXXX")
 trap 'rm -rf "$t"' EXIT
 ditto -x -k "$out/$zip" "$t"
 [ "$(cd "$t" && ls)" = "$app_name" ] || die "$zip must hold exactly $app_name"
-check_app "$t/$app_name"
+check_app "$t/$app_name" shipped
 say "zip $out/$zip ($(wc -c <"$out/$zip" | tr -d ' ') bytes, sha256 $want)"
 
 # ---------------------------------------------------------------- manifest and cask

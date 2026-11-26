@@ -1,0 +1,2080 @@
+#!/usr/bin/env bash
+# exo-macsign: Exowatt's Developer ID signing and notarization tool.
+#
+# Signs, notarizes and staples macOS apps, binaries and disk images with
+# rcodesign (apple-codesign) and a Developer ID .p12 FILE. No keychain is read
+# or written anywhere, so it runs the same on a Mac and on a Linux CI agent.
+#
+#   exo-macsign doctor [--online]
+#   exo-macsign sign <App.app|binary|.dmg> [--entitlements FILE]
+#                    [--entitlements-for REL_PATH=FILE ...] [--identifier-prefix X]
+#                    [--identifier ID] [--preserve-entitlements] [--exclude GLOB ...]
+#                    [--no-verify]
+#   exo-macsign verify <App.app|binary|.dmg> [--notarized]
+#   exo-macsign notarize <App.app|.zip|.dmg> [--wait] [--staple] [--timeout SECS] [--dry-run]
+#   exo-macsign release <App.app> --zip OUT.zip [--dmg OUT.dmg [--volname NAME]]
+#                    [sign options] [--timeout SECS] [--dry-run]
+#   exo-macsign dr <TEAMID> <bundle-id> [--team-only] [--compile OUT.bin]
+#   exo-macsign notary-wait <submission-id> [--timeout SECS]
+#   exo-macsign notary-log <submission-id>
+#   exo-macsign staple <App.app|.dmg>
+#   exo-macsign import-cert <developerID.cer> [--key KEY.pem] [--force]
+#   exo-macsign install-rcodesign [--dir DIR]
+#
+# Credentials come from the environment first, then from the config directory
+# (EXO_MACSIGN_CONFIG_DIR, default ~/.config/exowatt-apple-signing, mode 0700):
+#
+#   env                            file in the config directory
+#   EXO_MACSIGN_P12_BASE64         developer-id-application.p12
+#   EXO_MACSIGN_P12_PASSWORD       p12-password
+#   EXO_MACSIGN_ASC_KEY_P8_BASE64  AuthKey_<KEYID>.p8
+#   EXO_MACSIGN_ASC_KEY_ID         asc-key-id
+#   EXO_MACSIGN_ASC_ISSUER         asc-issuer
+#   EXO_MACSIGN_TEAM_ID            team-id
+#
+# Secret files must be 0600 (or 0400). Secrets taken from the environment are
+# written to 0600 files in a private temporary directory that is deleted on
+# exit. Nothing secret is ever printed. See README.md for the full story.
+#
+# Exit codes: 0 ok, 1 error, 2 usage, 3 rejected by Apple's notary service,
+# 4 Apple API error (authentication, network, service), 5 timed out waiting.
+#
+# Bash 3.2 compatible (macOS /bin/bash); also runs under bash 4/5 on Linux.
+set -euo pipefail
+
+EXO_MACSIGN_VERSION=0.1.0
+PROG=exo-macsign
+
+# rcodesign (apple-codesign), pinned for install-rcodesign: the release tarball
+# per platform and its SHA-256 as published in the release's SHA256SUMS.
+RCODESIGN_PIN_VERSION=0.29.0
+RCODESIGN_PIN_URL_BASE="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$RCODESIGN_PIN_VERSION"
+RCODESIGN_PIN_SHA256_MACOS_UNIVERSAL=d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d
+RCODESIGN_PIN_SHA256_LINUX_X86_64=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+RCODESIGN_PIN_SHA256_LINUX_AARCH64=4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f
+
+# Apple's OIDs for a Developer ID designated requirement: the Developer ID CA
+# (certificate 1) and the Developer ID Application leaf.
+DR_OID_DEVID_CA=1.2.840.113635.100.6.2.6
+DR_OID_DEVID_APP=1.2.840.113635.100.6.1.13
+
+E_ERROR=1
+E_USAGE=2
+E_REJECTED=3
+E_APPLE=4
+E_TIMEOUT=5
+
+OS_NAME="$(uname -s)"
+IS_MAC=false
+[ "$OS_NAME" = Darwin ] && IS_MAC=true
+
+VERBOSE=false
+WORK=""
+RCODESIGN=""
+
+# ---------------------------------------------------------------------------
+# Output
+
+step() { printf '\n==> %s\n' "$*" >&2; }
+note() { printf '    %s\n' "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit "$E_ERROR"; }
+die_code() {
+  local code="$1"
+  shift
+  printf '%s: error: %s\n' "$PROG" "$*" >&2
+  exit "$code"
+}
+usage_die() { printf '%s: %s (see %s --help)\n' "$PROG" "$*" "$PROG" >&2; exit "$E_USAGE"; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
+
+# ---------------------------------------------------------------------------
+# Scratch space: one private directory per run, removed on exit whatever
+# happened. Secrets from the environment and the encoded API key live here.
+
+cleanup() {
+  local status=$?
+  if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+    rm -rf "$WORK"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+make_work() {
+  if [ -z "$WORK" ]; then
+    local tmp="${TMPDIR:-/tmp}"
+    WORK="$(mktemp -d "${tmp%/}/exo-macsign.XXXXXX")"
+    chmod 700 "$WORK"
+  fi
+}
+
+# write_secret FILE < content: a 0600 file, never world-readable even briefly.
+write_secret() {
+  (
+    umask 077
+    cat > "$1"
+  )
+  chmod 600 "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Small portable helpers (macOS BSD userland and GNU/Linux)
+
+file_mode() {
+  if stat -c %a "$1" > /dev/null 2>&1; then
+    stat -c %a "$1"
+  else
+    stat -f %Lp "$1"
+  fi
+}
+
+# Private means no group or other permission bits at all (0600, 0400, 0700).
+is_private_mode() {
+  case "$1" in
+    *00) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+sha256_of() {
+  if command -v shasum > /dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    sha256sum "$1" | cut -d' ' -f1
+  fi
+}
+
+file_size() { wc -c < "$1" | tr -d ' '; }
+
+trim_file() { tr -d ' \t\r\n' < "$1"; }
+
+# abs_path PATH: absolute path of an existing file or directory (its parent is
+# resolved; the last component is kept as given).
+abs_path() {
+  local dir base
+  dir="$(cd "$(dirname "$1")" && pwd -P)" || return 1
+  base="$(basename "$1")"
+  printf '%s/%s' "$dir" "$base"
+}
+
+# real_dir DIR: the directory with every symlink resolved.
+real_dir() { (cd -P "$1" 2> /dev/null && pwd -P); }
+
+# real_file FILE: the file with its directory's symlinks resolved.
+real_file() {
+  local d
+  d="$(real_dir "$(dirname "$1")")" || return 1
+  printf '%s/%s' "$d" "$(basename "$1")"
+}
+
+b64_decode() { # b64_decode IN OUT
+  if base64 -d < "$1" > "$2" 2> /dev/null && [ -s "$2" ]; then return 0; fi
+  if base64 -D < "$1" > "$2" 2> /dev/null && [ -s "$2" ]; then return 0; fi
+  if command -v openssl > /dev/null 2>&1 && openssl base64 -d -A -in "$1" -out "$2" 2> /dev/null && [ -s "$2" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# env_secret_to_file VAR OUT [base64|text]: materialize a secret environment
+# variable into a 0600 file without the value ever reaching argv or output.
+env_secret_to_file() {
+  local var="$1" out="$2" kind="${3:-text}" value
+  eval "value=\"\${$var}\""
+  case "$kind" in
+    base64)
+      # Tolerate a PEM pasted as is (the .p8 is text already).
+      case "$value" in
+        -----BEGIN*)
+          printf '%s\n' "$value" | write_secret "$out"
+          return 0
+          ;;
+      esac
+      printf '%s' "$value" | tr -d ' \t\r\n' | write_secret "$out.b64"
+      if ! b64_decode "$out.b64" "$out.raw"; then
+        rm -f "$out.b64" "$out.raw"
+        die "$var is not valid base64"
+      fi
+      write_secret "$out" < "$out.raw"
+      rm -f "$out.b64" "$out.raw"
+      ;;
+    text)
+      printf '%s' "$value" | write_secret "$out"
+      ;;
+  esac
+}
+
+# plist_get FILE KEY: a top-level string value of a plist (XML or binary), or
+# nothing. plutil on macOS, python3 elsewhere, sed for XML as a last resort.
+plist_get() {
+  local f="$1" k="$2" v=""
+  if $IS_MAC && command -v plutil > /dev/null 2>&1; then
+    v="$(plutil -extract "$k" raw -o - "$f" 2> /dev/null)" || v=""
+  elif command -v python3 > /dev/null 2>&1; then
+    v="$(python3 - "$f" "$k" 2> /dev/null << 'PY'
+import plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as fh:
+        d = plistlib.load(fh)
+    v = d.get(sys.argv[2], "")
+    print(v if isinstance(v, str) else "")
+except Exception:
+    pass
+PY
+)" || v=""
+  else
+    v="$(tr -d '\r\n' < "$f" | sed -n "s|.*<key>$k</key>[[:space:]]*<string>\([^<]*\)</string>.*|\1|p")"
+  fi
+  printf '%s' "$v"
+}
+
+# is_macho FILE: a signable Mach-O (thin or fat). Object files and dSYM
+# companions are Mach-O but not signable code, so they don't count. A fat
+# header is told from a Java class file (same magic) by its small arch count.
+is_macho() {
+  local m n ft
+  m="$(LC_ALL=C od -An -tx1 -N16 "$1" 2> /dev/null | tr -d ' \n')" || return 1
+  case "$m" in
+    cffaedfe* | cefaedfe*)
+      ft="${m:24:2}"
+      ;;
+    feedfacf* | feedface*)
+      ft="${m:30:2}"
+      ;;
+    cafebabe* | cafebabf*)
+      [ "${#m}" -ge 16 ] || return 1
+      n=$((16#${m:8:8}))
+      [ "$n" -gt 0 ] && [ "$n" -lt 45 ]
+      return
+      ;;
+    *) return 1 ;;
+  esac
+  case "$ft" in
+    01 | 0a) return 1 ;; # MH_OBJECT, MH_DSYM
+  esac
+  return 0
+}
+
+# macho_filetype FILE: execute | dylib | bundle | other, from the first
+# slice's mach_header (fat headers are big-endian, slices little-endian).
+macho_filetype() {
+  local f="$1" m off ft
+  m="$(LC_ALL=C od -An -tx1 -N32 "$f" 2> /dev/null | tr -d ' \n')" || return 1
+  case "$m" in
+    cafebabe*) off=$((16#${m:32:8})) ;;  # fat_arch.offset (32-bit)
+    cafebabf*) off=$((16#${m:48:16})) ;; # fat_arch_64.offset
+    *) off=0 ;;
+  esac
+  if [ "$off" != 0 ]; then
+    m="$(LC_ALL=C od -An -tx1 -j "$off" -N16 "$f" 2> /dev/null | tr -d ' \n')" || return 1
+  fi
+  case "$m" in
+    cffaedfe* | cefaedfe*) ft="${m:24:2}" ;;
+    feedfacf* | feedface*) ft="${m:30:2}" ;;
+    *) ft="" ;;
+  esac
+  case "$ft" in
+    02) echo execute ;;
+    06) echo dylib ;;
+    08) echo bundle ;;
+    *) echo other ;;
+  esac
+}
+
+# A path rcodesign can take as a settings scope: "<path>:<value>" is split at
+# the first colon, and "@" introduces a Mach-O slice selector.
+check_scope_path() {
+  case "$1" in
+    *:* | *@*) die "can't scope signing settings to '$1' (rcodesign scopes can't contain ':' or '@'); rename it" ;;
+  esac
+}
+
+depth_sort() { # newline-separated paths on stdin, deepest first
+  awk -F/ '{ print NF "\t" $0 }' | sort -t "$(printf '\t')" -k1,1nr -k2 | cut -f2-
+}
+
+# ---------------------------------------------------------------------------
+# rcodesign
+
+pinned_rcodesign_path() {
+  printf '%s' "${XDG_CACHE_HOME:-$HOME/.cache}/exo-macsign/apple-codesign-$RCODESIGN_PIN_VERSION/rcodesign"
+}
+
+find_rcodesign() {
+  local c
+  if [ -n "${EXO_MACSIGN_RCODESIGN:-}" ]; then
+    [ -x "$EXO_MACSIGN_RCODESIGN" ] || die "EXO_MACSIGN_RCODESIGN=$EXO_MACSIGN_RCODESIGN is not an executable"
+    RCODESIGN="$EXO_MACSIGN_RCODESIGN"
+    return 0
+  fi
+  for c in "$(command -v rcodesign 2> /dev/null || true)" "$(pinned_rcodesign_path)" "$HOME/.config/phi-remote/tools/rcodesign"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+      RCODESIGN="$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+rcodesign_version() { "$RCODESIGN" --version 2> /dev/null | sed -n 's/^apple-codesign \([0-9][0-9.]*\).*/\1/p' | head -1; }
+
+need_rcodesign() {
+  [ -n "$RCODESIGN" ] && return 0
+  find_rcodesign || die "rcodesign not found: run '$PROG install-rcodesign', put it on PATH, or set EXO_MACSIGN_RCODESIGN"
+  local v major minor
+  v="$(rcodesign_version)"
+  [ -n "$v" ] || die "$RCODESIGN does not look like rcodesign (apple-codesign)"
+  major="${v%%.*}"
+  minor="${v#*.}"
+  minor="${minor%%.*}"
+  if [ "$major" -eq 0 ] && [ "$minor" -lt 29 ]; then
+    die "rcodesign $v is too old; $PROG needs apple-codesign >= 0.29 ('$PROG install-rcodesign')"
+  fi
+}
+
+# rcs SUBCOMMAND ARGS...: rcodesign with its config-file discovery switched
+# off, so no stray rcodesign.toml (in the CWD, say) can change what we sign.
+rcs() {
+  local sub="$1"
+  shift
+  "$RCODESIGN" "$sub" -C /dev/null "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Credentials
+
+conf_dir() { printf '%s' "${EXO_MACSIGN_CONFIG_DIR:-$HOME/.config/exowatt-apple-signing}"; }
+
+CONF_CHECKED=false
+check_conf_dir() {
+  $CONF_CHECKED && return 0
+  local d mode
+  d="$(conf_dir)"
+  [ -d "$d" ] || die "config directory $d does not exist (and the credential is not in the environment)"
+  mode="$(file_mode "$d")"
+  is_private_mode "$mode" || die "$d is mode $mode; it must be 0700 (chmod 700 '$d')"
+  CONF_CHECKED=true
+}
+
+# conf_file NAME: path of a secret file in the config directory, checked for
+# presence and mode.
+conf_file() {
+  local f mode
+  check_conf_dir
+  f="$(conf_dir)/$1"
+  [ -f "$f" ] || die "missing $f"
+  mode="$(file_mode "$f")"
+  is_private_mode "$mode" || die "$f is mode $mode; it must be 0600 (chmod 600 '$f')"
+  printf '%s' "$f"
+}
+
+# conf_value ENVVAR FILENAME: a non-secret value (key id, issuer, team), env
+# first. Prints nothing when neither is set.
+conf_value() {
+  local var="$1" name="$2" value f
+  eval "value=\"\${$var:-}\""
+  if [ -n "$value" ]; then
+    printf '%s' "$value" | tr -d ' \t\r\n'
+    return 0
+  fi
+  f="$(conf_dir)/$name"
+  if [ -f "$f" ]; then
+    trim_file "$f"
+  fi
+}
+
+P12_FILE=""
+P12_PW_FILE=""
+TEAM_ID=""
+CERT_CN=""
+CERT_TEAM=""
+CERT_PROFILE=""
+CERT_BY_APPLE=""
+CERT_NOT_BEFORE=""
+CERT_NOT_AFTER=""
+CERT_SHA256=""
+
+load_p12() {
+  [ -n "$P12_FILE" ] && return 0
+  make_work
+  if [ -n "${EXO_MACSIGN_P12_BASE64:-}" ]; then
+    env_secret_to_file EXO_MACSIGN_P12_BASE64 "$WORK/signing.p12" base64
+    P12_FILE="$WORK/signing.p12"
+  else
+    P12_FILE="$(conf_file developer-id-application.p12)"
+  fi
+  if [ -n "${EXO_MACSIGN_P12_PASSWORD+set}" ]; then
+    env_secret_to_file EXO_MACSIGN_P12_PASSWORD "$WORK/signing.p12-password" text
+    P12_PW_FILE="$WORK/signing.p12-password"
+  else
+    P12_PW_FILE="$(conf_file p12-password)"
+  fi
+}
+
+# analyze_cert: what rcodesign itself reads from the p12 (so a p12 rcodesign
+# can't open fails here, not halfway through a signature).
+analyze_cert() {
+  local out="$WORK/cert-analysis.txt" parsed
+  if ! rcs analyze-certificate --p12-file "$P12_FILE" --p12-password-file "$P12_PW_FILE" > "$out" 2>&1; then
+    if grep -q 'incorrect password' "$out"; then
+      die "rcodesign could not open the p12: wrong password, or the p12 uses AES/PBES2 encryption that rcodesign $(rcodesign_version) can't read (re-export it with 3DES: see README › Making the p12, or '$PROG import-cert')"
+    fi
+    die "rcodesign could not read the p12: $(grep -m1 -i error "$out" || tail -1 "$out")"
+  fi
+  # One block per certificate in the p12; take the Developer ID one (or the
+  # first that isn't a CA).
+  parsed="$(awk '
+    function val(s) { s = substr(s, index(s, ":") + 1); sub(/^[ \t]+/, "", s); return s }
+    /^# Certificate/ { n++ }
+    /^Subject CN:/ { cn[n] = val($0) }
+    /^Team ID:/ { team[n] = val($0) }
+    /^Guessed Certificate Profile:/ { prof[n] = val($0) }
+    /^Signed by Apple\?:/ { apple[n] = val($0) }
+    /^Not Valid Before:/ { nb[n] = val($0) }
+    /^Not Valid After:/ { na[n] = val($0) }
+    /^SHA-256 fingerprint:/ { fp[n] = val($0) }
+    /^Is Apple (Root|Intermediate) CA\?:/ { if (val($0) == "true") ca[n] = 1 }
+    END {
+      pick = 0
+      for (i = 1; i <= n; i++) if (cn[i] ~ /^Developer ID/) { pick = i; break }
+      if (!pick) for (i = 1; i <= n; i++) if (!ca[i]) { pick = i; break }
+      if (!pick) pick = 1
+      printf "CN=%s\nTEAM=%s\nPROFILE=%s\nAPPLE=%s\nNB=%s\nNA=%s\nFP=%s\n", cn[pick], team[pick], prof[pick], apple[pick], nb[pick], na[pick], fp[pick]
+    }' "$out")"
+  CERT_CN="$(printf '%s\n' "$parsed" | sed -n 's/^CN=//p')"
+  CERT_TEAM="$(printf '%s\n' "$parsed" | sed -n 's/^TEAM=//p')"
+  CERT_PROFILE="$(printf '%s\n' "$parsed" | sed -n 's/^PROFILE=//p')"
+  CERT_BY_APPLE="$(printf '%s\n' "$parsed" | sed -n 's/^APPLE=//p')"
+  CERT_NOT_BEFORE="$(printf '%s\n' "$parsed" | sed -n 's/^NB=//p')"
+  CERT_NOT_AFTER="$(printf '%s\n' "$parsed" | sed -n 's/^NA=//p')"
+  CERT_SHA256="$(printf '%s\n' "$parsed" | sed -n 's/^FP=//p')"
+}
+
+# iso_to_epoch 2026-12-26T12:42:21+00:00 (rcodesign prints UTC)
+iso_to_epoch() {
+  local s="${1%%+*}"
+  s="${s%Z}"
+  date -u -d "$s" +%s 2> /dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "$s" +%s 2> /dev/null || printf ''
+}
+
+cert_days_left() {
+  local end now
+  end="$(iso_to_epoch "$CERT_NOT_AFTER")"
+  [ -n "$end" ] || return 1
+  now="$(date -u +%s)"
+  printf '%s' $(((end - now) / 86400))
+}
+
+SIGNING_READY=false
+load_signing_creds() {
+  $SIGNING_READY && return 0
+  need_rcodesign
+  load_p12
+  analyze_cert
+  local configured days
+  configured="$(conf_value EXO_MACSIGN_TEAM_ID team-id)"
+  if [ -n "$configured" ] && [ -n "$CERT_TEAM" ] && [ "$configured" != "$CERT_TEAM" ]; then
+    die "team-id is $configured but the signing certificate is team $CERT_TEAM"
+  fi
+  TEAM_ID="${configured:-$CERT_TEAM}"
+  [ -n "$TEAM_ID" ] || die "no team id: the certificate has no team (OU) and team-id / EXO_MACSIGN_TEAM_ID is not set"
+  days="$(cert_days_left || true)"
+  if [ -n "$days" ] && [ "$days" -lt 0 ]; then
+    die "the signing certificate expired on $CERT_NOT_AFTER"
+  fi
+  note "signer   $CERT_CN (team $TEAM_ID, valid until $CERT_NOT_AFTER${days:+, $days days left})"
+  note "rcodesign $(rcodesign_version) ($RCODESIGN)"
+  if [ "$CERT_PROFILE" != DeveloperIdApplication ]; then
+    warn "the certificate is not a Developer ID Application certificate ($CERT_PROFILE); Apple won't notarize what it signs"
+  fi
+  if [ "$CERT_BY_APPLE" != true ]; then
+    warn "the certificate is not issued by Apple (a test certificate?): fine for trying the tool, but Gatekeeper and the notary service will reject the result"
+  fi
+  if [ -n "$days" ] && [ "$days" -lt 30 ]; then
+    warn "the signing certificate expires in $days days ($CERT_NOT_AFTER)"
+  fi
+  SIGNING_READY=true
+}
+
+ASC_KEY_ID=""
+ASC_ISSUER=""
+ASC_P8=""
+ASC_JSON=""
+ASC_SRC=""
+
+load_asc_creds() {
+  [ -n "$ASC_JSON" ] && return 0
+  need_rcodesign
+  make_work
+  ASC_KEY_ID="$(conf_value EXO_MACSIGN_ASC_KEY_ID asc-key-id)"
+  ASC_ISSUER="$(conf_value EXO_MACSIGN_ASC_ISSUER asc-issuer)"
+  if [ -n "${EXO_MACSIGN_ASC_KEY_P8_BASE64:-}" ]; then
+    env_secret_to_file EXO_MACSIGN_ASC_KEY_P8_BASE64 "$WORK/asc-key.p8" base64
+    ASC_P8="$WORK/asc-key.p8"
+    ASC_SRC="env"
+  else
+    if [ -z "$ASC_KEY_ID" ]; then
+      # The key id is in the file name Apple gives the key.
+      check_conf_dir
+      local keys
+      keys="$(cd "$(conf_dir)" && ls AuthKey_*.p8 2> /dev/null || true)"
+      [ -n "$keys" ] || die "no App Store Connect key: set EXO_MACSIGN_ASC_KEY_P8_BASE64 or put AuthKey_<KEYID>.p8 in $(conf_dir)"
+      [ "$(printf '%s\n' "$keys" | wc -l | tr -d ' ')" = 1 ] || die "several AuthKey_*.p8 in $(conf_dir); say which with asc-key-id / EXO_MACSIGN_ASC_KEY_ID"
+      ASC_KEY_ID="${keys#AuthKey_}"
+      ASC_KEY_ID="${ASC_KEY_ID%.p8}"
+    fi
+    ASC_P8="$(conf_file "AuthKey_$ASC_KEY_ID.p8")"
+    ASC_SRC="file"
+  fi
+  [ -n "$ASC_KEY_ID" ] || die "no App Store Connect key id: set EXO_MACSIGN_ASC_KEY_ID or write $(conf_dir)/asc-key-id"
+  [ -n "$ASC_ISSUER" ] || die "no App Store Connect issuer id: set EXO_MACSIGN_ASC_ISSUER or write $(conf_dir)/asc-issuer"
+  printf '%s' "$ASC_KEY_ID" | grep -Eq '^[A-Z0-9]{8,12}$' || warn "App Store Connect key id '$ASC_KEY_ID' doesn't look like one (10 letters/digits)"
+  printf '%s' "$ASC_ISSUER" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' \
+    || warn "App Store Connect issuer '$ASC_ISSUER' doesn't look like a UUID"
+  grep -q 'BEGIN PRIVATE KEY' "$ASC_P8" || die "the App Store Connect key ($ASC_SRC) is not a PEM private key (AuthKey_<KEYID>.p8)"
+  if command -v openssl > /dev/null 2>&1; then
+    openssl pkey -in "$ASC_P8" -pubout -out /dev/null < /dev/null > /dev/null 2>&1 \
+      || die "the App Store Connect key ($ASC_SRC) does not parse as a private key"
+    # Apple's keys are P-256 with the curve named; rcodesign's JWT signer
+    # rejects anything else ("InvalidEcdsaKey") only once it talks to Apple.
+    openssl pkey -in "$ASC_P8" -text -noout < /dev/null 2> /dev/null | grep -q 'ASN1 OID: prime256v1' \
+      || die "the App Store Connect key ($ASC_SRC) is not a P-256 EC key with a named curve, as Apple's AuthKey .p8 files are"
+  fi
+  # The JSON rcodesign authenticates with embeds the private key: 0600, in
+  # the private scratch directory, gone on exit.
+  ASC_JSON="$WORK/asc-api-key.json"
+  : | write_secret "$ASC_JSON"
+  if ! rcs encode-app-store-connect-api-key -o "$ASC_JSON" "$ASC_ISSUER" "$ASC_KEY_ID" "$ASC_P8" > "$WORK/asc-encode.log" 2>&1; then
+    die "rcodesign could not encode the App Store Connect key: $(grep -m1 -i error "$WORK/asc-encode.log" || tail -1 "$WORK/asc-encode.log")"
+  fi
+  chmod 600 "$ASC_JSON"
+  grep -q '"private_key"' "$ASC_JSON" || die "encoded App Store Connect key is missing its private key"
+  note "notary   App Store Connect key $ASC_KEY_ID ($ASC_SRC), issuer $ASC_ISSUER"
+}
+
+# ---------------------------------------------------------------------------
+# What is being signed
+
+# target_kind PATH: bundle | dmg | pkg | zip | macho | other
+target_kind() {
+  local p="$1"
+  if [ -d "$p" ]; then
+    if [ -f "$p/Contents/Info.plist" ] || [ -f "$p/Resources/Info.plist" ] || [ -f "$p/Info.plist" ]; then
+      echo bundle
+    else
+      echo other
+    fi
+    return 0
+  fi
+  case "$p" in
+    *.dmg | *.DMG) echo dmg ;;
+    *.pkg | *.PKG | *.mpkg) echo pkg ;;
+    *.zip | *.ZIP) echo zip ;;
+    *) if [ -f "$p" ] && is_macho "$p"; then echo macho; else echo other; fi ;;
+  esac
+}
+
+# bundle_main_exe DIR: the real path of a bundle's main executable.
+# Returns 1 for a bundle without one (data/resource bundle), 2 for a
+# directory that isn't a bundle.
+bundle_main_exe() {
+  local b="$1" plist="" base="" exe v p
+  if [ -f "$b/Contents/Info.plist" ]; then
+    plist="$b/Contents/Info.plist"
+    base="$b/Contents/MacOS"
+  elif [ -d "$b/Versions" ]; then
+    # A versioned framework: the bundle is Versions/Current (A, usually).
+    v="$(real_dir "$b/Versions/Current" || true)"
+    if [ -z "$v" ]; then
+      v="$(find "$b/Versions" -mindepth 1 -maxdepth 1 -type d | head -1)"
+    fi
+    [ -n "$v" ] || return 2
+    plist="$v/Resources/Info.plist"
+    base="$v"
+  elif [ -f "$b/Resources/Info.plist" ]; then
+    plist="$b/Resources/Info.plist"
+    base="$b"
+  elif [ -f "$b/Info.plist" ]; then
+    plist="$b/Info.plist"
+    base="$b"
+  else
+    return 2
+  fi
+  [ -f "$plist" ] || return 2
+  exe="$(plist_get "$plist" CFBundleExecutable)"
+  [ -n "$exe" ] || return 1
+  p="$base/$exe"
+  [ -f "$p" ] || return 1
+  real_file "$p"
+}
+
+# discover_bundle ROOT (a real path): fills
+#   MACHO_RELS         every signable Mach-O, bundle-relative
+#   BUNDLE_RELS        nested code bundles (.app .framework .xpc .appex ...)
+#   BUNDLE_MAINS       their main executables (same index)
+#   DATA_BUNDLE_RELS   nested bundles with no code: sealed as resources, as
+#                      codesign does, not signed as bundles of their own
+#   OUTER_MAIN_REL     the outer bundle's main executable
+MACHO_RELS=()
+BUNDLE_RELS=()
+BUNDLE_MAINS=()
+DATA_BUNDLE_RELS=()
+OUTER_MAIN_REL=""
+
+discover_bundle() {
+  local root="$1" d f rel main rcx cand=() c m has_code
+  MACHO_RELS=()
+  BUNDLE_RELS=()
+  BUNDLE_MAINS=()
+  DATA_BUNDLE_RELS=()
+  OUTER_MAIN_REL=""
+
+  rcx=0
+  main="$(bundle_main_exe "$root")" || rcx=$?
+  [ "$rcx" = 0 ] || die "$root has no main executable (CFBundleExecutable)"
+  OUTER_MAIN_REL="${main#"$root"/}"
+
+  while IFS= read -r -d '' f; do
+    case "$f" in */_CodeSignature/*) continue ;; esac
+    is_macho "$f" || continue
+    MACHO_RELS+=("${f#"$root"/}")
+  done < <(find "$root" -type f -size +1 -print0)
+
+  while IFS= read -r -d '' d; do
+    rel="${d#"$root"/}"
+    rcx=0
+    main="$(bundle_main_exe "$d")" || rcx=$?
+    case "$rcx" in
+      0)
+        BUNDLE_RELS+=("$rel")
+        BUNDLE_MAINS+=("${main#"$root"/}")
+        ;;
+      1) cand+=("$rel") ;;
+      *) ;; # a directory with a bundle-like name, but no Info.plist
+    esac
+  done < <(find "$root" -mindepth 1 -type d \( -name '*.app' -o -name '*.framework' -o -name '*.xpc' \
+    -o -name '*.appex' -o -name '*.bundle' -o -name '*.plugin' -o -name '*.kext' -o -name '*.systemextension' \
+    -o -name '*.qlgenerator' -o -name '*.mdimporter' -o -name '*.saver' -o -name '*.prefPane' -o -name '*.dext' \
+    -o -name '*.driver' -o -name '*.wdgt' -o -name '*.osax' \) -print0)
+
+  for c in ${cand[@]+"${cand[@]}"}; do
+    has_code=false
+    for m in ${MACHO_RELS[@]+"${MACHO_RELS[@]}"}; do
+      case "$m" in "$c"/*)
+        has_code=true
+        break
+        ;;
+      esac
+    done
+    if $has_code; then
+      warn "$c holds Mach-O code but its Info.plist names no CFBundleExecutable; rcodesign signs it as a nested bundle"
+    else
+      DATA_BUNDLE_RELS+=("$c")
+    fi
+  done
+}
+
+is_bundle_main() { # REL: the main executable of the outer or a nested bundle?
+  local m
+  [ "$1" = "$OUTER_MAIN_REL" ] && return 0
+  for m in ${BUNDLE_MAINS[@]+"${BUNDLE_MAINS[@]}"}; do
+    [ "$m" = "$1" ] && return 0
+  done
+  return 1
+}
+
+has_entitlements() { # ABS: does the current signature carry entitlements?
+  local out="$WORK/sig-probe.txt"
+  rcs print-signature-info "$1" > "$out" 2> /dev/null || return 1
+  grep -q 'slot: Entitlements' "$out"
+}
+
+# prepare_entitlements SRC DEST: copy, check it is a plist dict, store as XML
+# (rcodesign wants XML) under a name with no ':' (rcodesign's scope separator).
+# Runs in $(...), so the name comes from mktemp, not a counter.
+prepare_entitlements() {
+  local src="$1" dest
+  [ -f "$src" ] || die "entitlements file $src does not exist"
+  dest="$(mktemp "$WORK/entitlements.XXXXXX")"
+  cp "$src" "$dest"
+  if $IS_MAC && command -v plutil > /dev/null 2>&1; then
+    plutil -lint -s "$dest" > /dev/null 2>&1 || die "$src is not a valid plist"
+    plutil -convert xml1 "$dest" || die "could not convert $src to an XML plist"
+  elif command -v python3 > /dev/null 2>&1; then
+    python3 - "$dest" << 'PY' || die "$src is not a valid plist with a dictionary at the top"
+import plistlib, sys
+with open(sys.argv[1], "rb") as fh:
+    d = plistlib.load(fh)
+if not isinstance(d, dict):
+    raise SystemExit(1)
+with open(sys.argv[1], "wb") as fh:
+    plistlib.dump(d, fh, fmt=plistlib.FMT_XML)
+PY
+  else
+    grep -q '<plist' "$dest" || die "$src is not an XML plist (no plutil/python3 here to convert it)"
+  fi
+  if grep -q 'com.apple.security.get-task-allow' "$dest"; then
+    warn "$src grants com.apple.security.get-task-allow: the notary service rejects that"
+  fi
+  printf '%s' "$dest"
+}
+
+empty_entitlements() {
+  local f="$WORK/entitlements-empty.plist"
+  if [ ! -f "$f" ]; then
+    cat > "$f" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+EOF
+  fi
+  printf '%s' "$f"
+}
+
+# ---------------------------------------------------------------------------
+# sign
+
+SIGN_ENT_MAIN=""
+SIGN_ENT_FOR=()
+SIGN_ID_PREFIX=""
+SIGN_IDENTIFIER=""
+SIGN_PRESERVE_ENT=false
+SIGN_EXCLUDES=()
+SHIFT_N=0
+
+# take_sign_opt "$@": consume one sign option; SHIFT_N says how many args.
+take_sign_opt() {
+  SHIFT_N=0
+  case "$1" in
+    --entitlements)
+      [ $# -ge 2 ] || usage_die "--entitlements needs a file"
+      SIGN_ENT_MAIN="$2"
+      SHIFT_N=2
+      ;;
+    --entitlements-for)
+      [ $# -ge 2 ] || usage_die "--entitlements-for needs REL_PATH=FILE"
+      case "$2" in *=*) ;; *) usage_die "--entitlements-for needs REL_PATH=FILE, got '$2'" ;; esac
+      SIGN_ENT_FOR+=("$2")
+      SHIFT_N=2
+      ;;
+    --identifier-prefix)
+      [ $# -ge 2 ] || usage_die "--identifier-prefix needs a value"
+      SIGN_ID_PREFIX="$2"
+      SHIFT_N=2
+      ;;
+    --identifier)
+      [ $# -ge 2 ] || usage_die "--identifier needs a value"
+      SIGN_IDENTIFIER="$2"
+      SHIFT_N=2
+      ;;
+    --preserve-entitlements)
+      SIGN_PRESERVE_ENT=true
+      SHIFT_N=1
+      ;;
+    --exclude)
+      [ $# -ge 2 ] || usage_die "--exclude needs a glob"
+      SIGN_EXCLUDES+=("$2")
+      SHIFT_N=2
+      ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# identifier_for REL: the identifier codesign's --prefix would give a nested
+# Mach-O: prefix + file name without its extension, only if that has no dot.
+identifier_for() {
+  local name prefix="$SIGN_ID_PREFIX"
+  name="$(basename "$1")"
+  name="${name%.*}"
+  case "$name" in *.*) return 1 ;; esac
+  case "$prefix" in *.) ;; *) prefix="$prefix." ;; esac
+  printf '%s%s' "$prefix" "$name"
+}
+
+sign_common_args() {
+  SIGN_ARGS=(--p12-file "$P12_FILE" --p12-password-file "$P12_PW_FILE" --team-name "$TEAM_ID")
+  if $VERBOSE; then SIGN_ARGS+=(-v); fi
+}
+
+run_rcodesign_sign() { # run_rcodesign_sign WHAT ARGS...
+  local what="$1" log="$WORK/rcodesign-sign.log" rc=0
+  shift
+  if $VERBOSE; then
+    rcs sign "$@" 2>&1 | tee "$log" >&2 || rc=$?
+  else
+    rcs sign "$@" > "$log" 2>&1 || rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    tail -25 "$log" >&2
+    die "rcodesign could not sign $what"
+  fi
+}
+
+sign_bundle() {
+  local target="$1" root i j rel ent spec pat file matched tgt e n
+  root="$(real_dir "$target")"
+  discover_bundle "$root"
+
+  # --entitlements-for: each pattern (shell glob, bundle-relative) matches
+  # nested bundles (meaning their main executable) and/or Mach-O files.
+  local ent_rel=() ent_file=()
+  for spec in ${SIGN_ENT_FOR[@]+"${SIGN_ENT_FOR[@]}"}; do
+    pat="${spec%%=*}"
+    file="${spec#*=}"
+    pat="${pat%/}"
+    pat="${pat#./}"
+    [ -n "$pat" ] && [ -n "$file" ] || usage_die "--entitlements-for needs REL_PATH=FILE, got '$spec'"
+    file="$(prepare_entitlements "$file")"
+    matched=0
+    i=0
+    while [ "$i" -lt "${#BUNDLE_RELS[@]}" ]; do
+      # shellcheck disable=SC2254 # the pattern is meant to glob
+      case "${BUNDLE_RELS[$i]}" in $pat)
+        ent_rel+=("${BUNDLE_MAINS[$i]}")
+        ent_file+=("$file")
+        matched=$((matched + 1))
+        ;;
+      esac
+      i=$((i + 1))
+    done
+    for rel in ${MACHO_RELS[@]+"${MACHO_RELS[@]}"}; do
+      # shellcheck disable=SC2254
+      case "$rel" in $pat)
+        ent_rel+=("$rel")
+        ent_file+=("$file")
+        matched=$((matched + 1))
+        ;;
+      esac
+    done
+    [ "$matched" -gt 0 ] || die "--entitlements-for '$pat' matches no nested bundle or Mach-O in $target"
+  done
+  # One entitlements file per binary; the outer main executable takes --entitlements.
+  i=0
+  while [ "$i" -lt "${#ent_rel[@]}" ]; do
+    [ "${ent_rel[$i]}" != "$OUTER_MAIN_REL" ] || die "--entitlements-for names the main executable; use --entitlements for it"
+    j=$((i + 1))
+    while [ "$j" -lt "${#ent_rel[@]}" ]; do
+      if [ "${ent_rel[$i]}" = "${ent_rel[$j]}" ] && [ "${ent_file[$i]}" != "${ent_file[$j]}" ]; then
+        die "two --entitlements-for patterns match ${ent_rel[$i]}"
+      fi
+      j=$((j + 1))
+    done
+    i=$((i + 1))
+  done
+
+  sign_common_args
+  local args=() cleared=0 empty main_ent=""
+  empty="$(empty_entitlements)"
+  args+=(--code-signature-flags runtime)
+  if [ -n "$SIGN_ENT_MAIN" ]; then
+    main_ent="$(prepare_entitlements "$SIGN_ENT_MAIN")"
+    args+=(--entitlements-xml-file "$main_ent")
+  elif ! $SIGN_PRESERVE_ENT && has_entitlements "$root/$OUTER_MAIN_REL"; then
+    args+=(--entitlements-xml-file "$empty")
+    cleared=$((cleared + 1))
+  fi
+
+  # Every nested Mach-O gets the hardened runtime explicitly: rcodesign
+  # applies unscoped flags to the main executable only.
+  for rel in ${MACHO_RELS[@]+"${MACHO_RELS[@]}"}; do
+    check_scope_path "$rel"
+    args+=(--code-signature-flags "$rel:runtime")
+    [ "$rel" != "$OUTER_MAIN_REL" ] || continue
+    ent=""
+    i=0
+    while [ "$i" -lt "${#ent_rel[@]}" ]; do
+      if [ "${ent_rel[$i]}" = "$rel" ]; then
+        ent="${ent_file[$i]}"
+        break
+      fi
+      i=$((i + 1))
+    done
+    if [ -n "$ent" ]; then
+      args+=(--entitlements-xml-file "$rel:$ent")
+    elif ! $SIGN_PRESERVE_ENT && has_entitlements "$root/$rel"; then
+      # rcodesign carries an old signature's entitlements over; a release
+      # signature has only what it is given (codesign -f behaves the same).
+      args+=(--entitlements-xml-file "$rel:$empty")
+      cleared=$((cleared + 1))
+    fi
+    if [ -n "$SIGN_ID_PREFIX" ] && ! is_bundle_main "$rel"; then
+      if tgt="$(identifier_for "$rel")"; then
+        args+=(--binary-identifier "$rel:$tgt")
+      fi
+    fi
+  done
+  for rel in ${DATA_BUNDLE_RELS[@]+"${DATA_BUNDLE_RELS[@]}"}; do
+    args+=(--exclude "$rel")
+  done
+  for e in ${SIGN_EXCLUDES[@]+"${SIGN_EXCLUDES[@]}"}; do
+    args+=(--exclude "$e")
+  done
+
+  # The plan, in the order rcodesign signs: nested code deepest first, the
+  # outer bundle last. "+ent" marks a binary that gets --entitlements(-for).
+  n="${#MACHO_RELS[@]}"
+  note "bundle   $(plist_get "$root/Contents/Info.plist" CFBundleIdentifier): $n Mach-O, ${#BUNDLE_RELS[@]} nested bundles, main $OUTER_MAIN_REL"
+  note "order    (deepest first)"
+  {
+    i=0
+    while [ "$i" -lt "${#BUNDLE_RELS[@]}" ]; do
+      printf 'bundle\t%s\t%s\n' "${BUNDLE_RELS[$i]}" "${BUNDLE_MAINS[$i]}"
+      i=$((i + 1))
+    done
+    for rel in ${MACHO_RELS[@]+"${MACHO_RELS[@]}"}; do
+      is_bundle_main "$rel" || printf 'macho\t%s\t%s\n' "$rel" "$rel"
+    done
+  } | awk -F'\t' '{ n = split($2, a, "/"); printf "%d\t%s\t%s\t%s\n", n, $1, $2, $3 }' \
+    | sort -t "$(printf '\t')" -k1,1nr -k3 > "$WORK/sign-plan.txt"
+  while IFS="$(printf '\t')" read -r _ kind rel tgt; do
+    e=""
+    for j in ${ent_rel[@]+"${ent_rel[@]}"}; do
+      [ "$j" != "$tgt" ] || e=" +ent"
+    done
+    printf '      %-6s %s%s\n' "$kind" "$rel" "$e" >&2
+  done < "$WORK/sign-plan.txt"
+  printf '      %-6s %s%s\n' outer "$(basename "$target") ($OUTER_MAIN_REL)" "${main_ent:+ +ent}" >&2
+  for rel in ${DATA_BUNDLE_RELS[@]+"${DATA_BUNDLE_RELS[@]}"}; do
+    note "data     $rel (no code: sealed as resources)"
+  done
+  [ "$cleared" = 0 ] || note "cleared  entitlements carried by $cleared existing signature(s) (--preserve-entitlements keeps them)"
+
+  run_rcodesign_sign "$target" "${SIGN_ARGS[@]}" "${args[@]}" "$target"
+}
+
+sign_macho() {
+  local target="$1" args=(--code-signature-flags runtime) name ent
+  [ "${#SIGN_ENT_FOR[@]}" = 0 ] || usage_die "--entitlements-for is for bundles; a single binary takes --entitlements"
+  sign_common_args
+  if [ -n "$SIGN_ENT_MAIN" ]; then
+    ent="$(prepare_entitlements "$SIGN_ENT_MAIN")"
+    args+=(--entitlements-xml-file "$ent")
+  elif ! $SIGN_PRESERVE_ENT && has_entitlements "$target"; then
+    ent="$(empty_entitlements)"
+    args+=(--entitlements-xml-file "$ent")
+    note "cleared  entitlements carried by the existing signature (--preserve-entitlements keeps them)"
+  fi
+  if [ -n "$SIGN_IDENTIFIER" ]; then
+    args+=(--binary-identifier "$SIGN_IDENTIFIER")
+  elif [ -n "$SIGN_ID_PREFIX" ]; then
+    if name="$(identifier_for "$target")"; then args+=(--binary-identifier "$name"); fi
+  fi
+  note "binary   $(basename "$target")"
+  run_rcodesign_sign "$target" "${SIGN_ARGS[@]}" "${args[@]}" "$target"
+}
+
+sign_dmg() {
+  local target="$1" args=()
+  sign_common_args
+  [ -z "$SIGN_IDENTIFIER" ] || args+=(--binary-identifier "$SIGN_IDENTIFIER")
+  note "dmg      $(basename "$target")"
+  run_rcodesign_sign "$target" "${SIGN_ARGS[@]}" ${args[@]+"${args[@]}"} "$target"
+}
+
+sign_target() {
+  local target="$1" kind
+  [ -e "$target" ] || die "$target does not exist"
+  kind="$(target_kind "$target")"
+  case "$kind" in
+    pkg) die "signing .pkg installers is not supported (it needs the Developer ID Installer certificate; not implemented yet)" ;;
+    zip) die "sign the .app, then zip it (or use '$PROG release'); a signature can't go into a .zip" ;;
+    other) die "$target is not an app bundle, a Mach-O binary or a .dmg" ;;
+  esac
+  if [ "$kind" != bundle ]; then
+    [ -z "$SIGN_ID_PREFIX" ] || [ "$kind" = macho ] || usage_die "--identifier-prefix is for bundles and binaries"
+  fi
+  step "Sign $target"
+  load_signing_creds
+  case "$kind" in
+    bundle) sign_bundle "$target" ;;
+    macho) sign_macho "$target" ;;
+    dmg) sign_dmg "$target" ;;
+  esac
+  if [ "$kind" = dmg ]; then
+    note "signed   with a secure timestamp (timestamp.apple.com)"
+  else
+    note "signed   hardened runtime + secure timestamp (timestamp.apple.com)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# verify
+
+VERIFY_FAILS=0
+vfail() {
+  printf '    FAIL  %s\n' "$*" >&2
+  VERIFY_FAILS=$((VERIFY_FAILS + 1))
+}
+
+# verify_macho ABS LABEL STRICT: rcodesign verify + what the signature says.
+# STRICT=true holds it to notarization rules (get-task-allow is fatal).
+verify_macho() {
+  local abs="$1" label="$2" strict="$3" out="$WORK/verify.txt" info="$WORK/siginfo.txt"
+  local nflags nruntime ncms nts team ident ents profile problems="" rt=runtime
+  if ! rcs print-signature-info "$abs" > "$info" 2>&1 || ! grep -q -E '^[[:space:]]+flags: CodeSignatureFlags\(' "$info"; then
+    vfail "$label: not signed"
+    return 0
+  fi
+  if ! grep -q -E '^[[:space:]]+cms:[[:space:]]*$' "$info"; then
+    vfail "$label: ad-hoc signature only (run '$PROG sign')"
+    return 0
+  fi
+  if ! rcs verify "$abs" > "$out" 2>&1; then
+    vfail "$label: rcodesign verify: $(grep -v '^(' "$out" | grep -m1 -i -E 'error|problem|fail' || tail -1 "$out")"
+    return 0
+  fi
+  nflags="$(grep -c -E '^[[:space:]]+flags: CodeSignatureFlags\(' "$info" || true)"
+  nruntime="$(grep -E '^[[:space:]]+flags: CodeSignatureFlags\(' "$info" | grep -c 'RUNTIME' || true)"
+  ncms="$(grep -c -E '^[[:space:]]+cms:[[:space:]]*$' "$info" || true)"
+  nts="$(grep -c -E '^[[:space:]]+time_stamp_token:' "$info" || true)"
+  team="$(sed -n 's/^[[:space:]]*team_name: //p' "$info" | head -1 | tr -d "'\"")"
+  ident="$(sed -n 's/^[[:space:]]*identifier: //p' "$info" | head -1 | tr -d "'\"")"
+  profile="$(sed -n 's/^[[:space:]]*apple_certificate_profile: //p' "$info" | head -1)"
+  ents="$(awk '
+    /^[[:space:]]*entitlements_plist:/ { inent = 1; next }
+    inent && /^[[:space:]]*- / {
+      if (match($0, /<key>[^<]*<\/key>/)) print substr($0, RSTART + 5, RLENGTH - 11)
+      next
+    }
+    inent { inent = 0 }' "$info" | sort -u | paste -sd, - || true)"
+  [ "$nflags" -gt 0 ] || problems="$problems no code directory;"
+  # Apple requires the hardened runtime on executables; on a library it is
+  # harmless (exo-macsign sets it everywhere) but not required.
+  if [ "$nruntime" != "$nflags" ]; then
+    if [ "$(macho_filetype "$abs")" = execute ]; then
+      problems="$problems hardened runtime missing;"
+    else
+      rt="no (library: not required)"
+    fi
+  fi
+  [ "$ncms" -gt 0 ] || problems="$problems ad-hoc (no Developer ID signature);"
+  [ "$nts" -ge "$ncms" ] || problems="$problems no secure timestamp;"
+  if [ -n "$TEAM_ID" ] && [ "$team" != "$TEAM_ID" ]; then problems="$problems team is '${team:-none}', expected $TEAM_ID;"; fi
+  case ",$ents," in
+    *,com.apple.security.get-task-allow,*)
+      if [ "$strict" = true ]; then
+        problems="$problems com.apple.security.get-task-allow (notarization rejects it);"
+      else
+        warn "$label carries com.apple.security.get-task-allow: the notary service will reject it"
+      fi
+      ;;
+  esac
+  if [ -n "$problems" ]; then
+    vfail "$label:${problems%;}"
+  else
+    printf '    ok    %s  id=%s team=%s flags=%s ts=yes ent=%s\n' "$label" "$ident" "${team:-none}" "$rt" "${ents:-none}" >&2
+  fi
+  [ -n "$profile" ] && VERIFY_PROFILE="$profile"
+  return 0
+}
+
+VERIFY_PROFILE=""
+
+# verify_target PATH [MODE]: MODE is "signed" (after signing; Gatekeeper's
+# verdict is shown but not required) or "notarized" (stapled and accepted
+# by Gatekeeper as a notarized Developer ID, macOS only) or "precheck"
+# (signed, and clean enough to send to Apple).
+verify_target() {
+  local target="$1" mode="${2:-signed}" kind root rel strict=false out id
+  [ "$mode" = signed ] || strict=true
+  kind="$(target_kind "$target")"
+  VERIFY_FAILS=0
+  VERIFY_PROFILE=""
+  need_rcodesign
+  make_work
+  out="$WORK/codesign.txt"
+  step "Verify $target"
+  case "$kind" in
+    bundle)
+      root="$(real_dir "$target")"
+      discover_bundle "$root"
+      for rel in ${MACHO_RELS[@]+"${MACHO_RELS[@]}"}; do
+        verify_macho "$root/$rel" "$rel" "$strict"
+      done
+      if [ "$mode" = notarized ] && [ ! -f "$root/Contents/CodeResources" ]; then
+        vfail "no stapled notarization ticket (Contents/CodeResources)"
+      fi
+      ;;
+    macho) verify_macho "$target" "$(basename "$target")" "$strict" ;;
+    dmg)
+      if rcs print-signature-info "$target" > "$out" 2>&1 && grep -q -E '^[[:space:]]+cms:[[:space:]]*$' "$out"; then
+        if grep -q -E '^[[:space:]]+time_stamp_token:' "$out"; then
+          printf '    ok    %s  signed, ts=yes\n' "$(basename "$target")" >&2
+        else
+          vfail "$(basename "$target"): no secure timestamp"
+        fi
+      else
+        vfail "$(basename "$target"): not signed with a certificate"
+      fi
+      ;;
+    *) die "$target is not an app bundle, a Mach-O binary or a .dmg" ;;
+  esac
+
+  if $IS_MAC; then
+    # Apple's own read-only checks. None of these touch a keychain.
+    case "$kind" in
+      bundle | dmg | macho)
+        if [ "$kind" = bundle ]; then
+          codesign --verify --deep --strict --verbose=2 "$target" > "$out" 2>&1 || vfail "codesign --verify --deep --strict: $(tail -1 "$out")"
+        else
+          codesign --verify --strict --verbose=2 "$target" > "$out" 2>&1 || vfail "codesign --verify --strict: $(tail -1 "$out")"
+        fi
+        grep -v -- '--prepared:' "$out" | grep -v -- '--validated:' | sed 's/^/    codesign: /' >&2 || true
+        codesign -dvvv "$target" 2>&1 | grep -E '^(Identifier|Format|CodeDirectory|Authority|Timestamp|TeamIdentifier|Runtime Version|Notarization Ticket)' | sed 's/^/    /' >&2 || true
+        ;;
+    esac
+    if [ "$kind" = bundle ] && grep -q 'Authority=Developer ID Certification Authority' < <(codesign -dvvv "$target" 2>&1); then
+      # Signed by a real Developer ID: hold it to the requirement Exowatt
+      # updaters pin (exo-macsign dr).
+      id="$(plist_get "$target/Contents/Info.plist" CFBundleIdentifier)"
+      if [ -n "$TEAM_ID" ] && [ -n "$id" ]; then
+        if codesign --verify --strict -R "=$(dr_string "$TEAM_ID" "$id")" "$target" > "$out" 2>&1; then
+          printf '    ok    satisfies %s\n' "$(dr_string "$TEAM_ID" "$id")" >&2
+        else
+          vfail "does not satisfy $(dr_string "$TEAM_ID" "$id")"
+        fi
+      fi
+    fi
+    if [ "$kind" = bundle ] || [ "$kind" = dmg ]; then
+      if [ "$kind" = bundle ]; then
+        spctl -a -vv -t exec "$target" > "$out" 2>&1 || true
+      else
+        spctl -a -vv -t open --context context:primary-signature "$target" > "$out" 2>&1 || true
+      fi
+      sed 's/^/    spctl: /' "$out" >&2
+      if [ "$mode" = notarized ]; then
+        if ! grep -q 'accepted' "$out" || ! grep -q 'source=Notarized Developer ID' "$out"; then
+          vfail "Gatekeeper does not accept it as a notarized Developer ID $kind"
+        fi
+      elif ! grep -q 'accepted' "$out"; then
+        note "(Gatekeeper rejects it until it is notarized and stapled; expected at this point)"
+      fi
+    fi
+  else
+    note "not macOS: codesign/spctl checks skipped (rcodesign checked every Mach-O above)"
+  fi
+
+  # print-signature-info spells it developer-id-application.
+  if [ "$mode" != signed ] && [ -n "$VERIFY_PROFILE" ] && [ "$VERIFY_PROFILE" != developer-id-application ]; then
+    warn "signed with a '$VERIFY_PROFILE' certificate, not Developer ID Application: Apple will reject it"
+  fi
+  if [ "$VERIFY_FAILS" -gt 0 ]; then
+    die "$target: $VERIFY_FAILS signature problem(s)"
+  fi
+  note "verified $target"
+}
+
+# ---------------------------------------------------------------------------
+# notarize
+
+NOTARY_ID=""
+NOTARY_STATUS=""
+PRECHECKED="" # a bundle release already verified for notarization
+
+# notary_outcome LOG RC: read rcodesign's log, set NOTARY_ID/NOTARY_STATUS,
+# fetch Apple's log on a rejection, and fail with the right exit code.
+notary_outcome() {
+  local log="$1" rc="$2" state
+  NOTARY_ID="$(sed -n 's/.*created submission ID: \([A-Za-z0-9-]*\).*/\1/p' "$log" | tail -1)"
+  [ -n "$NOTARY_ID" ] || NOTARY_ID="${NOTARY_ID_HINT:-}"
+  state="$(sed -n 's/.*poll state after [0-9]*s: \([A-Za-z]*\).*/\1/p' "$log" | tail -1)"
+  if [ "$rc" = 0 ]; then
+    NOTARY_STATUS="${state:-Submitted}"
+  elif grep -q -E 'reached (wait|time) limit' "$log"; then
+    NOTARY_STATUS=Timeout
+  elif [ "$state" = Invalid ] || [ "$state" = Rejected ] || grep -q -E 'notarization rejected|package is invalid' "$log"; then
+    NOTARY_STATUS="${state:-Invalid}"
+  elif grep -q -i -E 'Unauthenticated|NOT_AUTHORIZED|\b401\b|Forbidden' "$log"; then
+    NOTARY_STATUS=AuthenticationFailed
+  else
+    NOTARY_STATUS=Error
+  fi
+  printf 'submission-id: %s\n' "${NOTARY_ID:-none}"
+  printf 'status: %s\n' "$NOTARY_STATUS"
+  case "$NOTARY_STATUS" in
+    Accepted | Submitted) return 0 ;;
+    InProgress) return 0 ;;
+    Timeout)
+      die_code "$E_TIMEOUT" "Apple is still processing ${NOTARY_ID:-the submission}; resume with: $PROG notary-wait ${NOTARY_ID:-<id>}"
+      ;;
+    Invalid | Rejected)
+      if [ -n "$NOTARY_ID" ]; then
+        step "Apple's notary log for $NOTARY_ID"
+        rcs notary-log --api-key-file "$ASC_JSON" "$NOTARY_ID" 2>&1 | grep -v -E '^(fetching|$)' || true
+      fi
+      die_code "$E_REJECTED" "Apple rejected the submission (${NOTARY_ID:-no id}); see the log above"
+      ;;
+    AuthenticationFailed)
+      die_code "$E_APPLE" "Apple refused the App Store Connect key (Unauthenticated): check asc-key-id ($ASC_KEY_ID), asc-issuer and the AuthKey .p8, and that the key is active with Developer access ($(grep -m1 -o 'Request ID: [A-Z0-9.]*' "$log" || true))"
+      ;;
+    *)
+      die_code "$E_APPLE" "notarization failed talking to Apple: $(grep -m1 -E '^Error' "$log" || tail -1 "$log")"
+      ;;
+  esac
+}
+
+# notary_submit PAYLOAD WAIT TIMEOUT
+notary_submit() {
+  local payload="$1" wait="$2" timeout="$3" log="$WORK/notary-submit.log" rc=0 args=()
+  args=(--api-key-file "$ASC_JSON")
+  if [ "$wait" = true ]; then args+=(--wait --max-wait-seconds "$timeout"); fi
+  if $VERBOSE; then args+=(-v); fi
+  note "uploading $(basename "$payload") ($(du -sh "$payload" 2> /dev/null | cut -f1 | tr -d ' ')) to Apple's notary service"
+  rcs notary-submit "${args[@]}" "$payload" 2>&1 | tee "$log" | sed 's/^/    rcodesign: /' >&2 || rc=$?
+  notary_outcome "$log" "$rc"
+}
+
+staple_target() {
+  local target="$1" log="$WORK/staple.log" rc=0
+  step "Staple $target"
+  rcs staple "$target" > "$log" 2>&1 || rc=$?
+  sed 's/^/    rcodesign: /' "$log" >&2
+  [ "$rc" = 0 ] || die_code "$E_APPLE" "could not staple $target"
+  if $IS_MAC && command -v xcrun > /dev/null 2>&1; then
+    xcrun stapler validate "$target" > "$log" 2>&1 || die "stapler does not find a valid ticket on $target: $(tail -1 "$log")"
+    note "stapler: $(tail -1 "$log")"
+  elif [ -d "$target" ] && [ ! -f "$target/Contents/CodeResources" ]; then
+    die "no ticket was stapled to $target"
+  fi
+}
+
+# notarize_target PATH WAIT STAPLE TIMEOUT DRYRUN
+notarize_target() {
+  local target="$1" wait="$2" staple="$3" timeout="$4" dry="$5" kind payload name
+  [ -e "$target" ] || die "$target does not exist"
+  kind="$(target_kind "$target")"
+  case "$kind" in
+    bundle | dmg | zip) ;;
+    pkg) die "notarizing .pkg installers is not supported yet" ;;
+    *) die "notarize takes an .app bundle, a .zip or a .dmg" ;;
+  esac
+  if [ "$staple" = true ]; then
+    wait=true
+    [ "$kind" != zip ] || die "a .zip can't hold a notarization ticket: notarize the .app (it gets zipped for upload) or use '$PROG release'"
+  fi
+  step "Notarize $target"
+  load_asc_creds
+
+  case "$kind" in
+    bundle)
+      # Signed, hardened, timestamped, no get-task-allow: what Apple checks
+      # first, checked here without the round trip.
+      TEAM_ID="${TEAM_ID:-$(conf_value EXO_MACSIGN_TEAM_ID team-id)}"
+      if [ "$PRECHECKED" != "$target" ]; then
+        verify_target "$target" precheck
+      fi
+      if $IS_MAC; then
+        # Apple's recommended upload: a ditto zip of the bundle, without
+        # AppleDouble files for xattrs (com.apple.provenance and friends).
+        name="$(basename "$target" .app)"
+        mkdir -p "$WORK/notary"
+        payload="$WORK/notary/$name.zip"
+        ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent "$target" "$payload"
+      else
+        payload="$target" # rcodesign zips the bundle itself
+      fi
+      ;;
+    dmg)
+      if ! rcs print-signature-info "$target" > "$WORK/dmg-sig.txt" 2>&1 || ! grep -q -E '^[[:space:]]+cms:[[:space:]]*$' "$WORK/dmg-sig.txt"; then
+        die "$target is not signed; '$PROG sign' it first"
+      fi
+      payload="$target"
+      ;;
+    zip) payload="$target" ;;
+  esac
+
+  if [ "$dry" = true ]; then
+    note "dry run: would upload $payload ($(du -sh "$payload" | cut -f1 | tr -d ' '))"
+    [ -d "$payload" ] || note "sha256 $(sha256_of "$payload")"
+    note "dry run: rcodesign notary-submit --api-key-file <0600 temp json>$([ "$wait" = true ] && printf ' --wait --max-wait-seconds %s' "$timeout") $(basename "$payload")"
+    [ "$staple" = false ] || note "dry run: then rcodesign staple $target"
+    printf 'submission-id: dry-run\nstatus: NotSubmitted\n'
+    return 0
+  fi
+
+  notary_submit "$payload" "$wait" "$timeout"
+  if [ "$wait" != true ]; then
+    note "submitted; follow it with: $PROG notary-wait $NOTARY_ID"
+  fi
+  if [ "$staple" = true ]; then
+    [ "$NOTARY_STATUS" = Accepted ] || die "not stapling: status is $NOTARY_STATUS"
+    staple_target "$target"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# release
+
+make_zip() { # make_zip APP OUT.zip
+  local app="$1" zip="$2"
+  rm -f "$zip"
+  if $IS_MAC; then
+    ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent "$app" "$zip"
+  else
+    command -v zip > /dev/null 2>&1 || die "zip is not installed"
+    (cd "$(dirname "$app")" && zip -qry -X "$zip" "$(basename "$app")")
+  fi
+}
+
+unzip_to() { # unzip_to ZIP DIR
+  mkdir -p "$2"
+  if $IS_MAC; then
+    ditto -x -k "$1" "$2"
+  else
+    command -v unzip > /dev/null 2>&1 || die "unzip is not installed"
+    unzip -q "$1" -d "$2"
+  fi
+}
+
+make_dmg() { # make_dmg APP OUT.dmg VOLNAME
+  local app="$1" dmg="$2" volname="$3" stage="$WORK/dmg-stage"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  ditto --norsrc --noextattr --noqtn --noacl "$app" "$stage/$(basename "$app")"
+  ln -s /Applications "$stage/Applications"
+  rm -f "$dmg"
+  hdiutil create -quiet -volname "$volname" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg" \
+    || die "hdiutil could not make $dmg"
+  rm -rf "$stage"
+}
+
+cmd_release() {
+  local app="" zip="" dmg="" volname="" timeout=3600 dry=false check app_abs
+  while [ $# -gt 0 ]; do
+    if take_sign_opt "$@"; then
+      shift "$SHIFT_N"
+      continue
+    fi
+    case "$1" in
+      --zip)
+        [ $# -ge 2 ] || usage_die "--zip needs a path"
+        zip="$2"
+        shift
+        ;;
+      --dmg)
+        [ $# -ge 2 ] || usage_die "--dmg needs a path"
+        dmg="$2"
+        shift
+        ;;
+      --volname)
+        [ $# -ge 2 ] || usage_die "--volname needs a name"
+        volname="$2"
+        shift
+        ;;
+      --timeout)
+        [ $# -ge 2 ] || usage_die "--timeout needs seconds"
+        timeout="$2"
+        shift
+        ;;
+      --dry-run) dry=true ;;
+      -*) usage_die "release: unknown option $1" ;;
+      *)
+        [ -z "$app" ] || usage_die "release takes one .app"
+        app="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$app" ] || usage_die "release needs an .app"
+  [ -n "$zip" ] || usage_die "release needs --zip OUT.zip"
+  [ -d "$app" ] && [ "$(target_kind "$app")" = bundle ] || die "$app is not an app bundle"
+  case "$timeout" in '' | *[!0-9]*) usage_die "--timeout takes seconds" ;; esac
+  [ -d "$(dirname "$zip")" ] || die "$(dirname "$zip") does not exist"
+  zip="$(abs_path "$zip")"
+  app_abs="$(abs_path "$app")"
+  case "$zip" in "$app_abs"/*) die "--zip must be outside the app" ;; esac
+  if [ -n "$dmg" ]; then
+    $IS_MAC || die "--dmg needs macOS (hdiutil); make the .zip here and the .dmg on a Mac"
+    [ -d "$(dirname "$dmg")" ] || die "$(dirname "$dmg") does not exist"
+    dmg="$(abs_path "$dmg")"
+    [ -n "$volname" ] || volname="$(plist_get "$app/Contents/Info.plist" CFBundleName)"
+    [ -n "$volname" ] || volname="$(basename "$app" .app)"
+  else
+    [ -z "$volname" ] || usage_die "--volname goes with --dmg"
+  fi
+  make_work
+
+  if $dry; then
+    warn "dry run: signing for real, but nothing goes to Apple: the outputs are NOT notarized"
+  else
+    load_asc_creds # fail on missing notary credentials before signing anything
+  fi
+  sign_target "$app"
+  verify_target "$app" precheck
+  PRECHECKED="$app"
+  notarize_target "$app" true true "$timeout" "$dry"
+
+  step "Zip $(basename "$app") -> $zip"
+  make_zip "$app" "$zip"
+
+  if [ -n "$dmg" ]; then
+    step "Disk image $(basename "$app") -> $dmg (volume \"$volname\")"
+    make_dmg "$app" "$dmg" "$volname"
+    sign_target "$dmg"
+    verify_target "$dmg" signed
+    notarize_target "$dmg" true true "$timeout" "$dry"
+  fi
+
+  # What ships is the zip: unpack it and check it like a user's Mac would.
+  check="$WORK/check"
+  rm -rf "$check"
+  unzip_to "$zip" "$check"
+  if $dry; then
+    verify_target "$check/$(basename "$app")" signed
+  else
+    verify_target "$check/$(basename "$app")" notarized
+    [ -z "$dmg" ] || verify_target "$dmg" notarized
+  fi
+
+  step "Release artifacts"
+  local f
+  for f in "$zip" ${dmg:+"$dmg"}; do
+    printf '%s  %s\n' "$(sha256_of "$f")" "$f"
+  done
+  if $dry; then
+    warn "dry run: signed but NOT notarized; don't ship these"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# dr
+
+dr_string() { # dr_string TEAM [BUNDLE_ID]
+  local team="$1" id="${2:-}" s=""
+  [ -z "$id" ] || s="identifier \"$id\" and "
+  printf '%sanchor apple generic and certificate 1[field.%s] and certificate leaf[field.%s] and certificate leaf[subject.OU] = "%s"' \
+    "$s" "$DR_OID_DEVID_CA" "$DR_OID_DEVID_APP" "$team"
+}
+
+cmd_dr() {
+  local team="" id="" team_only=false out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --team-only) team_only=true ;;
+      --compile)
+        [ $# -ge 2 ] || usage_die "--compile needs an output path"
+        out="$2"
+        shift
+        ;;
+      -*) usage_die "dr: unknown option $1" ;;
+      *)
+        if [ -z "$team" ]; then
+          team="$1"
+        elif [ -z "$id" ]; then
+          id="$1"
+        else
+          usage_die "dr takes <TEAMID> <bundle-id>"
+        fi
+        ;;
+    esac
+    shift
+  done
+  [ -n "$team" ] || usage_die "dr needs <TEAMID> <bundle-id>"
+  printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$' || die "team id '$team' is not 10 capital letters/digits"
+  if $team_only; then
+    [ -z "$id" ] || usage_die "--team-only takes no bundle id"
+  else
+    [ -n "$id" ] || usage_die "dr needs <TEAMID> <bundle-id> (or --team-only)"
+    printf '%s' "$id" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]*$' || die "'$id' is not a bundle identifier"
+  fi
+  local req
+  req="$(dr_string "$team" "$id")"
+  printf '%s\n' "$req"
+  if [ -n "$out" ]; then
+    if ! $IS_MAC || ! command -v csreq > /dev/null 2>&1; then die "--compile needs macOS (csreq)"; fi
+    csreq -r "=$req" -b "$out" || die "csreq could not compile the requirement"
+    printf 'compiled: %s (rcodesign sign --code-requirements-file)\n' "$out" >&2
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# doctor
+
+D_PROBLEMS=0
+D_WARNINGS=0
+d_ok() { printf '  ok    %s\n' "$*"; }
+d_bad() {
+  printf '  FAIL  %s\n' "$*"
+  D_PROBLEMS=$((D_PROBLEMS + 1))
+}
+d_warn() {
+  printf '  warn  %s\n' "$*"
+  D_WARNINGS=$((D_WARNINGS + 1))
+}
+d_head() { printf '\n%s\n' "$*"; }
+
+# d_secret_file NAME ENVVAR: report where a credential comes from.
+d_secret_file() {
+  local name="$1" var="$2" f mode isset
+  eval "isset=\"\${$var+set}\""
+  if [ "$isset" = set ]; then
+    d_ok "$name: from \$$var"
+    return 0
+  fi
+  f="$(conf_dir)/$name"
+  if [ ! -f "$f" ]; then
+    d_bad "$name: missing ($f, or \$$var)"
+    return 1
+  fi
+  mode="$(file_mode "$f")"
+  if is_private_mode "$mode"; then
+    d_ok "$name: $f (mode $mode)"
+  else
+    d_bad "$name: $f is mode $mode; chmod 600 it"
+    return 1
+  fi
+}
+
+cmd_doctor() {
+  local online=false dir mode v days p12_ok=false o tool openssl_ok=false pubc pubk key_id issuer team asc_ok=true keys
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --online) online=true ;;
+      *) usage_die "doctor: unknown argument $1" ;;
+    esac
+    shift
+  done
+  make_work
+  printf 'exo-macsign %s on %s (%s), bash %s\n' "$EXO_MACSIGN_VERSION" "$OS_NAME" "$(uname -m)" "$BASH_VERSION"
+
+  d_head "rcodesign"
+  if find_rcodesign; then
+    v="$(rcodesign_version)"
+    if [ -z "$v" ]; then
+      d_bad "$RCODESIGN is not rcodesign"
+    else
+      case "$v" in
+        0.29.*) d_ok "apple-codesign $v ($RCODESIGN)" ;;
+        0.[0-9].* | 0.1[0-9].* | 0.2[0-8].*) d_bad "apple-codesign $v is too old (need >= 0.29): $PROG install-rcodesign" ;;
+        *) d_warn "apple-codesign $v ($RCODESIGN); $PROG is tested with $RCODESIGN_PIN_VERSION" ;;
+      esac
+    fi
+  else
+    d_bad "rcodesign not found: $PROG install-rcodesign (or EXO_MACSIGN_RCODESIGN)"
+  fi
+
+  d_head "Tools"
+  if command -v openssl > /dev/null 2>&1; then
+    d_ok "openssl: $(openssl version 2> /dev/null | head -1)"
+    openssl_ok=true
+  else
+    d_warn "openssl not found (doctor's p12/p8 checks need it; signing does not)"
+  fi
+  if $IS_MAC; then
+    for tool in codesign spctl ditto hdiutil xcrun plutil csreq; do
+      if command -v "$tool" > /dev/null 2>&1; then d_ok "$tool"; else d_warn "$tool not found"; fi
+    done
+  else
+    for tool in zip unzip python3; do
+      if command -v "$tool" > /dev/null 2>&1; then
+        d_ok "$tool"
+      elif [ "$tool" = python3 ]; then
+        d_warn "python3 not found (needed to read binary Info.plists off macOS)"
+      else
+        d_bad "$tool not found (release needs it on Linux)"
+      fi
+    done
+    d_ok "not macOS: codesign/spctl/hdiutil checks and --dmg are Mac-only"
+  fi
+
+  d_head "Credentials ($(conf_dir))"
+  dir="$(conf_dir)"
+  if [ -d "$dir" ]; then
+    mode="$(file_mode "$dir")"
+    if is_private_mode "$mode"; then d_ok "directory mode $mode"; else d_bad "directory is mode $mode; chmod 700 '$dir'"; fi
+  else
+    d_warn "directory does not exist (fine if everything comes from the environment)"
+  fi
+  d_secret_file developer-id-application.p12 EXO_MACSIGN_P12_BASE64 || true
+  d_secret_file p12-password EXO_MACSIGN_P12_PASSWORD || true
+  team="$(conf_value EXO_MACSIGN_TEAM_ID team-id)"
+  if [ -n "$team" ]; then
+    if printf '%s' "$team" | grep -Eq '^[A-Z0-9]{10}$'; then d_ok "team-id: $team"; else d_bad "team-id '$team' is not 10 capital letters/digits"; fi
+  else
+    d_warn "team-id not set (taken from the certificate)"
+  fi
+  key_id="$(conf_value EXO_MACSIGN_ASC_KEY_ID asc-key-id)"
+  issuer="$(conf_value EXO_MACSIGN_ASC_ISSUER asc-issuer)"
+  if [ -n "$key_id" ]; then d_ok "asc-key-id: $key_id"; else d_bad "asc-key-id missing (\$EXO_MACSIGN_ASC_KEY_ID or $dir/asc-key-id)"; fi
+  if [ -n "$issuer" ]; then
+    if printf '%s' "$issuer" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+      d_ok "asc-issuer: $issuer"
+    else
+      d_warn "asc-issuer '$issuer' is not a UUID"
+    fi
+  else
+    d_bad "asc-issuer missing (\$EXO_MACSIGN_ASC_ISSUER or $dir/asc-issuer)"
+  fi
+  if [ -n "${EXO_MACSIGN_ASC_KEY_P8_BASE64:-}" ]; then
+    d_ok "AuthKey .p8: from \$EXO_MACSIGN_ASC_KEY_P8_BASE64"
+  else
+    keys="$( (cd "$dir" 2> /dev/null && ls AuthKey_*.p8 2> /dev/null) || true)"
+    if [ -z "$keys" ]; then
+      d_bad "AuthKey_<KEYID>.p8 missing ($dir, or \$EXO_MACSIGN_ASC_KEY_P8_BASE64)"
+      asc_ok=false
+    elif [ -n "$key_id" ] && [ ! -f "$dir/AuthKey_$key_id.p8" ]; then
+      d_bad "asc-key-id is $key_id but there is no $dir/AuthKey_$key_id.p8 (have: $(printf '%s' "$keys" | tr '\n' ' '))"
+      asc_ok=false
+    else
+      [ -n "$key_id" ] || key_id="$(printf '%s\n' "$keys" | head -1 | sed 's/^AuthKey_//; s/\.p8$//')"
+      d_secret_file "AuthKey_$key_id.p8" EXO_MACSIGN_ASC_KEY_P8_BASE64 || asc_ok=false
+    fi
+  fi
+
+  d_head "Developer ID certificate"
+  if [ -n "$RCODESIGN" ] && (
+    exec 2> /dev/null
+    load_p12
+  ); then
+    load_p12 2> /dev/null
+    if $openssl_ok; then
+      # openssl first (the -legacy fallback reads RC2/3DES p12s on OpenSSL 3).
+      o=""
+      if openssl pkcs12 -in "$P12_FILE" -passin "file:$P12_PW_FILE" -nokeys -clcerts -out "$WORK/doctor-cert.pem" < /dev/null > /dev/null 2>&1; then
+        o=yes
+      elif openssl pkcs12 -legacy -in "$P12_FILE" -passin "file:$P12_PW_FILE" -nokeys -clcerts -out "$WORK/doctor-cert.pem" < /dev/null > /dev/null 2>&1; then
+        o="yes (-legacy)"
+      fi
+      if [ -n "$o" ]; then
+        d_ok "p12 decrypts with openssl: $o"
+        # The key in the p12 belongs to the certificate in it.
+        pubc="$(openssl x509 -in "$WORK/doctor-cert.pem" -noout -pubkey 2> /dev/null | sha256_stdin)"
+        pubk="$( (openssl pkcs12 -in "$P12_FILE" -passin "file:$P12_PW_FILE" -nocerts -nodes 2> /dev/null \
+          || openssl pkcs12 -legacy -in "$P12_FILE" -passin "file:$P12_PW_FILE" -nocerts -nodes 2> /dev/null) \
+          | openssl pkey -pubout 2> /dev/null | sha256_stdin)"
+        if [ -n "$pubc" ] && [ "$pubc" = "$pubk" ]; then d_ok "private key matches the certificate"; else d_bad "the p12's private key does not match its certificate"; fi
+        printf '        subject: %s\n' "$(openssl x509 -in "$WORK/doctor-cert.pem" -noout -subject 2> /dev/null | sed 's/^subject= *//')"
+        printf '        issuer:  %s\n' "$(openssl x509 -in "$WORK/doctor-cert.pem" -noout -issuer 2> /dev/null | sed 's/^issuer= *//')"
+        printf '        serial:  %s\n' "$(openssl x509 -in "$WORK/doctor-cert.pem" -noout -serial 2> /dev/null | sed 's/^serial=//')"
+      else
+        d_bad "openssl cannot decrypt the p12 with p12-password (wrong password?)"
+      fi
+    fi
+    if (
+      exec 2> /dev/null
+      analyze_cert
+    ); then
+      analyze_cert 2> /dev/null
+      p12_ok=true
+      d_ok "rcodesign reads the p12"
+      printf '        CN:      %s\n' "$CERT_CN"
+      printf '        team:    %s\n' "${CERT_TEAM:-none}"
+      printf '        profile: %s (issued by Apple: %s)\n' "$CERT_PROFILE" "$CERT_BY_APPLE"
+      printf '        valid:   %s .. %s\n' "$CERT_NOT_BEFORE" "$CERT_NOT_AFTER"
+      printf '        sha256:  %s\n' "$CERT_SHA256"
+      days="$(cert_days_left || true)"
+      if [ -z "$days" ]; then
+        d_warn "could not work out the expiry date"
+      elif [ "$days" -lt 0 ]; then
+        d_bad "expired $((-days)) days ago"
+      elif [ "$days" -lt 30 ]; then
+        d_warn "expires in $days days"
+      else
+        d_ok "expires in $days days"
+      fi
+      [ "$CERT_PROFILE" = DeveloperIdApplication ] || d_bad "not a Developer ID Application certificate ($CERT_PROFILE)"
+      [ "$CERT_BY_APPLE" = true ] || d_warn "not issued by Apple: signatures won't pass Gatekeeper or notarization (test certificate?)"
+      if [ -n "$team" ] && [ -n "$CERT_TEAM" ] && [ "$team" != "$CERT_TEAM" ]; then
+        d_bad "team-id $team does not match the certificate's team $CERT_TEAM"
+      fi
+    else
+      d_bad "rcodesign cannot read the p12 (wrong password, or AES/PBES2 encryption rcodesign $(rcodesign_version) can't read: re-export with 3DES, see README)"
+    fi
+  else
+    d_bad "no p12 to check"
+  fi
+
+  d_head "App Store Connect API key"
+  if $asc_ok && [ -n "$key_id" ] && [ -n "$issuer" ] && [ -n "$RCODESIGN" ]; then
+    if (
+      exec 2> /dev/null
+      load_asc_creds
+    ); then
+      load_asc_creds 2> /dev/null
+      d_ok "key $ASC_KEY_ID parses and encodes for rcodesign"
+      if $online; then
+        if rcs notary-list --api-key-file "$ASC_JSON" > "$WORK/notary-list.log" 2>&1; then
+          d_ok "Apple accepts the key (notary-list answered)"
+        else
+          d_bad "Apple refused the key: $(grep -m1 -E 'Unauthenticated|Error|error' "$WORK/notary-list.log" || tail -1 "$WORK/notary-list.log")"
+        fi
+      else
+        printf '        (doctor --online asks Apple whether it accepts the key)\n'
+      fi
+    else
+      d_bad "the App Store Connect key does not load (run '$PROG notarize --dry-run' on anything for details)"
+    fi
+  else
+    d_bad "App Store Connect key incomplete"
+  fi
+
+  printf '\n%d problem(s), %d warning(s)\n' "$D_PROBLEMS" "$D_WARNINGS"
+  [ "$D_PROBLEMS" = 0 ] || exit "$E_ERROR"
+  $p12_ok || exit "$E_ERROR"
+}
+
+sha256_stdin() {
+  if command -v shasum > /dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi
+}
+
+# ---------------------------------------------------------------------------
+# import-cert: Apple's .cer + the private key made with the CSR -> the p12
+# rcodesign signs with. No keychain, no Keychain Access export.
+
+cmd_import_cert() {
+  local cer="" key="" force=false dir pem analysis profile cn team p12name pwname p12 pw k pubc pubk tmp
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --key)
+        [ $# -ge 2 ] || usage_die "--key needs a file"
+        key="$2"
+        shift
+        ;;
+      --force) force=true ;;
+      -*) usage_die "import-cert: unknown option $1" ;;
+      *)
+        [ -z "$cer" ] || usage_die "import-cert takes one certificate"
+        cer="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$cer" ] || usage_die "import-cert needs the .cer Apple issued"
+  [ -f "$cer" ] || die "$cer does not exist"
+  command -v openssl > /dev/null 2>&1 || die "import-cert needs openssl"
+  need_rcodesign
+  make_work
+  dir="$(conf_dir)"
+  if [ ! -d "$dir" ]; then
+    (umask 077 && mkdir -p "$dir")
+  fi
+  chmod 700 "$dir"
+  pem="$WORK/import-cert.pem"
+  openssl x509 -inform DER -in "$cer" -out "$pem" 2> /dev/null || openssl x509 -inform PEM -in "$cer" -out "$pem" 2> /dev/null \
+    || die "$cer is not an X.509 certificate (DER or PEM)"
+  analysis="$WORK/import-cert.txt"
+  rcs analyze-certificate --pem-file "$pem" > "$analysis" 2>&1 || die "rcodesign could not read $cer"
+  profile="$(sed -n 's/^Guessed Certificate Profile:[[:space:]]*//p' "$analysis" | head -1)"
+  cn="$(sed -n 's/^Subject CN:[[:space:]]*//p' "$analysis" | head -1)"
+  team="$(sed -n 's/^Team ID:[[:space:]]*//p' "$analysis" | head -1)"
+  case "$profile" in
+    DeveloperIdApplication)
+      p12name=developer-id-application.p12
+      pwname="p12-password"
+      ;;
+    DeveloperIdInstaller)
+      p12name=developer-id-installer.p12
+      pwname="installer-p12-password"
+      ;;
+    *) die "$cer is a '$profile' certificate ($cn); import-cert takes Developer ID Application or Installer certificates" ;;
+  esac
+  p12="$dir/$p12name"
+  pw="$dir/$pwname"
+  if [ -e "$p12" ] && ! $force; then
+    die "$p12 already exists (--force replaces it)"
+  fi
+
+  # The private key: --key, or whichever key in the config directory belongs
+  # to this certificate (the one generated with its CSR).
+  pubc="$(openssl x509 -in "$pem" -noout -pubkey | sha256_stdin)"
+  if [ -n "$key" ]; then
+    [ -f "$key" ] || die "$key does not exist"
+    pubk="$(openssl pkey -in "$key" -passin pass: -pubout < /dev/null 2> /dev/null | sha256_stdin)"
+    [ "$pubk" = "$pubc" ] || die "$key is not the private key of $cer"
+  else
+    for k in "$dir"/*.key "$dir"/*.pem; do
+      [ -f "$k" ] || continue
+      pubk="$(openssl pkey -in "$k" -passin pass: -pubout < /dev/null 2> /dev/null | sha256_stdin)"
+      if [ "$pubk" = "$pubc" ]; then
+        key="$k"
+        break
+      fi
+    done
+    [ -n "$key" ] || die "no private key in $dir matches $cer (pass --key KEY.pem)"
+  fi
+
+  if [ ! -f "$pw" ] || $force; then
+    openssl rand -hex 24 | tr -d '\n' | write_secret "$pw"
+  fi
+  # 3DES + SHA-1 MAC: rcodesign 0.29 can't open OpenSSL 3's default AES/PBES2
+  # p12s, and these flags mean the same on OpenSSL 3 and LibreSSL.
+  tmp="$dir/.$p12name.tmp"
+  rm -f "$tmp"
+  (
+    umask 077
+    openssl pkcs12 -export -inkey "$key" -in "$pem" -name "$cn" \
+      -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+      -passin pass: -passout "file:$pw" -out "$tmp" < /dev/null
+  ) || {
+    rm -f "$tmp"
+    die "openssl could not write the p12"
+  }
+  chmod 600 "$tmp"
+  rcs analyze-certificate --p12-file "$tmp" --p12-password-file "$pw" > /dev/null 2>&1 || {
+    rm -f "$tmp"
+    die "rcodesign can't read the p12 openssl wrote"
+  }
+  mv -f "$tmp" "$p12"
+  if [ -n "$team" ] && [ "$profile" = DeveloperIdApplication ]; then
+    if [ ! -f "$dir/team-id" ]; then
+      printf '%s\n' "$team" | write_secret "$dir/team-id"
+      note "wrote $dir/team-id ($team)"
+    elif [ "$(trim_file "$dir/team-id")" != "$team" ]; then
+      warn "$dir/team-id says $(trim_file "$dir/team-id"), the certificate is team $team"
+    fi
+  fi
+  note "imported $cn"
+  note "         team $team, valid until $(sed -n 's/^Not Valid After:[[:space:]]*//p' "$analysis" | head -1)"
+  note "wrote    $p12 and $pw (0600); key: $key"
+}
+
+# ---------------------------------------------------------------------------
+# install-rcodesign: the pinned apple-codesign release for this platform.
+
+cmd_install_rcodesign() {
+  local dest="" asset sha arch url tarball got
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dir)
+        [ $# -ge 2 ] || usage_die "--dir needs a directory"
+        dest="$2/rcodesign"
+        shift
+        ;;
+      *) usage_die "install-rcodesign: unknown argument $1" ;;
+    esac
+    shift
+  done
+  [ -n "$dest" ] || dest="$(pinned_rcodesign_path)"
+  arch="$(uname -m)"
+  case "$OS_NAME/$arch" in
+    Darwin/*)
+      asset=macos-universal
+      sha="$RCODESIGN_PIN_SHA256_MACOS_UNIVERSAL"
+      ;;
+    Linux/x86_64 | Linux/amd64)
+      asset=x86_64-unknown-linux-musl
+      sha="$RCODESIGN_PIN_SHA256_LINUX_X86_64"
+      ;;
+    Linux/aarch64 | Linux/arm64)
+      asset=aarch64-unknown-linux-musl
+      sha="$RCODESIGN_PIN_SHA256_LINUX_AARCH64"
+      ;;
+    *) die "no pinned rcodesign for $OS_NAME/$arch" ;;
+  esac
+  command -v curl > /dev/null 2>&1 || die "install-rcodesign needs curl"
+  make_work
+  tarball="apple-codesign-$RCODESIGN_PIN_VERSION-$asset.tar.gz"
+  url="$RCODESIGN_PIN_URL_BASE/$tarball"
+  step "Install rcodesign $RCODESIGN_PIN_VERSION ($asset)"
+  curl -fsSL --retry 3 -o "$WORK/$tarball" "$url" || die "could not download $url"
+  got="$(sha256_of "$WORK/$tarball")"
+  [ "$got" = "$sha" ] || die "$tarball is $got, pinned $sha; not installing"
+  tar -xzf "$WORK/$tarball" -C "$WORK"
+  mkdir -p "$(dirname "$dest")"
+  cp "$WORK/apple-codesign-$RCODESIGN_PIN_VERSION-$asset/rcodesign" "$dest.tmp"
+  chmod 755 "$dest.tmp"
+  mv -f "$dest.tmp" "$dest"
+  note "installed $dest ($("$dest" --version))"
+  if [ "$dest" != "$(pinned_rcodesign_path)" ]; then
+    note "point $PROG at it with EXO_MACSIGN_RCODESIGN=$dest (or put it on PATH)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Thin notary wrappers
+
+parse_id_and_timeout() { # sets P_ID, P_TIMEOUT
+  P_ID=""
+  P_TIMEOUT=3600
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --timeout)
+        [ $# -ge 2 ] || usage_die "--timeout needs seconds"
+        P_TIMEOUT="$2"
+        shift
+        ;;
+      -*) usage_die "unknown option $1" ;;
+      *)
+        [ -z "$P_ID" ] || usage_die "one submission id"
+        P_ID="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$P_ID" ] || usage_die "needs a submission id"
+  case "$P_TIMEOUT" in '' | *[!0-9]*) usage_die "--timeout takes seconds" ;; esac
+  printf '%s' "$P_ID" | grep -Eq '^[A-Za-z0-9-]+$' || usage_die "'$P_ID' is not a submission id"
+}
+
+cmd_notary_wait() {
+  local log rc=0
+  parse_id_and_timeout "$@"
+  load_asc_creds
+  make_work
+  log="$WORK/notary-wait.log"
+  NOTARY_ID_HINT="$P_ID"
+  step "Wait for $P_ID"
+  rcs notary-wait --api-key-file "$ASC_JSON" --max-wait-seconds "$P_TIMEOUT" "$P_ID" 2>&1 | tee "$log" | sed 's/^/    rcodesign: /' >&2 || rc=$?
+  notary_outcome "$log" "$rc"
+}
+
+cmd_notary_log() {
+  parse_id_and_timeout "$@"
+  load_asc_creds
+  rcs notary-log --api-key-file "$ASC_JSON" "$P_ID" 2> "$WORK/notary-log.err" || {
+    cat "$WORK/notary-log.err" >&2
+    die_code "$E_APPLE" "could not fetch the log for $P_ID"
+  }
+}
+
+NOTARY_ID_HINT=""
+
+# ---------------------------------------------------------------------------
+# main
+
+cmd_sign() {
+  local target="" no_verify=false
+  while [ $# -gt 0 ]; do
+    if take_sign_opt "$@"; then
+      shift "$SHIFT_N"
+      continue
+    fi
+    case "$1" in
+      --no-verify) no_verify=true ;;
+      -*) usage_die "sign: unknown option $1" ;;
+      *)
+        [ -z "$target" ] || usage_die "sign takes one path"
+        target="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || usage_die "sign needs a path"
+  sign_target "$target"
+  $no_verify || verify_target "$target" signed
+}
+
+cmd_verify() {
+  local target="" mode=signed
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --notarized) mode=notarized ;;
+      -*) usage_die "verify: unknown option $1" ;;
+      *)
+        [ -z "$target" ] || usage_die "verify takes one path"
+        target="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || usage_die "verify needs a path"
+  [ -e "$target" ] || die "$target does not exist"
+  TEAM_ID="$(conf_value EXO_MACSIGN_TEAM_ID team-id)"
+  verify_target "$target" "$mode"
+}
+
+cmd_notarize() {
+  local target="" wait=false staple=false timeout=3600 dry=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait) wait=true ;;
+      --staple) staple=true ;;
+      --dry-run) dry=true ;;
+      --timeout)
+        [ $# -ge 2 ] || usage_die "--timeout needs seconds"
+        timeout="$2"
+        shift
+        ;;
+      -*) usage_die "notarize: unknown option $1" ;;
+      *)
+        [ -z "$target" ] || usage_die "notarize takes one path"
+        target="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || usage_die "notarize needs a path"
+  case "$timeout" in '' | *[!0-9]*) usage_die "--timeout takes seconds" ;; esac
+  notarize_target "$target" "$wait" "$staple" "$timeout" "$dry"
+}
+
+cmd_staple() {
+  [ $# = 1 ] || usage_die "staple takes one .app or .dmg"
+  [ -e "$1" ] || die "$1 does not exist"
+  need_rcodesign
+  make_work
+  staple_target "$1"
+}
+
+main() {
+  local cmd="" args=() a
+  # Split --opt=value into --opt value (the value may itself contain '=').
+  for a in "$@"; do
+    case "$a" in
+      --*=*) args+=("${a%%=*}" "${a#*=}") ;;
+      *) args+=("$a") ;;
+    esac
+  done
+  set -- ${args[@]+"${args[@]}"}
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -v | --verbose) VERBOSE=true ;;
+      --rcodesign)
+        [ $# -ge 2 ] || usage_die "--rcodesign needs a path"
+        EXO_MACSIGN_RCODESIGN="$2"
+        shift
+        ;;
+      -h | --help | help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf 'exo-macsign %s\n' "$EXO_MACSIGN_VERSION"
+        if find_rcodesign; then printf 'rcodesign %s (%s)\n' "$(rcodesign_version)" "$RCODESIGN"; fi
+        exit 0
+        ;;
+      -*) usage_die "unknown option $1" ;;
+      *)
+        cmd="$1"
+        shift
+        break
+        ;;
+    esac
+    shift
+  done
+  [ -n "$cmd" ] || {
+    usage
+    exit "$E_USAGE"
+  }
+  # Sub-command options may come before or after the path; -v anywhere.
+  args=()
+  for a in "$@"; do
+    case "$a" in
+      -v | --verbose) VERBOSE=true ;;
+      *) args+=("$a") ;;
+    esac
+  done
+  set -- ${args[@]+"${args[@]}"}
+  case "$cmd" in
+    doctor) cmd_doctor "$@" ;;
+    sign) cmd_sign "$@" ;;
+    verify) cmd_verify "$@" ;;
+    notarize) cmd_notarize "$@" ;;
+    release) cmd_release "$@" ;;
+    dr) cmd_dr "$@" ;;
+    notary-wait) cmd_notary_wait "$@" ;;
+    notary-log) cmd_notary_log "$@" ;;
+    staple) cmd_staple "$@" ;;
+    import-cert) cmd_import_cert "$@" ;;
+    install-rcodesign) cmd_install_rcodesign "$@" ;;
+    *) usage_die "unknown command '$cmd'" ;;
+  esac
+}
+
+main "$@"

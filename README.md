@@ -69,8 +69,8 @@ with the same model functions as the bay. `CONTRACTS.md` has the details.
 
 ## Orb Cut Lite for Mac (`desktop/`)
 
-A Tauri 2 shell (Rust, `desktop/`; bundle id `com.exowatt.orbcutlite`, Apple silicon, ad-hoc
-signed like Orb Studio) around the unchanged web app. At launch it starts a loopback server on
+A Tauri 2 shell (Rust, `desktop/`; bundle id `com.exowatt.orbcutlite`, Apple silicon, signed with
+Exowatt's Developer ID and notarized) around the unchanged web app. At launch it starts a loopback server on
 `127.0.0.1` (random port) that serves the bundled `dist/web`, proxies `/api`, `/collab` (to the
 server's `/api/collab`: the platform edge passes a Bearer key only under `/api`), `/mcp` and
 `/transfer` to the server with the Mac's personal key, and caches immutable media bytes under
