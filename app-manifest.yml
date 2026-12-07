@@ -69,6 +69,8 @@ env:
   OCL_PYTHON: "python3"
   # scratch + capped caches (4 GB pulled media, 256 MB thumbs); never /tmp
   WORK_DIR: "/var/tmp/orb-cut-lite"
+  # render budget: the CT has 4 GB (service limit ~3.7 GiB) since Dec 2026, so 4K60 renders keep x264 threads
+  ORB_RENDER_MEMORY_MB: "2600"
 
 # Optional. Without it, Share's people search falls back to people who have signed in to
 # Orb Cut Lite (the users table); with it, active Exowatt people from Bingo are suggested too.
