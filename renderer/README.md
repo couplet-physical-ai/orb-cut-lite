@@ -364,14 +364,21 @@ concat demuxer) with the mix's AAC into one `+faststart` MP4; the audio is alway
   (rounded once at each chunk's end): without it ffmpeg 5.1 drifted by up to 10 ticks a join at 60
   fps. Checked on ffmpeg 5.1, 6.1, 7.0, 7.1 and 9.1 at 24, 30000/1001, 30 and 60 fps: every frame's
   timestamp is its index over the frame rate, the DTS rise strictly, the duration is the range's.
+- **The end of a chunk**: x264's mb-tree gives a frame more bits the more later frames build on it,
+  so the last ~20 frames before a stream ends get fewer and fewer (up to 5 dB less PSNR than the
+  same frames inside a long encode: a pulse every 2 s). So each chunk's last picture is encoded 8
+  more times (`CHUNK_PAD`) behind a forced IDR (`-force_key_frames expr:eq(n,N)`) and those packets
+  are dropped as they leave the encoder (`-bsf:v noise=drop=gte(n,N)`); with a closed GOP the
+  chunk's frames are exactly the packets before that IDR. About 0.1 s of x264 a chunk.
 - **Memory**: up to 2 chunk encoders are alive at once (`enc_slots`: one being fed while the one
   before drains its look-ahead) when both fit the budget, else 1 (a 4K picture always 1). The
   plan counts each. The AAC encode beside the picture is about 20 MB.
 - **Equal to a whole render**: a chunked render decodes to the same pictures as a render of the same
   doc without a cache (PSNR per frame over 45 dB; with the same chunks, identical), with the same
-  frame count, timestamps and stream facts (`tests/test_incremental.py`). Chunks cost 2-3 % more
-  bytes than one long encode (each starts with an IDR frame) and a little more time cold (x264
-  starts per chunk).
+  frame count, timestamps and stream facts (`tests/test_incremental.py`). Against one long encode
+  of 9b71b4c9 (1,891 frames, 20 chunks; PSNR against a master encode): mean 48.4 vs 48.6 dB, the
+  same worst frame (37.9), 0.5 % more bytes. A first export costs more time: on 2 CPUs 60 s
+  instead of 56 (x264 starts per chunk, and the repeats above).
 
 ### `frame`
 

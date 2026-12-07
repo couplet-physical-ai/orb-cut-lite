@@ -991,8 +991,8 @@ def _read_full(f, mv):
 # same frames inside one long encode, then a jump at the next chunk's IDR: a pulse every 2 s. Each chunk is therefore
 # encoded with its last picture repeated CHUNK_PAD more times behind a forced IDR, and those packets are dropped as
 # they leave the encoder (closed GOP: the chunk's own frames are exactly the packets before that IDR). Measured on
-# 9b71b4c9 (1080p60 final, 120-frame chunks): the last 20 frames' PSNR 43.9 / 43.1 dB alone, 45.3 / 44.6 with 8
-# repeats, 45.9 / 45.1 inside one long encode; it costs about 3 % more encoder time.
+# 9b71b4c9 (1080p60 final, the 120-frame chunk at 1363): the worst of its last 20 frames 39.9 dB alone, 43.5 with
+# 8 repeats, 44.9 inside one long encode (PSNR against a master encode). It costs about 0.1 s of x264 a chunk.
 
 CHUNK_S = 2.0  # the grid a long segment is cut on (4 GOPs)
 CHUNK_MIN_S = 0.25  # a shorter piece joins the next (an x264 start-up for a handful of frames costs more than it saves)
