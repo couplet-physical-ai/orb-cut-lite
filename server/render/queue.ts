@@ -61,6 +61,8 @@ interface Running {
 
 const running = new Map<string, Running>();
 let started = false;
+/** recovery and the startup prune: every entry to loop() waits for them, so neither races a render */
+let ready: Promise<void> = Promise.resolve();
 let busy = false;
 let again = false;
 let idleWaiters: (() => void)[] = [];
@@ -159,18 +161,16 @@ export async function startRender(cutId: string, byEmail: string, req: CreateRen
 export function startRenderWorker(): void {
   if (started || !dbConfigured()) return;
   started = true;
-  setImmediate(() => {
-    void recoverRenders()
-      .catch((err) => console.warn("[render] queue recovery failed:", (err as Error).message))
-      .then(() => pruneChunks())
-      .then(() => loop())
-      .catch((err) => console.error("[render] queue stopped:", err));
-  });
+  ready = new Promise<void>((resolve) => setImmediate(resolve))
+    .then(() => recoverRenders())
+    .catch((err) => console.warn("[render] queue recovery failed:", (err as Error).message))
+    .then(() => pruneChunks());
+  kickRender();
 }
 
 export function kickRender(): void {
   if (!started) return startRenderWorker();
-  loop().catch((err) => console.error("[render] queue stopped:", err));
+  ready.then(() => loop()).catch((err) => console.error("[render] queue stopped:", err));
 }
 
 /** tests: resolves when the worker has nothing left to do */

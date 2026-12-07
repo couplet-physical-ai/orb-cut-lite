@@ -10,9 +10,11 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests import support as S  # noqa: E402
@@ -127,8 +129,11 @@ class Incremental(unittest.TestCase):
         data = victim.read_bytes()
         victim.write_bytes(data[: len(data) // 2])  # cut short
         (self.cache / files[0].name).write_bytes(b"not an mp4")
+        data = bytearray(files[1].read_bytes())  # a flipped byte in the picture: its avcC and frame count still fit
+        data[len(data) // 3] ^= 0xFF
+        files[1].write_bytes(bytes(data))
         r = self.render(doc, "two")
-        self.assertEqual(r["chunks_reused"], 3)
+        self.assertEqual(r["chunks_reused"], 2)
         self.assertLess(r["rendered_frames"], 180)
         self.assert_same_as_full(r, doc, "two")
         self.assertEqual(self.render(doc, "three")["rendered_frames"], 0)  # repaired
@@ -161,15 +166,26 @@ class Incremental(unittest.TestCase):
 
     def test_cancel_leaves_nothing_in_the_cache(self):
         stop = threading.Event()
+        parts = []
+        write = R._ChunkEncoder.write
 
-        def prog(stage, _frac, _msg):
-            if stage == "video":
+        def cancel_mid_chunk(enc, data, cancel):  # the second chunk's encoder, 10 frames in, its file open
+            write(enc, data, cancel)
+            if enc.chunk.a > 0 and enc.written == 10 and not stop.is_set():
+                deadline = time.monotonic() + 10
+                while not Path(enc.part).exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                parts.append(Path(enc.part))
                 stop.set()
 
-        with self.assertRaisesRegex(OrbError, "cancelled") as cm:
-            R.render(three_shots("solid"), S.media(), self.tmp, name="c", preset="final", on_progress=prog,
-                     cancel=stop, chunk_cache=self.cache)
+        with mock.patch.object(R._ChunkEncoder, "write", cancel_mid_chunk), \
+                self.assertRaisesRegex(OrbError, "cancelled") as cm:
+            R.render(three_shots("solid"), S.media(), self.tmp, name="c", preset="final", cancel=stop,
+                     chunk_cache=self.cache)
         self.assertIsInstance(cm.exception, Cancelled)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0].parent, self.cache.resolve())  # the encoder wrote into the cache...
+        self.assertFalse(parts[0].exists())  # ...and its partial chunk is gone
         self.assertEqual([p.name for p in self.cache.iterdir() if not p.name.endswith(".mp4")], [])
         self.assertFalse(list(self.tmp.glob("*.mp4")) or list(self.tmp.glob(".*.part")))
 
@@ -177,6 +193,62 @@ class Incremental(unittest.TestCase):
         r = self.render(three_shots("solid"), "nocache", cache=False)
         self.assertEqual((r["rendered_frames"], r["chunks"]), (180, 5))
         self.assertFalse(self.cache.exists())
+
+    def test_repeated_chunks_of_one_export_are_not_reused_frames(self):
+        """A long slate is three identical chunks, encoded once: still nothing came from an earlier export."""
+        doc = S.mkdoc([{"id": "s", "track": "t_v1", "media": None, "start": 0, "out": 180,
+                        "generator": {"kind": "solid", "color": "#336699"}}])
+        r = self.render(doc, "slate", cache=False)
+        self.assertEqual((r["chunks"], r["chunks_reused"], r["reused_frames"], r["rendered_frames"]), (3, 0, 0, 180))
+        self.assertEqual(S.count_frames(r["path"])[0], 180)
+
+    def test_a_relative_cache_directory(self):
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            r = R.render(three_shots("solid"), S.media(), self.tmp, name="rel", preset="final", chunk_cache="rel")
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(r["rendered_frames"], 180)
+        self.assertEqual(len(list((self.tmp / "rel").glob("*.mp4"))), 5)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root writes anywhere")
+    def test_a_cache_it_cannot_write_is_only_read(self):
+        self.render(three_shots("solid"), "one")
+        before = sorted(p.name for p in self.cache.iterdir())
+        self.cache.chmod(0o555)
+        try:
+            changed = three_shots("solid", value="#FF00FF")
+            r = self.render(changed, "two")
+            self.assertEqual((r["rendered_frames"], r["reused_frames"]), (30, 150))
+            self.assertEqual(sorted(p.name for p in self.cache.iterdir()), before)
+        finally:
+            self.cache.chmod(0o755)
+        self.assert_same_as_full(r, changed, "two")
+
+    def test_a_chunk_after_its_video_stream_ended_still_holds_the_last_picture(self):
+        """A shot whose video ends 1 s in (its audio runs on) holds its last picture to the end. A missing chunk
+        past that end is rendered from a segment start before it, not seeked past the end (nothing to hold)."""
+        src = self.tmp / "short.mp4"
+        S.ff("-f", "lavfi", "-i", f"color=c=red:s={S.W}x{S.H}:r=30:d=1", "-f", "lavfi", "-i",
+             "sine=frequency=500:sample_rate=48000:d=5", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", str(src))
+        media = {**S.media(), "m_short": {"path": str(src)}}
+        doc = S.mkdoc([{"id": "a", "track": "t_v1", "media": "m_short", "start": 0, "out": 150}], bg="#000000")
+        def render(name, cache=self.cache):
+            return R.render(doc, media, self.tmp, name=name, preset="final", chunk_cache=cache)
+        first = render("first")
+        self.assertEqual((first["chunks"], first["rendered_frames"]), (3, 150))
+        files = sorted(self.cache.glob("*.mp4"), key=lambda p: p.stat().st_mtime_ns)
+        for p in files[1:]:  # [60, 120) and [120, 150): evicted
+            p.unlink()
+        again = render("again")
+        self.assertEqual((again["rendered_frames"], again["reused_frames"]), (90, 60))
+        full = render("full", cache=None)
+        a, b = S.frames(again["path"]), S.frames(full["path"])
+        self.assertEqual(len(a[0]), 150)
+        self.assertGreater(min(psnr(x, y) for x, y in zip(a[0], b[0])), 45)
+        self.assertGreater(psnr(a[0][-1], S.frames(first["path"])[0][-1]), 45)  # red to the end, not black
 
     def test_fractional_frame_rate_timestamps_are_exact(self):
         """The joins add no drift: each frame's timestamp is exactly its index over the frame rate (the concat
@@ -279,6 +351,17 @@ class Identity(unittest.TestCase):
         one = R.media_identity({"path": str(p)})
         os.utime(p, ns=(1, 1))
         self.assertNotEqual(R.media_identity({"path": str(p)}), one)
+
+    def test_the_title_fonts_are_part_of_the_machinery(self):
+        ff = R.ffmpeg_exe()
+        ident = R.renderer_identity.__wrapped__  # (cached per process: a render is one process)
+        base = ident(ff)
+        tmp = S.scratch()
+        for name in ("InterDisplay-SemiBold.ttf", "InterDisplay-Medium.ttf"):
+            (tmp / name).write_bytes(b"another font")
+        with mock.patch.dict(os.environ, {"ORB_TITLE_FONT_DIR": str(tmp)}):
+            self.assertNotEqual(ident(ff), base)
+        self.assertEqual(ident(ff), base)
 
 
 if __name__ == "__main__":
