@@ -105,6 +105,10 @@ describe("protocol", () => {
     const first = externalAgentColor("abc");
     expect(externalAgentColor("abc", [first])).not.toBe(first);
     expect(EXTERNAL_AGENT_COLORS).toContain(externalAgentColor("abc", EXTERNAL_AGENT_COLORS) as never);
+    // next to another agent: the free colour farthest in hue (orchid and rose are neighbours)
+    expect(externalAgentColor("abc", ["#D48BE8"])).toBe("#8C93F8");
+    expect(externalAgentColor("abc", ["#EC8DCF"])).toBe("#8C93F8");
+    expect(externalAgentColor("abc", ["#8C93F8"])).toBe("#EC8DCF");
     expect(externalAgentName("Felipe Arce")).toBe("Felipe's agent");
     expect(externalAgentName("", "maya.ortiz@exowatt.com")).toBe("maya's agent");
     const agent = { owner: "Felipe Arce", client: "phi on my laptop", via: "mcp" as const, key: "k1" };

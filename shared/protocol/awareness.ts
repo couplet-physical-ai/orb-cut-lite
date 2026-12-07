@@ -64,16 +64,32 @@ export const PRESENCE_COLORS = ["#5B8DEF", "#5BBE8A", "#E3C65B", "#5BC4C9", "#E0
  */
 export const EXTERNAL_AGENT_COLORS = ["#8C93F8", "#D48BE8", "#EC8DCF"] as const;
 
-/** A stable colour for a key tag; `taken` (colours other agents in the cut wear) is avoided when it can be. */
+/** hue of `#rrggbb` in degrees (0..360) */
+function hueOf(hex: string): number {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const max = Math.max(r, g, b);
+  const d = max - Math.min(r, g, b);
+  if (!d || Number.isNaN(d)) return 0;
+  const h = (max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60;
+  return h < 0 ? h + 360 : h;
+}
+
+/**
+ * A stable colour for a key tag. `taken`: the colours other agents in the cut wear now; then the
+ * free colour whose hue is farthest from theirs (two agents side by side read apart).
+ */
 export function externalAgentColor(tag: string, taken: Iterable<string> = []): string {
   let h = 0;
   for (let i = 0; i < tag.length; i++) h = (h * 31 + tag.charCodeAt(i)) >>> 0;
-  const used = new Set([...taken].map((c) => c.toLowerCase()));
-  for (let i = 0; i < EXTERNAL_AGENT_COLORS.length; i++) {
-    const c = EXTERNAL_AGENT_COLORS[(h + i) % EXTERNAL_AGENT_COLORS.length];
-    if (!used.has(c.toLowerCase())) return c;
-  }
-  return EXTERNAL_AGENT_COLORS[h % EXTERNAL_AGENT_COLORS.length];
+  const own = EXTERNAL_AGENT_COLORS[h % EXTERNAL_AGENT_COLORS.length];
+  const used = [...new Set([...taken].map((c) => c.toLowerCase()))].filter((c) => /^#[0-9a-f]{6}$/.test(c));
+  if (!used.length) return own;
+  const free = EXTERNAL_AGENT_COLORS.filter((c) => !used.includes(c.toLowerCase()));
+  if (!free.length) return own;
+  const gap = (c: string) => Math.min(...used.map((u) => Math.min(Math.abs(hueOf(c) - hueOf(u)), 360 - Math.abs(hueOf(c) - hueOf(u)))));
+  let best = free[0];
+  for (const c of free.slice(1)) if (gap(c) > gap(best) + 0.5) best = c;
+  return best;
 }
 
 /** "Felipe Arce" -> "Felipe's agent" (the first name; the email's first part when there is no name) */
