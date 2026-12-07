@@ -11,13 +11,13 @@ export const render_create = capability({
   title: "Export a cut",
   summary: "Export a cut to MP4 (the whole cut, a range, or a chapter); optionally wait for it",
   description: [
-    "Queue an MP4 export of the live timeline (editor role): `preview` (fast) or `final`; the whole cut, a range (start/end) or one chapter. One render runs at a time; everyone sees the progress. `wait_seconds` waits, else render_get; then render_download.",
+    "Queue an MP4 export of the live timeline (editor role): the whole cut, a range (start/end) or one chapter. One render runs at a time; everyone sees the progress. `wait_seconds` waits, else render_get; then render_download.",
     "",
     'Example: `{"cut": "Launch teaser", "preset": "final", "chapter": "Intro", "wait_seconds": 120}`.',
   ].join("\n"),
   input: z.strictObject({
     cut,
-    preset: z.enum(["preview", "final"]).optional().describe("preview (default; fast, small) or final (full quality)"),
+    preset: z.enum(["preview", "final", "master"]).optional().describe("preview (default; fast, small), final (full quality) or master (upload quality, slowest)"),
     start: Position.optional().describe("range start (default the beginning)"),
     end: Position.optional().describe("range end, exclusive (default the end)"),
     chapter: ChapterRef.optional().describe("export only this chapter (instead of start/end)"),
@@ -33,7 +33,7 @@ export const render_create = capability({
   cli: {
       path: ["render", "new"],
       aliases: [["export"], ["render"], ["render", "create"]],
-      summary: "Export to MP4, follow the progress and save it: `ocl export [CUT] [--final] [--chapter C] [--start T --end T] [-o FILE] [--no-wait]`",
+      summary: "Export to MP4, follow the progress and save it: `ocl export [CUT] [--final | --master] [--chapter C] [--start T --end T] [-o FILE] [--no-wait]`",
       positionals: [{ field: "cut", label: "CUT", optional: true }],
       flags: { chapter: { short: "c" } },
       transfer: "download",
@@ -41,6 +41,7 @@ export const render_create = capability({
         ...OUT_FLAG,
         ...FORCE_FLAG,
         final: { type: "boolean", help: "same as --preset final" },
+        master: { type: "boolean", help: "same as --preset master (upload quality for X / YouTube)" },
         preview: { type: "boolean", help: "same as --preset preview (the default)" },
         "no-wait": { type: "boolean", help: "queue it and print the render id; do not wait or download" },
       },
@@ -48,6 +49,7 @@ export const render_create = capability({
   examples: [
     { title: "Export the final cut and save it", mcp: { cut: "Launch teaser", preset: "final", wait_seconds: 120 }, cli: "ocl export --final -o teaser.mp4" },
     { title: "Just the intro chapter, preview", mcp: { cut: "Launch teaser", chapter: "Intro" }, cli: "ocl export --chapter Intro --no-wait --json" },
+    { title: "An upload master for X or YouTube, queued", mcp: { cut: "Launch teaser", preset: "master" }, cli: "ocl export --master --no-wait" },
   ],
   today: { mcp: "cut_render", cli: "ocl export" },
 });

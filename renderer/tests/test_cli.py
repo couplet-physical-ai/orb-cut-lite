@@ -182,7 +182,7 @@ class CliRender(unittest.TestCase):
         src = S.sources()
         act2 = write_json(self.tmp / "act2.json", {"m_blue": {"path": str(src["blue"]), "name": "blue.mp4"},
                                                    "m_pal": str(self.tmp / "pal.mp4")})
-        for preset in ("preview", "final"):
+        for preset in ("preview", "final", "master"):
             out = self.tmp / f"act2-{preset}.mp4"
             rc, lines, err = cli("render", "--doc", self.doc, "--media", act2, "--out", out, "--chapter", "Act 2",
                                  "--preset", preset)

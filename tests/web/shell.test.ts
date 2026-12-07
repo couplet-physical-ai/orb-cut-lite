@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentRun, ChatMessage, JobState, LogEntry, Media, Render } from "../../shared/protocol";
 import { activityRows } from "../../web/lib/activity";
 import { activeRun, authorName, inlineHtml, paragraphs, runActivity, threadBlocks, toolLabel } from "../../web/lib/chat";
-import { bytes, clockDuration, firstNameOf, frameSpec } from "../../web/lib/format";
+import { bytes, clockDuration, firstNameOf, frameSpec, presetLabel } from "../../web/lib/format";
 import { mcpSnippets, MCP_URL } from "../../web/lib/mcp-snippets";
 import { deriveMediaStatus, mediaStatusLine, playableUrl, splitUploadable } from "../../web/lib/media-state";
 import { participantsFrom, playheadTag, presenceEntries, selectionColors } from "../../web/lib/presence";
@@ -275,6 +275,7 @@ describe("format", () => {
     expect(frameSpec(1920, 1080, 29.97)).toBe("1920×1080 · 29.97 fps");
     expect(firstNameOf("", "maya.ortiz@exowatt.com")).toBe("Maya");
     expect(firstNameOf("Bob Roe", "b@x")).toBe("Bob");
+    expect([presetLabel("preview"), presetLabel("final"), presetLabel("master"), presetLabel(null)]).toEqual(["Preview", "Final", "Master", "Preview"]);
   });
 });
 

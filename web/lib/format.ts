@@ -56,3 +56,8 @@ export function firstNameOf(name: string | null | undefined, email = ""): string
   const local = email.split("@")[0].split(/[._-]/)[0] || email;
   return local.charAt(0).toUpperCase() + local.slice(1);
 }
+
+/** an export preset's name ("Preview", "Final", "Master") */
+export function presetLabel(preset: string | null | undefined): string {
+  return preset === "master" ? "Master" : preset === "final" ? "Final" : "Preview";
+}

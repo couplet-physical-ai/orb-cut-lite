@@ -110,7 +110,7 @@ measured while processing (older media in the background); `null` when the file 
 
 | Endpoint | Role | Answer |
 | --- | --- | --- |
-| `POST /api/cuts/:id/renders` | editor | `{preset, chapter?, start?, end?}` -> 201 `Render` (queued); `preset` is `preview` or `final`; `chapter` or a `start`/`end` frame range, default the whole cut |
+| `POST /api/cuts/:id/renders` | editor | `{preset, chapter?, start?, end?}` -> 201 `Render` (queued); `preset` is `preview`, `final` or `master`; `chapter` or a `start`/`end` frame range, default the whole cut |
 | `GET /api/cuts/:id/renders` | viewer | `Render[]`, newest first |
 | `GET /api/renders/:rid` | viewer | `Render`: status, progress, URLs, the chapter manifest when ready |
 | `POST /api/renders/:rid/cancel` | editor | `Render` |

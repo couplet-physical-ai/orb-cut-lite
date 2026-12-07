@@ -76,9 +76,33 @@ class Estimates(unittest.TestCase):
         self.assertAlmostEqual(R.segment_bytes(ctx, sec, 1) / MB, 545, delta=60)
 
     def test_encoder_estimate(self):
-        # measured on ffmpeg 9 at 1080p final: 2 threads + lookahead 40 -> 439 MB, 1 + 20 -> 268, 18 + 40 -> 755
-        for t, la, got in ((2, 40, 439), (1, 20, 268), (18, 40, 755)):
-            self.assertAlmostEqual(R.encoder_bytes(1920, 1080, t, la) / MB, got, delta=0.1 * got)
+        # measured on Debian trixie's ffmpeg 7.1 with nothing queued in front of x264 (MiB, renderer/README.md)
+        for w, h, x264, t, la, got in ((3840, 2160, "medium", 1, 10, 624), (3840, 2160, "medium", 1, 15, 742),
+                                       (3840, 2160, "medium", 1, 30, 1090), (3840, 2160, "medium", 2, 15, 888),
+                                       (3840, 2160, "medium", 2, 30, 1235), (3840, 2160, "medium", 3, 30, 1313),
+                                       (3840, 2160, "slow", 1, 30, 1144), (3840, 2160, "slow", 2, 30, 1277),
+                                       (1920, 1080, "medium", 1, 15, 231), (1920, 1080, "medium", 3, 40, 440),
+                                       (960, 540, "veryfast", 3, 10, 107)):
+            est = R.encoder_bytes(w, h, t, la, x264, queued=0) / MB
+            self.assertAlmostEqual(est, got, delta=0.06 * got, msg=(w, x264, t, la))
+        # what ffmpeg 7.x queues in front of x264 when nothing holds it back: 2 threads, 30, 3840x2160 -> 1560
+        self.assertAlmostEqual(R.encoder_bytes(3840, 2160, 2, 30, queued=R.ENC_QUEUED) / MB, 1560, delta=0.06 * 1560)
+        # each look-ahead frame of a 4K picture: about 23 MiB
+        self.assertAlmostEqual((R.encoder_bytes(3840, 2160, 1, 31) - R.encoder_bytes(3840, 2160, 1, 30)) / MB, 23,
+                               delta=1)
+
+    def test_flow_slack(self):
+        self.assertEqual((R.flow_slack(3840, 2160), R.flow_slack(1920, 1080), R.flow_slack(160, 90), R.flow_slack(7680, 4320)),
+                         (4, 11, 32, 4))
+
+    def test_x264_delay(self):
+        # x264's i_delay (encoder.c) + 1 for ffmpeg's wrapper: the look-ahead (b-adapt 2: at least 4x the B-frames),
+        # frame threads - 1, the threaded look-ahead's B-frames + 1
+        self.assertEqual(R.x264_delay("medium", 1, 40), 41)
+        self.assertEqual(R.x264_delay("medium", 3, 40), 40 + 2 + 4 + 1)
+        self.assertEqual(R.x264_delay("veryfast", 2, 10), 10 + 1 + 4 + 1)
+        self.assertEqual(R.x264_delay("slow", 1, 10), 12 + 1)  # b-adapt 2 decides 12 frames ahead
+        self.assertEqual(R.x264_delay("slow", 1, 50), 51)
 
     def test_budget_from_the_environment(self):
         with mock.patch.dict(os.environ, {"ORB_RENDER_MEMORY_MB": "2048"}):
@@ -110,7 +134,7 @@ class Plan(unittest.TestCase):
         segs = R.segments(the_section(), 129, 259)
         self.assertEqual([b - a for a, b, _ in segs], [13] * 6 + [52])
         for cpus in (2, 12, 64):
-            p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=cpus)
+            p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=cpus, room=None)
             heavy = max(p.seg_bytes)
             self.assertEqual(p.seg_threads[-1], 1)  # the 8-layer segment decodes single-threaded
             self.assertEqual(p.enc_threads, 2, cpus)  # x264 at its floor, whatever the cores
@@ -126,11 +150,11 @@ class Plan(unittest.TestCase):
         ctx = ctx_for()
         a, b = layer(CARD, 0, 300, cid="a"), layer(CARD, 300, 600, cid="b")
         segs = R.segments([a, b], 0, 600)
-        p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=2)
+        p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=2, room=None)
         self.assertEqual((p.enc_threads, p.lookahead), (3, None))  # x264's own: 1.5 a core, the preset's lookahead
         self.assertEqual(p.seg_threads, [2, 2])
         self.assertLessEqual(sum(p.seg_bytes), p.seg_budget)  # the next one starts while the first streams
-        big = R.memory_plan(ctx, segs, "final", budget=8192 * MB, cpus=12)
+        big = R.memory_plan(ctx, segs, "final", budget=8192 * MB, cpus=12, room=None)
         self.assertEqual((big.enc_threads, big.lookahead, big.seg_threads), (18, None, [4, 4]))  # as before the budget
 
     def test_more_cores_never_mean_more_than_the_budget(self):
@@ -138,19 +162,180 @@ class Plan(unittest.TestCase):
         a = layer(CARD, 0, 300)
         segs = R.segments([a], 0, 300)
         for cpus in (1, 2, 4, 12, 64, 256):
-            p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=cpus)
+            p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=cpus, room=None)
             enc = R.encoder_bytes(1920, 1080, p.enc_threads, p.lookahead or 40)
             self.assertLessEqual(R.PY_MB * MB + 2 * ctx.frame_bytes + enc + max(p.seg_bytes), 900 * MB, cpus)
             self.assertLessEqual(p.enc_threads, max(1, cpus * 3 // 2))
             self.assertLessEqual(p.seg_threads[0], min(R.DEC_THREADS_MAX, cpus))
-        self.assertEqual(R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=1).enc_threads, 1)
+        self.assertEqual(R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=1, room=None).enc_threads, 1)
 
     def test_preview_keeps_its_lookahead(self):
         ctx = ctx_for(960, 540)
         segs = R.segments(the_section(), 129, 259)
-        p = R.memory_plan(ctx, segs, "preview", budget=900 * MB, cpus=2)
+        p = R.memory_plan(ctx, segs, "preview", budget=900 * MB, cpus=2, room=None)
         self.assertEqual((p.enc_threads, p.lookahead), (3, None))
-        self.assertEqual(R.memory_plan(ctx, segs, "preview", budget=256 * MB, cpus=2).lookahead, None)  # 10 < GOP
+        self.assertEqual(R.memory_plan(ctx, segs, "preview", budget=256 * MB, cpus=2, room=None).lookahead, None)  # 10 < GOP
+
+
+UHD = {"width": 3840, "height": 2160, "pix_fmt": "yuv420p", "codec": "h264"}
+
+
+def uhd_cut():
+    """Cut a9993305's shape: 3840x2160 at 60 fps, full-frame 4K H.264 plates cut together (one layer a segment)."""
+    ctx = ctx_for(3840, 2160, 60)
+    plates = [layer(UHD, 259 * k, 259 * (k + 1), cid=f"c{k}") for k in range(3)]
+    return ctx, R.segments(plates, 0, 259 * 3)
+
+
+class Plan4K(unittest.TestCase):
+    """cut-lite: a 3840x2160 picture. x264 alone needs 624 MiB at 1 thread and lookahead 10 there (1090 at 30): no
+    plan fits 900 MB, so the render runs at 1 thread within what the service has left, or is refused."""
+
+    def need(self, ctx, p, preset):
+        la = p.lookahead or R.PRESETS[preset]["lookahead"]
+        return R.PY_MB * MB + 2 * ctx.frame_bytes + R.encoder_bytes(3840, 2160, p.enc_threads, la,
+                                                                      R.PRESETS[preset]["x264"]) + max(p.seg_bytes)
+
+    def test_no_x264_setting_fits_900_mb(self):
+        ctx, segs = uhd_cut()
+        floor = R.PY_MB * MB + 2 * ctx.frame_bytes + R.encoder_bytes(3840, 2160, 1, 10) + R.segment_bytes(ctx, segs[0][2])
+        self.assertGreater(floor, 900 * MB)
+
+    def test_within_the_room_the_service_has(self):
+        ctx, segs = uhd_cut()
+        gop = R.gop_frames(60, "final")
+        for preset in ("final", "master"):
+            for cpus in (2, 12):
+                # today's server: a 1.86 GiB service, Node holding ~80 MiB, 250 MiB headroom
+                p = R.memory_plan(ctx, segs, preset, budget=900 * MB, cpus=cpus, room=1574 * MB)
+                self.assertTrue(p.over_budget)
+                self.assertEqual(p.enc_threads, 1, (preset, cpus))
+                self.assertGreaterEqual(p.lookahead, R.LOOKAHEAD_FLOOR)
+                self.assertLess(p.lookahead, gop)  # 4K on 2 GB: a little under the GOP's 30 frames
+                self.assertLessEqual(self.need(ctx, p, preset), 1574 * MB)
+                self.assertEqual(p.need, self.need(ctx, p, preset))
+                # the longest look-ahead that fits: one more frame would not
+                one_more = R.encoder_bytes(3840, 2160, 1, p.lookahead + 1, R.PRESETS[preset]["x264"])
+                self.assertGreater(R.PY_MB * MB + 2 * ctx.frame_bytes + one_more + max(p.seg_bytes), 1574 * MB)
+                self.assertEqual(p.seg_threads, [1, 1, 1])
+                self.assertEqual(p.flow_window, R.x264_delay(R.PRESETS[preset]["x264"], 1, p.lookahead) + 4)  # 32 MiB: 4 4K frames at least
+            # plenty of room (or a 4 GB server with the same budget): the preset's own look-ahead, still 1 thread
+            p = R.memory_plan(ctx, segs, preset, budget=900 * MB, cpus=2, room=3000 * MB)
+            self.assertEqual((p.enc_threads, p.lookahead, p.over_budget), (1, None, True))
+            # a budget that holds it (ORB_RENDER_MEMORY_MB raised with the server): as at 1080p
+            p = R.memory_plan(ctx, segs, preset, budget=4096 * MB, cpus=2, room=None)
+            self.assertFalse(p.over_budget)
+            self.assertEqual((p.enc_threads, p.lookahead), (3, None))
+
+    def test_refused_when_even_preview_look_ahead_does_not_fit(self):
+        ctx, segs = uhd_cut()
+        for preset in ("final", "master"):
+            with self.assertRaisesRegex(R.OrbError, r"needs about 1\.\d\d GB of memory \(3840x2160 at 60 fps, "
+                                        + preset + r": x264 with 1 thread and a 10-frame look-ahead\), more than "
+                                        r"this server can give a render now \(about 944 MB\)"):
+                R.memory_plan(ctx, segs, preset, budget=900 * MB, cpus=2, room=900 * MB)
+            with self.assertRaisesRegex(R.OrbError, r"about 0 MB"):
+                R.memory_plan(ctx, segs, preset, budget=900 * MB, cpus=2, room=-50 * MB)  # the service is full
+
+    def test_no_known_limit_runs_at_the_gop(self):
+        ctx, segs = uhd_cut()
+        p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=2, room=None)  # a Mac: over the budget, as before
+        self.assertEqual((p.enc_threads, p.lookahead, p.over_budget), (1, 30, True))
+
+    def test_more_cores_never_mean_more_than_the_room(self):
+        ctx, segs = uhd_cut()
+        for cpus in (1, 2, 4, 12, 64):
+            for room in (1300, 1574, 2000):
+                p = R.memory_plan(ctx, segs, "master", budget=900 * MB, cpus=cpus, room=room * MB)
+                self.assertLessEqual(p.need, room * MB, (cpus, room))
+
+    def test_1080p_is_unchanged(self):
+        ctx = ctx_for(1920, 1080, 60)
+        segs = R.segments([layer(CARD, 0, 259, cid="a"), layer(CARD, 259, 518, cid="b")], 0, 518)
+        for room in (None, 1574 * MB):
+            p = R.memory_plan(ctx, segs, "final", budget=900 * MB, cpus=2, room=room)
+            self.assertEqual((p.enc_threads, p.lookahead, p.over_budget), (3, None, False))
+            m = R.memory_plan(ctx, segs, "master", budget=900 * MB, cpus=2, room=room)
+            self.assertEqual((m.enc_threads, m.lookahead, m.over_budget), (3, None, False))
+            self.assertLessEqual(m.need, 900 * MB)
+
+
+class ServiceRoom(unittest.TestCase):
+    """service_room: the service's cgroup limit less what it holds that can't be reclaimed, less the headroom."""
+
+    def tree(self, files):
+        root = S.scratch() / "cg"
+        for rel, text in files.items():
+            f = root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        return root
+
+    def room(self, files, platform="linux"):
+        root = self.tree(files)
+        with mock.patch.object(R, "CGROUP_ROOT", root / "sys"), mock.patch.object(R, "PROC_SELF", root / "proc"), \
+                mock.patch.object(R.sys, "platform", platform):
+            return R.service_room()
+
+    def test_the_service_limit(self):
+        svc = "sys/system.slice/orb-cut-lite.service/"
+        files = {"proc/cgroup": "0::/system.slice/orb-cut-lite.service\n",
+                 "proc/status": "Name:\tpython3\nRssAnon:\t   20480 kB\n",
+                 svc + "memory.max": str(1904 * MB), svc + "memory.high": "max",
+                 svc + "memory.current": str(300 * MB),
+                 svc + "memory.stat": f"anon {80 * MB}\nfile {200 * MB}\nshmem {10 * MB}\n",
+                 "sys/system.slice/memory.max": "max"}
+        # used: 300 - 200 file + 10 shmem = 110, less this python's 20 = 90; 1904 - 90 - 250 headroom
+        self.assertEqual(self.room(files), (1904 - 90 - R.SERVICE_HEADROOM_MB) * MB)
+        files[svc + "memory.high"] = str(1740 * MB)  # the lower of high and max
+        self.assertEqual(self.room(files), (1740 - 90 - R.SERVICE_HEADROOM_MB) * MB)
+        files["sys/system.slice/memory.max"] = str(1024 * MB)  # a parent's lower limit wins
+        self.assertEqual(self.room(files), (1024 - 0 - R.SERVICE_HEADROOM_MB) * MB)  # its own usage files are absent
+
+    def test_no_limit(self):
+        self.assertIsNone(self.room({"proc/cgroup": "0::/a\n", "sys/a/memory.max": "max"}))
+        self.assertIsNone(self.room({"proc/cgroup": "1:memory:/a\n"}))  # cgroup v1
+        self.assertIsNone(self.room({}))
+        self.assertIsNone(self.room({"proc/cgroup": "0::/a\n", "sys/a/memory.max": "1000"}, platform="darwin"))
+        # a container's own namespace: the limit sits on its root
+        self.assertEqual(self.room({"proc/cgroup": "0::/\n", "sys/memory.max": str(2048 * MB),
+                                    "sys/memory.current": "0"}), (2048 - R.SERVICE_HEADROOM_MB) * MB)
+
+
+class EncoderFlow(unittest.TestCase):
+    """_EncoderFlow: frames go into the encoder only while fewer than its window are inside it."""
+
+    def test_follow_reads_the_progress(self):
+        flow = R._EncoderFlow(5)
+        flow.follow(iter([b"frame=0\n", b"fps=0.0\n", b"progress=continue\n", b"frame=7\n", b"frame=bad\n",
+                          b"frame=3\n", b"progress=end\n"]))
+        self.assertEqual((flow.encoded, flow.alive), (7, False))  # never goes back; ended with the stream
+
+    def test_wait_holds_writes_to_the_window(self):
+        flow, cancel = R._EncoderFlow(3), threading.Event()
+        flow.wait(2, cancel)  # 2 inside, window 3: at once
+        released = threading.Event()
+
+        def writer():
+            flow.wait(3, cancel)  # 3 inside: waits for one to come out
+            released.set()
+
+        th = threading.Thread(target=writer)
+        th.start()
+        self.assertFalse(released.wait(0.4))
+        flow.follow(iter([b"frame=1\n"]))  # one written out (and the stream ends)
+        self.assertTrue(released.wait(2))
+        th.join()
+
+    def test_cancel_and_stall(self):
+        flow, cancel = R._EncoderFlow(2), threading.Event()
+        cancel.set()
+        with self.assertRaises(R.Cancelled):
+            flow.wait(5, cancel)
+        flow = R._EncoderFlow(2, stall_s=0.3)  # nothing ever comes out: the window grows instead of a deadlock
+        flow.wait(5, threading.Event())
+        self.assertGreaterEqual(flow.window, 6)
+        self.assertGreaterEqual(flow.grown, 1)
 
 
 @unittest.skipUnless(S.HAVE_FFMPEG, "needs ffmpeg and ffprobe")
@@ -365,7 +550,8 @@ class RenderKeepsThePlan(unittest.TestCase):
 
         tmp = S.scratch()
         with mock.patch.object(R, "_Seg", Seg), mock.patch.object(R, "_read_full", read), \
-                mock.patch.object(R, "memory_budget", lambda: budget), mock.patch.object(R, "AHEAD", 4):
+                mock.patch.object(R, "memory_budget", lambda: budget), mock.patch.object(R, "AHEAD", 4), \
+                mock.patch.object(R, "service_room", lambda: None):
             r = R.render(staggered_doc(), S.media(), tmp, name="m", preset="final")
         self.assertEqual(live[0], 0)  # every segment process was ended
         self.assertEqual(S.count_frames(r["path"]), (60, "30/1"))
@@ -378,8 +564,25 @@ class RenderKeepsThePlan(unittest.TestCase):
         self.assertGreater(roomy_peak, 1)
         self.assertEqual(tight_peak, 1)
         self.assertEqual(tight["memory"].seg_threads, [1] * 5)
-        self.assertEqual(tight["memory"].enc_threads, min(2, max(1, R.cpu_count() * 3 // 2)))
+        self.assertEqual(tight["memory"].enc_threads, 1)  # over any budget: 1 x264 thread
+        self.assertTrue(tight["memory"].over_budget)
         self.assertEqual(tight_pics, roomy_pics)  # the composited frames, bit for bit
+
+    def test_a_window_smaller_than_x264s_delay_widens_and_keeps_the_pictures(self):
+        """The flow control never deadlocks: with a window of 1 (x264 needs 40 frames before it gives one back) the
+        writes stall, the window grows, the render finishes with the same pictures."""
+        _r, _p, pics = self.run_with(8192 * MB)
+        real = R._EncoderFlow
+        flows = []
+
+        def tiny(_window):
+            flows.append(real(1, stall_s=0.3))
+            return flows[-1]
+
+        with mock.patch.object(R, "_EncoderFlow", tiny):
+            _r2, _p2, pics2 = self.run_with(8192 * MB)
+        self.assertEqual(pics2, pics)
+        self.assertGreaterEqual(flows[0].grown, 1)
 
 
 if __name__ == "__main__":

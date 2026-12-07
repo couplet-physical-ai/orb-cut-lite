@@ -11,7 +11,10 @@
 import type { AudioLevels, RenderManifest } from "../model/types";
 import type { IsoTime, Person, Uuid } from "./common";
 
-export type RenderPreset = "preview" | "final";
+/** preview: at most 960 wide, fast; final: full size, x264 medium CRF 20; master: full size, an upload master
+ * for X / YouTube (x264 slow CRF 15, a much higher bitrate cap, AAC 320k). renderer/README.md has the details. */
+export type RenderPreset = "preview" | "final" | "master";
+export const RENDER_PRESETS: readonly RenderPreset[] = ["preview", "final", "master"];
 export type RenderStatus = "queued" | "rendering" | "uploading" | "ready" | "failed" | "cancelled";
 export type ProgressUnit = "frames" | "bytes" | "files" | "permille";
 

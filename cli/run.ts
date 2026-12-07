@@ -216,9 +216,9 @@ function confirmQuestion(p: Prepared): string {
 export async function runCapability(ctx: Ctx, p: Prepared): Promise<number> {
   const { cap, spec } = p.entry;
   // local switches that are input presets
-  if (p.local.final === true && p.local.preview === true) throw new UsageError(`${p.name}: --final and --preview contradict each other; pick one.`, "--preset final or --preset preview says the same.");
-  if (p.local.final === true) p.input.preset = "final";
-  if (p.local.preview === true) p.input.preset = "preview";
+  const presetFlags = (["preview", "final", "master"] as const).filter((k) => p.local[k] === true);
+  if (presetFlags.length > 1) throw new UsageError(`${p.name}: ${presetFlags.map((k) => `--${k}`).join(" and ")} contradict each other; pick one.`, "--preset preview, --preset final or --preset master says the same.");
+  if (presetFlags.length) p.input.preset = presetFlags[0];
   if (p.local.opus === true) p.input.model = "opus";
   if (cap.name === "cut_doc_put") unwrapDoc(p.input);
   if (p.local.out === "-" && ctx.flags.json) throw new UsageError(`${p.name}: --json and -o - both write to stdout; pick one.`, "With --json, -o FILE saves it and the JSON says {file}.");

@@ -142,7 +142,7 @@ export const MediaOut = z.looseObject({
 export const RenderOut = z.looseObject({
   id: z.string(),
   cut_id: z.string(),
-  preset: z.enum(["preview", "final"]).describe("preview (fast, small) or final (full quality)"),
+  preset: z.enum(["preview", "final", "master"]).describe("preview (fast, small), final (full quality) or master (upload quality)"),
   status: z.enum(["queued", "rendering", "uploading", "ready", "failed", "cancelled"]).describe("queued (waiting its turn), rendering, uploading (storing the file), ready (download it), failed (see error) or cancelled"),
   done: z.boolean().describe("ready, failed or cancelled"),
   progress: z.looseObject({ step: z.number(), steps: z.number(), label: z.string(), done: z.number(), total: z.number(), unit: z.string(), percent: z.number().nullable() }).nullable(),

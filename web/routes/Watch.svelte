@@ -13,7 +13,7 @@
   import BayIcon from "../cut/bay/BayIcon.svelte";
   import { api, ApiFailure, withAs } from "../lib/api";
   import { desktop, exportFileName, type DesktopDownloadHandle } from "../lib/desktop.svelte";
-  import { bytes, clockDuration, stamp } from "../lib/format";
+  import { bytes, clockDuration, presetLabel, stamp } from "../lib/format";
   import { renderDone, renderFraction, renderLine } from "../lib/status";
 
   let { rid }: { rid: string } = $props();
@@ -131,7 +131,7 @@
             <div class="title">
               <h1>{cutName || "Export"}</h1>
               <p class="sub">
-                {render.preset === "final" ? "Final" : "Preview"}
+                {presetLabel(render.preset)}
                 {#if render.chapter && chapters.length === 1}· {chapters[0].name}{/if}
                 {#if render.duration_frames && render.fps}· {clockDuration(render.duration_frames, render.fps)}{/if}
                 {#if render.width && render.height}· {render.width}×{render.height}{/if}

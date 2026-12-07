@@ -57,6 +57,7 @@ ocl edit add-clip intro.mp4 --track V1 --at 0 --duration 8s
 ocl edit title "Hello" --preset lower-third --at 0.5s
 ocl storyboard -o board.jpg                # look at the result
 ocl export --final -o teaser.mp4
+ocl export --master -o teaser-master.mp4   # upload quality for X / YouTube
 ocl undo                                   # your last batch, if you change your mind
 ```
 
