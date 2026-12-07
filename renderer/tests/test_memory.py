@@ -582,7 +582,8 @@ class RenderKeepsThePlan(unittest.TestCase):
         with mock.patch.object(R, "_EncoderFlow", tiny):
             _r2, _p2, pics2 = self.run_with(8192 * MB)
         self.assertEqual(pics2, pics)
-        self.assertGreaterEqual(flows[0].grown, 1)
+        if R.ffmpeg_major() >= 6:  # 5.1 counts the frames it hands x264, not those it writes: it never waits on x264
+            self.assertGreaterEqual(flows[0].grown, 1)
 
 
 if __name__ == "__main__":

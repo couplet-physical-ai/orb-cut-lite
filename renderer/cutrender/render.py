@@ -876,7 +876,8 @@ class _EncoderFlow:
     writes a frame into its stdin only while fewer than `window` (x264's own delay + flow_slack) are inside it.
     The frames and their order are the same; only when they are written changes. If the count stops while a write
     waits (an ffmpeg that counts differently, a delay this misses), the window grows after FLOW_STALL_S: it slows a
-    render down at worst, never deadlocks it."""
+    render down at worst, never deadlocks it. ffmpeg 5.1 (single-threaded, no such queues) counts the frames it
+    hands x264 instead, so there the window only ever holds back frames ffmpeg has not read yet."""
 
     def __init__(self, window, stall_s=FLOW_STALL_S):
         self.window = max(1, int(window))
