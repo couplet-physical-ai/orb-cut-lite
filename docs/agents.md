@@ -148,13 +148,13 @@ as JSON; nothing prompts when there is no terminal. See [The command line](cli.m
 - **Live collaboration**: there is no save. Every write lands in the live timeline at once and
   everyone in the cut sees it, with your name and "(via MCP)" or "(via CLI)" in the activity
   feed. `cut_presence` shows who is in the cut and where their playheads are.
-- **You show up in the cut**: every call you make on a cut puts your agent in it for the people
-  watching, as "Felipe's agent · phi on my laptop" (your key's name; "via MCP" / "via CLI"
-  without one) with your face and an agent badge, in its own colour. Its playhead sits where you
-  last worked: the first frame your last edit changed, or the frame you looked at with
-  `cut_frame` / `cut_storyboard`; the clips your last edit touched are outlined. It leaves about
-  25 s after your last call, and at once when you revoke the key. Name your keys after the
-  agent or machine (`POST /api/keys` `name`) so people can tell them apart.
+- **You show up in the cut**: every call you make on an existing cut (except `cut_delete`) puts
+  your agent in it for the people watching, as "Felipe's agent · phi on my laptop" (your key's
+  name; "via MCP" / "via CLI" without one) with your face and an agent badge, in its own colour.
+  Its playhead sits where you last worked: the first frame your last edit changed, or the frame
+  you looked at with `cut_frame` / `cut_storyboard`; the clips your last edit touched are
+  outlined. It leaves about 25 s after your last call, and at once when you revoke the key. Name
+  your keys after the agent or machine (`POST /api/keys` `name`) so people can tell them apart.
 
 ## Look before you edit
 

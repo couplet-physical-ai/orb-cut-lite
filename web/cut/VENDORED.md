@@ -181,11 +181,12 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
 ### People's agents in the cut (2026-12-07)
 
 28. **MCP / CLI agents as participants.** `lib/api.ts` `PresenceEntry` gains `tag` (the playhead
-    tag when it is not the initials / "Agent": "FA agent"). `Timeline.svelte`: a peer playhead's
-    hover text is `peerTitle(p)` (web/lib/presence.ts: "Felipe's agent · phi on my laptop is here").
-    `controller.svelte.ts` `onRemote`: a write whose summary ends " (via MCP)" / " (via CLI)" while
-    that person's agent is in the cut toasts as the agent ("Felipe's agent trimmed …", its colour,
-    the agent mark, the suffix dropped), to its owner too.
+    tag when it is not the initials / "Agent": "FA agent") and `RemoteChangeSignal` gains `agentKey`
+    (the activity entry's `agent_key`). `Timeline.svelte`: a peer playhead's hover text is
+    `peerTitle(p)` (web/lib/presence.ts: "Felipe's agent · phi on my laptop is here").
+    `controller.svelte.ts` `onRemote`: a write with an `agentKey` while that key's agent
+    (`<email>#agent:<key>`) is in the cut toasts as the agent ("Felipe's agent trimmed …", its
+    colour, the agent mark, the " (via MCP)" suffix dropped), to its owner too.
 
 ## Tests
 

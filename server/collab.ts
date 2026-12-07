@@ -121,6 +121,8 @@ export interface ServerOrigin {
   /** agents: the person who asked */
   on_behalf_of?: string | null;
   run_id?: string | null;
+  /** a person's agent through MCP / the CLI: the key's tag (auth.ts `keyTag`, its presence's `agent.key`) */
+  agent_key?: string | null;
 }
 
 /** the system writer (jobs, info, seeding, merge repairs) */
@@ -195,6 +197,9 @@ export const SERVER_OWNED_CLOSE: CloseSpec = { code: 1008, reason: "Only the ser
 export const SERVER_OWNED_LOCKOUT: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "Too many changes to parts of this cut only the server writes; try again in a few minutes." };
 /** how many server-owned writes per person and cut before the lockout, and over what window */
 export const SERVER_OWNED_LIMIT = { strikes: 3, windowMs: 10 * 60_000 };
+/** log entry fields only the server writes: a browser's entries lose them */
+const SERVER_LOG_FIELDS = ["on_behalf_of", "run_id", "agent_key"] as const;
+
 /** a revoked personal key's connections */
 export const KEY_REVOKED_CLOSE: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "The personal key this connection used was revoked." };
 
@@ -611,12 +616,19 @@ function keyRevoked(user: Caller | undefined): boolean {
   return !!user?.keyId && revokedKeys.has(user.keyId);
 }
 
+/** the key was revoked while this process runs */
+export function isKeyRevoked(keyId: string): boolean {
+  return revokedKeys.has(keyId);
+}
+
 /**
  * A personal key was revoked: close every live connection it opened (on every cut) with
- * `KEY_REVOKED_CLOSE` (4403, no reconnect). Returns how many were closed.
+ * `KEY_REVOKED_CLOSE` (4403, no reconnect), and take its agent (server participant `key:<id>`,
+ * capabilities/presence.ts) out of every cut. Returns how many connections were closed.
  */
 export function closeKeyConnections(keyId: string): number {
   revokedKeys.add(keyId);
+  for (const cut of [...serverPresence.keys()]) setServerPresence(cut, `key:${keyId}`, null);
   let n = 0;
   for (const set of liveConns.values())
     for (const c of [...set])
@@ -947,7 +959,7 @@ function policeLog(document: Document, cutId: string, tr: Y.Transaction, conn: C
     junk.length > 0 ||
     restore.length > 0 ||
     log.length > LOG_CAP ||
-    fresh.some((m) => Object.entries(want).some(([k, v]) => m.get(k) !== v) || (m.get("on_behalf_of") ?? null) !== null || (m.get("run_id") ?? null) !== null);
+    fresh.some((m) => Object.entries(want).some(([k, v]) => m.get(k) !== v) || SERVER_LOG_FIELDS.some((k) => (m.get(k) ?? null) !== null));
   if (!needs) return;
   document.transact(() => {
     for (const r of restore) {
@@ -956,7 +968,7 @@ function policeLog(document: Document, cutId: string, tr: Y.Transaction, conn: C
     }
     for (const m of fresh) {
       for (const [k, v] of Object.entries(want)) if (m.get(k) !== v) m.set(k, v);
-      for (const k of ["on_behalf_of", "run_id"]) if ((m.get(k) ?? null) !== null) m.delete(k);
+      for (const k of SERVER_LOG_FIELDS) if ((m.get(k) ?? null) !== null) m.delete(k);
     }
     for (const i of junk.sort((a, b) => b - a)) if (i < log.length) log.delete(i, 1);
     if (log.length > LOG_CAP) log.delete(0, log.length - LOG_CAP);
@@ -1255,7 +1267,7 @@ export async function withCutDoc<T>(cutId: string, origin: ServerOrigin, fn: (yd
 
 /** the log entry for a write by `origin` */
 export function logEntryFor(origin: ServerOrigin, summary: string): Omit<LogEntry, "id" | "at"> {
-  return { by: origin.by, name: origin.name, summary, kind: origin.kind, on_behalf_of: origin.on_behalf_of ?? null, run_id: origin.run_id ?? null };
+  return { by: origin.by, name: origin.name, summary, kind: origin.kind, on_behalf_of: origin.on_behalf_of ?? null, run_id: origin.run_id ?? null, ...(origin.agent_key ? { agent_key: origin.agent_key } : {}) };
 }
 
 /**

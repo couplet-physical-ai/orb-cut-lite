@@ -263,7 +263,7 @@ AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, 
   `windowMs` (10 min) by one person on one cut: `SERVER_OWNED_LOCKOUT` (4403) and
   `onAuthenticate` refuses them on that cut until the window ends; one log line per offender.
 - Activity log: entries a client connection adds are rewritten to its user (`by`, `name`,
-  `kind: "human"`, `on_behalf_of` / `run_id` removed), non-`Y.Map` elements it adds are deleted,
+  `kind: "human"`, `on_behalf_of` / `run_id` / `agent_key` removed), non-`Y.Map` elements it adds are deleted,
   key changes to existing entries are restored, and the log is trimmed to `LOG_CAP`. Readers
   (`readLog`, `lastLog`, `readChat`, `readJobs`) normalize anyway: strings coerced, entries
   without an id (or a valid role/kind/state) dropped, duplicate ids keep the first.
@@ -436,9 +436,12 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   out-point trim from the cut point), the frame it looked at (`cut_frame`, the first
   `cut_storyboard` cell), else where it was (first: its owner's playhead, else 0); `selection` =
   the clips its last real edit touched; `tool` = a short verb (editing, looking, exporting, …,
-  "planning" for a dry run). It stays while calls run or keep coming and leaves
-  `agentPresenceTuning.lingerMs` (25 s) after the last one ends, at once on key revoke
-  (`dropKeyPresence`). Presence never fails a call. `cut_presence` / `cut_get` `people[]` carry
+  "planning" for a dry run) and `agent.via` / `client` from its newest running call, else its last
+  finished one (an idempotent replay moves nothing). It stays while calls run or keep coming and
+  leaves `agentPresenceTuning.lingerMs` (25 s) after the last one ends, at once on key revoke
+  (`closeKeyConnections`, every revocation path; a call in flight never brings it back). Its
+  writes' activity entries carry `agent_key` (the same tag; `ServerOrigin.agent_key`), which the
+  editor matches to the participant for "Felipe's agent trimmed …". Presence never fails a call. `cut_presence` / `cut_get` `people[]` carry
   `via`, `client`, `doing`, `this_key` (the calling key's agent); the web shows it in the top bar
   (owner's face + agent badge) and as a peer playhead tagged "FA agent".
 - **Idempotency** (`server/capabilities/idempotency.ts`, table `idempotency_keys`): scope = caller

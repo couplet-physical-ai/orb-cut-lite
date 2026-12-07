@@ -1091,7 +1091,7 @@ Tool: [`media_delete`](mcp.md#media_delete) (needs editor). Asks before it acts 
 ocl media rm old-take.mp4 --yes
 ```
 
-`--json` prints `{"deleted": …, "id": …, "name": …, "clips_removed": …, "batch_id": …}`. Exit codes: `0`, `1`, `2`, `3`, `4`, `5`.
+`--json` prints `{"deleted": …, "id": …, "name": …, "clips_removed": …, "batch_id": …, "changes": …}`. Exit codes: `0`, `1`, `2`, `3`, `4`, `5`.
 
 ### ocl media download
 

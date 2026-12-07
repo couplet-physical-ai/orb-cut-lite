@@ -146,19 +146,23 @@ describe("BayController + MockCutSession", () => {
     ctl.destroy();
   });
 
-  it("a write through MCP / the CLI while that person's agent is here is the agent's, mine included", () => {
+  it("a write by a person's agent (its key's tag) while that agent is here is the agent's, mine included", () => {
     const s = new MockCutSession({ latency: 1 });
     const ctl = new BayController(s);
-    s.presence = [{ email: "felipe@exowatt.com#agent:k1", name: "Felipe's agent · phi on my laptop", picture: null, frame: 120, selection: [], at: Date.now(), color: "#8C93F8", kind: "agent", tag: "FA agent" }];
-    s.simulateRemote((d) => applyEdit(d as unknown as CutDoc, setScene(d as unknown as CutDoc, "s_arrival01", { name: "Landing" })!) as never, "felipe@exowatt.com", "renamed a scene (via MCP)");
-    ctl.onRemote();
-    const t = ctl.toasts.at(-1)!;
-    expect(t).toMatchObject({ tone: "remote", text: "Felipe's agent renamed a scene", whoLabel: "Felipe's agent", color: "#8C93F8", agent: true });
-    // my own write in another tab, not through MCP: no toast for me (as before)
-    s.presence = [];
+    const mine = { email: "felipe@exowatt.com#agent:k1", name: "Felipe's agent · phi on my laptop", picture: null, frame: 120, selection: [], at: Date.now() - 5000, color: "#8C93F8", kind: "agent" as const, tag: "FA agent" };
+    // my other agent (another key) read the cut more recently: the write is still k1's
+    const other = { ...mine, email: "felipe@exowatt.com#agent:k2", name: "Felipe's agent · Claude Code", color: "#EC8DCF", at: Date.now() };
+    s.presence = [mine, other];
+    const remote = (name: string, summary: string, agentKey: string | null) => {
+      s.simulateRemote((d) => applyEdit(d as unknown as CutDoc, setScene(d as unknown as CutDoc, "s_arrival01", { name })!) as never, "felipe@exowatt.com", summary);
+      s.remoteChanges = { ...s.remoteChanges, agentKey };
+      ctl.onRemote();
+    };
+    remote("Landing", "renamed a scene (via MCP)", "k1");
+    expect(ctl.toasts.at(-1)!).toMatchObject({ tone: "remote", text: "Felipe's agent renamed a scene", whoLabel: "Felipe's agent", color: "#8C93F8", agent: true });
+    // my own write in another tab (no key tag): no toast for me (as before)
     const before = ctl.toasts.length;
-    s.simulateRemote((d) => applyEdit(d as unknown as CutDoc, setScene(d as unknown as CutDoc, "s_arrival01", { name: "Arrival" })!) as never, "felipe@exowatt.com", "renamed a scene");
-    ctl.onRemote();
+    remote("Arrival", "renamed a scene", null);
     expect(ctl.toasts.length).toBe(before);
     ctl.destroy();
   });

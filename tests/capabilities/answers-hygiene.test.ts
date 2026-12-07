@@ -89,7 +89,7 @@ describe("item 9: not_found says the fix in its message", () => {
     const names = new Set<string>([...caps.map((c) => c.name), ...Object.keys(LEGACY_TOOL_NAMES), ...ERROR_CODE_NAMES]);
     const TOOL = /\b(?:cut|media|render|version|share|key|agent|chat|people)_[a-z_]+[a-z]\b|\bwhoami\b/g;
     // field names and other identifiers that look like tools but are not
-    const NOT_TOOLS = new Set(["cut_id", "media_id", "render_id", "agent_run", "key_id", "share_url", "media_kind", "chat_id", "cut_ref", "media_ref", "agent_runs", "cut_members", "media_frames", "agent_person", "render_url", "cut_url", "media_url", "share_link", "key_prefix", "cut_access", "cut_info", "cut_doc", "media_list_", "people_hits", "version_n", "cut_name", "media_name", "render_preset", "key_name", "cut_summary", "chat_message", "agent_models", "agent_limits", "agent_color", "render_watch", "media_status", "render_status", "cut_presence_"]);
+    const NOT_TOOLS = new Set(["cut_id", "media_id", "render_id", "agent_run", "key_id", "share_url", "media_kind", "chat_id", "cut_ref", "media_ref", "agent_runs", "cut_members", "media_frames", "agent_person", "render_url", "cut_url", "media_url", "share_link", "key_prefix", "cut_access", "cut_info", "cut_doc", "media_list_", "people_hits", "version_n", "cut_name", "media_name", "render_preset", "key_name", "cut_summary", "chat_message", "agent_models", "agent_limits", "agent_color", "render_watch", "media_status", "render_status", "cut_presence_", "agent_key"]);
     const bad: string[] = [];
     const check = (where: string, text: unknown) => {
       if (typeof text !== "string") return;

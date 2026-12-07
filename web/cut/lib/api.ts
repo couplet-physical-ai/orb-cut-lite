@@ -49,6 +49,8 @@ export interface RemoteChangeSignal {
   name?: string | null;
   kind?: "human" | "agent" | null;
   onBehalfOf?: string | null;
+  /** Orb Cut Lite: a person's agent through MCP / the CLI wrote it: its key's tag (its presence entry is `<email>#agent:<tag>`) */
+  agentKey?: string | null;
 }
 
 export interface RebaseArgs {

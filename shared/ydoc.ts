@@ -430,6 +430,7 @@ export function normalizeLogEntry(raw: unknown): LogEntry | null {
   const out: LogEntry = { id, by: text(o.by), name: text(o.name), summary: text(o.summary), at: num(o.at, 0), kind: o.kind === "agent" ? "agent" : "human" };
   if ("on_behalf_of" in o) out.on_behalf_of = optText(o.on_behalf_of);
   if ("run_id" in o) out.run_id = optText(o.run_id);
+  if ("agent_key" in o) out.agent_key = optText(o.agent_key);
   return out;
 }
 

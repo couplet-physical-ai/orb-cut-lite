@@ -14,16 +14,18 @@
  *   they have the cut open, else 0. `selection` = the clips its last edit touched; `tool` = a short
  *   verb (editing, looking, exporting, …);
  * - it stays while calls keep coming (a call in flight keeps it, however long it waits) and leaves
- *   `agentPresenceTuning.lingerMs` (25 s) after the last one ends, or at once when the key is
- *   revoked (`dropKeyPresence`).
+ *   `agentPresenceTuning.lingerMs` (25 s) after the last one ends; what it is doing and through
+ *   what (MCP / CLI) are its newest running call's, else its last finished call's;
+ * - a revoked key's agent leaves at once: `closeKeyConnections` (collab.ts, every revocation path)
+ *   takes its server presence out, and a visit of a revoked key never shows it again.
  *
  * `callCapability` (dispatch.ts) opens a visit after the cut resolved and closes it with the
  * result (or null on failure). Presence never fails a call: errors are logged and swallowed.
  */
-import { createHash } from "node:crypto";
 import { externalAgentColor, externalAgentName, normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import type { CapabilityResult } from "../../shared/capabilities/types";
-import { presenceOf, setServerPresence } from "../collab";
+import { keyTag } from "../auth";
+import { isKeyRevoked, presenceOf, setServerPresence } from "../collab";
 import type { ServerContext } from "./context";
 import { callerPresence } from "./out";
 
@@ -76,13 +78,25 @@ const VERBS: Record<string, string> = {
   cut_presence: "checking who is here",
 };
 
+/** one call's activity: what it does, through what, with which client */
+interface Doing {
+  tool: string;
+  via: "mcp" | "cli";
+  client: string | null;
+}
+
 interface Visit {
   cutId: string;
   keyId: string;
   state: AwarenessState;
-  inflight: number;
+  /** the calls running now, by call number (newest = highest) */
+  calls: Map<number, Doing>;
+  /** the last call that finished */
+  last: Doing | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
+
+let callSeq = 0;
 
 const visits = new Map<string, Visit>();
 const visitKey = (cutId: string, keyId: string) => `${cutId}|${keyId}`;
@@ -90,13 +104,16 @@ const visitKey = (cutId: string, keyId: string) => `${cutId}|${keyId}`;
 /** the `setServerPresence` key of a personal key's agent */
 export const agentPresenceKey = (keyId: string): string => `key:${keyId}`;
 
-/** an opaque, stable tag of a key (never the key id itself): `agent.key` in awareness */
-export function keyTag(keyId: string): string {
-  return createHash("sha256").update(`ocl-agent:${keyId}`).digest("hex").slice(0, 12);
-}
+export { keyTag };
 
+/** the key's name as a label: one line, no control characters (it reaches other people's terminals through `ocl who`), capped */
 function clientOf(name: string | null | undefined): string | null {
-  const n = (name ?? "").replace(/\s+/g, " ").trim();
+  const n = Array.from((name ?? "").replace(/\s+/g, " "), (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || (code >= 127 && code <= 159) ? "" : ch;
+  })
+    .join("")
+    .trim();
   if (!n) return null;
   const max = agentPresenceTuning.maxClient;
   return n.length > max ? `${n.slice(0, max - 1).trimEnd()}…` : n;
@@ -185,10 +202,19 @@ function arm(k: string, v: Visit): void {
   if (v.timer) clearTimeout(v.timer);
   v.timer = setTimeout(() => {
     v.timer = null;
-    if (v.inflight > 0) return; // a call is still running: the end of it re-arms
+    if (v.calls.size > 0) return; // a call is still running: the end of it re-arms
     leave(k);
   }, agentPresenceTuning.lingerMs);
   v.timer.unref?.();
+}
+
+/** what the agent shows: its newest running call, else its last finished one */
+function showDoing(v: Visit): void {
+  let id = -1;
+  for (const n of v.calls.keys()) if (n > id) id = n;
+  const d = v.calls.get(id) ?? v.last;
+  if (!d) return;
+  v.state = { ...v.state, tool: d.tool, agent: { ...v.state.agent!, client: d.client, via: d.via } };
 }
 
 export interface AgentVisit {
@@ -206,44 +232,47 @@ export function agentVisit(ctx: ServerContext, cutId: string, tool: string, opts
   if (who.auth !== "key" || !who.keyId || NO_PRESENCE.has(tool)) return null;
   try {
     const keyId = who.keyId;
+    if (isKeyRevoked(keyId)) return null; // revoked while this call was on its way
     const k = visitKey(cutId, keyId);
     const tag = keyTag(keyId);
     let v = visits.get(k);
-    const doing = verbOf(tool, opts.write, opts.dry);
+    const doing: Doing = { tool: verbOf(tool, opts.write, opts.dry), via: ctx.via, client: clientOf(who.keyName) };
     if (!v) {
       const owner = callerPresence(presenceOf(cutId), who.email);
       const email = who.email.toLowerCase();
       v = {
         cutId,
         keyId,
-        inflight: 0,
+        calls: new Map(),
+        last: null,
         timer: null,
         state: {
           user: { email, name: externalAgentName(who.name, email), picture: who.picture ?? null, color: externalAgentColor(tag, takenColors(cutId, tag)), kind: "agent" },
           frame: owner.playhead ?? 0,
           selection: [],
           playing: false,
-          tool: doing,
+          tool: doing.tool,
           view: "edit",
           run_id: null,
-          agent: { owner: who.name || email, client: clientOf(who.keyName), via: ctx.via, key: tag },
+          agent: { owner: who.name || email, client: doing.client, via: doing.via, key: tag },
         },
       };
       visits.set(k, v);
     } else {
-      // the owner's profile may have changed (a Bingo answer arrived); the client may be the other one
+      // the owner's profile may have changed (a Bingo answer arrived)
       v.state = {
         ...v.state,
         user: { ...v.state.user, name: externalAgentName(who.name, v.state.user.email), picture: who.picture ?? v.state.user.picture },
-        tool: doing,
-        agent: { owner: who.name || v.state.user.email, client: clientOf(who.keyName), via: ctx.via, key: tag },
+        agent: { ...v.state.agent!, owner: who.name || v.state.user.email },
       };
     }
-    v.inflight++;
+    const call = ++callSeq;
+    v.calls.set(call, doing);
     if (v.timer) {
       clearTimeout(v.timer);
       v.timer = null;
     }
+    showDoing(v);
     announce(v);
     const visit = v;
     let ended = false;
@@ -252,14 +281,17 @@ export function agentVisit(ctx: ServerContext, cutId: string, tool: string, opts
         if (ended) return;
         ended = true;
         try {
-          visit.inflight = Math.max(0, visit.inflight - 1);
-          if (visits.get(k) !== visit) return; // revoked or cleared meanwhile
+          visit.calls.delete(call);
+          if (visits.get(k) !== visit) return; // cleared meanwhile
+          if (isKeyRevoked(keyId)) return leave(k);
+          visit.last = doing;
           const where = result ? whereFrom(tool, opts.write, result.data) : {};
           // a dry run moves it to where it plans to edit; only a real edit selects the clips
           const selection = where.selection && !opts.dry ? where.selection : null;
-          visit.state = { ...visit.state, ...(where.frame !== undefined ? { frame: where.frame } : {}), ...(selection ? { selection } : {}), tool: doing };
+          visit.state = { ...visit.state, ...(where.frame !== undefined ? { frame: where.frame } : {}), ...(selection ? { selection } : {}) };
+          showDoing(visit);
           announce(visit);
-          if (!visit.inflight) arm(k, visit);
+          if (!visit.calls.size) arm(k, visit);
         } catch (err) {
           console.warn("[presence] could not move an agent:", (err as Error).message);
         }
@@ -271,7 +303,7 @@ export function agentVisit(ctx: ServerContext, cutId: string, tool: string, opts
   }
 }
 
-/** a revoked key's agent leaves every cut at once */
+/** a key's agent leaves every cut at once (and its visits end) */
 export function dropKeyPresence(keyId: string): void {
   for (const [k, v] of [...visits]) if (v.keyId === keyId) leave(k);
 }

@@ -16,6 +16,7 @@
  *
  * The same resolution runs for HTTP requests and for WebSocket upgrades (/collab).
  */
+import { createHash } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from "jose";
 import type { Context, MiddlewareHandler } from "hono";
 import { looksLikeApiKey } from "../shared/protocol/keys";
@@ -42,6 +43,16 @@ export interface Caller {
   nameSource?: NameSource;
   /** where `picture` came from (null / absent: no picture, or inferred) */
   pictureSource?: PictureSource | null;
+}
+
+/** an opaque, stable tag of a personal key (never the key id itself): its agent's `agent.key` in awareness and `agent_key` in the activity log */
+export function keyTag(keyId: string): string {
+  return createHash("sha256").update(`ocl-agent:${keyId}`).digest("hex").slice(0, 12);
+}
+
+/** the caller's key tag when it calls with a personal key (its agent's identity in a cut), else null */
+export function agentKeyOf(caller: Pick<Caller, "auth" | "keyId">): string | null {
+  return caller.auth === "key" && caller.keyId ? keyTag(caller.keyId) : null;
 }
 
 export type HeaderSource = Pick<Headers, "get">;

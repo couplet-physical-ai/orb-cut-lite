@@ -12,7 +12,7 @@ import type { Caller } from "../../server/auth";
 import type { ServerContext } from "../../server/capabilities/context";
 import { agentPresenceKey, agentPresenceTuning, agentVisit, dropKeyPresence, keyTag, resetAgentPresenceForTests, whereFrom } from "../../server/capabilities/presence";
 import { presenceOut } from "../../server/capabilities/out";
-import { presenceOf, setServerPresence } from "../../server/collab";
+import { closeKeyConnections, presenceOf, setServerPresence } from "../../server/collab";
 
 const felipe: Caller = { email: "Felipe@Exowatt.com", name: "Felipe Arce", picture: "https://x/felipe.jpg", auth: "key", keyId: "key-1", keyName: "phi on my laptop" };
 const ctx = (who: Partial<Caller> = {}, via: "mcp" | "cli" = "mcp"): ServerContext => {
@@ -91,6 +91,8 @@ describe("people's agents in the cut", () => {
     // the out-point trim changes the cut from 150 on; the move from 240 on
     expect(whereFrom("cut_edit", true, { changes })).toEqual({ frame: 150, selection: ["c_b", "c_c"] });
     expect(whereFrom("cut_edit", true, { changes: [] })).toEqual({});
+    // media_delete (force): to the first removed clip, nothing left selected
+    expect(whereFrom("media_delete", true, { clips_removed: ["c_x"], changes: [{ kind: "clip", id: "c_x", action: "removed", before: { start: 240, end: 300 }, after: null }] })).toEqual({ frame: 240, selection: [] });
     expect(whereFrom("cut_storyboard", false, { cells: [{ frame: 33 }, { frame: 66 }] })).toEqual({ frame: 33 });
     agentVisit(ctx(), cut, "cut_edit", { write: true, dry: false })!.done(ok({ changes }));
     expect(states(cut)[0]).toMatchObject({ frame: 150, selection: ["c_b", "c_c"], tool: "editing" });
@@ -134,7 +136,7 @@ describe("people's agents in the cut", () => {
     expect(states(cut)).toHaveLength(0);
   });
 
-  it("a revoked key's agent leaves every cut at once", () => {
+  it("dropKeyPresence takes a key's agent out of every cut", () => {
     const a = newCut();
     const b = newCut();
     agentVisit(ctx(), a, "cut_get", { write: false, dry: false })!.done(ok({}));
@@ -143,6 +145,43 @@ describe("people's agents in the cut", () => {
     dropKeyPresence("key-1");
     expect(states(a).map((s) => s.agent?.key)).toEqual([keyTag("key-2")]);
     expect(states(b)).toHaveLength(0);
+  });
+
+  it("revoking a key (every path: closeKeyConnections) takes its agent out, and a call still in flight never brings it back", () => {
+    const a = newCut();
+    const b = newCut();
+    agentVisit(ctx({ keyId: "key-revoked-1" }), b, "cut_get", { write: false, dry: false })!.done(ok({}));
+    const running = agentVisit(ctx({ keyId: "key-revoked-1" }), a, "cut_edit", { write: true, dry: false })!;
+    agentVisit(ctx({ keyId: "key-2" }), a, "cut_get", { write: false, dry: false })!.done(ok({}));
+    closeKeyConnections("key-revoked-1");
+    expect(states(a).map((s) => s.agent?.key)).toEqual([keyTag("key-2")]);
+    expect(states(b)).toHaveLength(0);
+    running.done(ok({ changes: [{ kind: "clip", id: "c1", action: "trimmed", before: { start: 0, end: 30 }, after: { start: 0, end: 20 } }] }));
+    expect(states(a).map((s) => s.agent?.key)).toEqual([keyTag("key-2")]);
+    // a call that authenticated before the revocation and resolved its cut after it
+    expect(agentVisit(ctx({ keyId: "key-revoked-1" }), a, "cut_get", { write: false, dry: false })).toBeNull();
+  });
+
+  it("what it is doing and through what come from its newest running call, else its last finished one", () => {
+    const cut = newCut();
+    const exporting = agentVisit(ctx(), cut, "render_create", { write: true, dry: false })!;
+    const shown = () => {
+      const s = states(cut)[0];
+      return `${s.tool} ${s.agent?.via}`;
+    };
+    expect(shown()).toBe("exporting mcp");
+    const reading = agentVisit(ctx({}, "cli"), cut, "cut_get", { write: false, dry: false })!;
+    expect(shown()).toBe("reading cli");
+    reading.done(ok({}));
+    expect(shown()).toBe("exporting mcp"); // the export over MCP is still running
+    exporting.done(ok({}));
+    expect(shown()).toBe("exporting mcp");
+  });
+
+  it("the key's name loses control characters before it reaches anyone's screen or terminal", () => {
+    const cut = newCut();
+    agentVisit(ctx({ keyName: "phi\u001b[2J\u001b[H on\u0007 my\u009b laptop" }), cut, "cut_get", { write: false, dry: false })!.done(ok({}));
+    expect(states(cut)[0].agent?.client).toBe("phi[2J[H on my laptop");
   });
 
   it("browser sessions, dev identities and cut_delete never show an agent", () => {

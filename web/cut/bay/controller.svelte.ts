@@ -45,15 +45,10 @@ export interface Selection {
 /** Orb Cut Lite: the activity suffix of a write through MCP / the CLI */
 const VIA_SUFFIX = / \(via (?:MCP|CLI)\)$/;
 
-/** Orb Cut Lite: `email`'s agent in the cut through MCP / the CLI (a presence entry with a `tag`), the most recently active one */
-function externalAgentOf(presence: readonly PresenceEntry[], email: string): PresenceEntry | null {
-  const owner = email.toLowerCase();
-  let best: PresenceEntry | null = null;
-  for (const p of presence) {
-    if (p.kind !== "agent" || !p.tag || p.email.split("#")[0].toLowerCase() !== owner) continue;
-    if (!best || (p.at ?? 0) > (best.at ?? 0)) best = p;
-  }
-  return best;
+/** Orb Cut Lite: the agent in the cut that holds key `agentKey` (a person's agent through MCP / the CLI) */
+function externalAgentOf(presence: readonly PresenceEntry[], by: string, agentKey: string): PresenceEntry | null {
+  const email = `${by.toLowerCase()}#agent:${agentKey}`;
+  return presence.find((p) => p.kind === "agent" && p.email.toLowerCase() === email) ?? null;
 }
 
 export interface Toast {
@@ -696,9 +691,10 @@ export class BayController {
     }
     // Orb Cut Lite: the writer's colour (their presence colour when they are here) and kind
     const agent = sig.kind === "agent";
-    // a write through MCP / the CLI ("… (via MCP)") while that person's agent is in the cut is the
-    // agent's: "Felipe's agent trimmed …" in its colour with the agent mark, shown to its owner too
-    const ext = !agent && sig.by && what && VIA_SUFFIX.test(what) ? externalAgentOf(this.presence, sig.by) : null;
+    // a write by a person's agent through MCP / the CLI (the log entry's key tag) while that agent is
+    // in the cut is the agent's: "Felipe's agent trimmed …" in its colour with the agent mark, shown
+    // to its owner too
+    const ext = !agent && sig.by && sig.agentKey ? externalAgentOf(this.presence, sig.by, sig.agentKey) : null;
     const color = ext?.color || (sig.by && this.presence.find((p) => p.email === sig.by)?.color) || (sig.by ? personColor(sig.by) : null);
     if (changed.size) {
       this.flash = changed;

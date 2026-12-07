@@ -10,6 +10,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { normalizeAwareness, EXTERNAL_AGENT_COLORS, type AwarenessState, type CreateApiKeyResponse } from "../../shared/protocol";
 import type { Media } from "../../shared/protocol";
+import { readLog } from "../../shared/ydoc";
+import { keyTag } from "../../server/auth";
 import { clip, doc, media } from "../model/helpers";
 import { apiClient, createCut, openClient, people, sleep, startServer, waitFor, type TestServer } from "./collab-helpers";
 
@@ -83,6 +85,10 @@ describe.skipIf(!DB)("people's agents in a live cut (Postgres)", () => {
     expect(EXTERNAL_AGENT_COLORS).toContain(agent.user.color as never);
     await waitFor(() => agentsIn(browser)[0]?.frame === 150, 3000, "the agent at the trim point");
     expect(agentsIn(browser)[0]).toMatchObject({ selection: ["c_b"], tool: "editing" });
+    // its activity entry names the key (the editor toasts it as the agent's), as its presence does
+    const entry = readLog(browser.doc).find((e) => e.summary.endsWith("(via MCP)"));
+    expect(entry).toMatchObject({ by: felipe, kind: "human", agent_key: keyTag(keyId) });
+    expect(agent.agent?.key).toBe(keyTag(keyId));
 
     await call("cut_frame", { cut: cut.id, at: 42 });
     await waitFor(() => agentsIn(browser)[0]?.frame === 42 && agentsIn(browser)[0]?.tool === "looking", 3000, "the agent looking at 42");

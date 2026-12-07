@@ -9,6 +9,7 @@ import { COLLAB_LIMITS } from "../../../shared/protocol/collab";
 import type { CutDocResponse } from "../../../shared/protocol/cuts";
 import { repairCutDoc } from "../../../shared/ydoc";
 import { commitOps } from "../../agent/edit";
+import { agentKeyOf } from "../../auth";
 import { capitalize } from "../../agent/format";
 import { snapshotCut, writeCutDocVersion, type ServerOrigin } from "../../collab";
 import { invalidDoc } from "../../routes/cuts";
@@ -23,7 +24,10 @@ import type { OpError } from "../../agent/ops";
 import { presenceOf } from "../../collab";
 
 export const viaSuffix = (ctx: Pick<ServerContext, "via">) => (ctx.via === "cli" ? " (via CLI)" : " (via MCP)");
-export const originOf = (ctx: ServerContext): ServerOrigin => ({ by: ctx.caller.email.toLowerCase(), name: ctx.caller.name, kind: "human" });
+export const originOf = (ctx: ServerContext): ServerOrigin => {
+  const agentKey = agentKeyOf(ctx.who);
+  return { by: ctx.caller.email.toLowerCase(), name: ctx.caller.name, kind: "human", ...(agentKey ? { agent_key: agentKey } : {}) };
+};
 
 /**
  * An undo's summary in words: the stored summary nests ("undid “undid “trimmed “Intro”””", which the

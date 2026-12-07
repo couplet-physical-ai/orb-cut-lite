@@ -20,7 +20,7 @@ import { recordBatch } from "../batches";
 import type { ServerContext } from "../context";
 import { handler, needCut, type Resolved } from "../define";
 import { liveDoc, mediaContext } from "../live";
-import { mediaOut, tcOf, usedBy } from "../out";
+import { changesOut, mediaOut, tcOf, usedBy } from "../out";
 import { pageOf } from "../paging";
 import { imageSize } from "../../render/storyboard";
 import { originOf, viaSuffix } from "./timeline";
@@ -207,14 +207,16 @@ export const MEDIA_HANDLERS = [
     if (clips.length && !input.force) throw new CapabilityError("in_use", `“${row.name}” is used by ${clips.length} clip${clips.length === 1 ? "" : "s"} on the timeline.`, { details: { clips } });
     if (input.dry_run) return { data: { deleted: false, id: row.id, name: row.name, clips_removed: clips, batch_id: null }, message: `Dry run: would delete “${row.name}”${clips.length ? ` and ${clips.length} clip${clips.length === 1 ? "" : "s"} that use it` : ""}.` };
     let batchId: string | null = null;
+    let changes: ReturnType<typeof changesOut>["changes"] = [];
     if (clips.length) {
       const m = await mediaContext(cut.id);
       const res = await commitOps(cut.id, [{ op: "delete", clips }], originOf(ctx), { media: m.media, mediaKnown: m.mediaKnown }, { summarySuffix: viaSuffix(ctx) });
       if (!res.ok) throw new CapabilityError("invalid_edit", `Could not remove the clips that use “${row.name}”: ${res.errors[0]?.message ?? "refused"}`, { details: { errors: res.errors } });
       if (res.changed) batchId = await recordBatch({ cutId: cut.id, by: ctx.caller, via: ctx.via, capability: "media_delete", summary: res.summary + viaSuffix(ctx), ops: res.ops, logId: res.log?.id ?? null });
+      changes = changesOut(doc, await liveDoc(cut.id), m.media).changes;
     }
     await ctx.rest("DELETE", `/api/media/${row.id}?force=1`);
-    return { data: { deleted: true, id: row.id, name: row.name, clips_removed: clips, batch_id: batchId }, message: `Deleted “${row.name}”${clips.length ? ` and the ${clips.length} clip${clips.length === 1 ? "" : "s"} that used it (cut_undo ${batchId} brings the clips back)` : ""}.` };
+    return { data: { deleted: true, id: row.id, name: row.name, clips_removed: clips, batch_id: batchId, changes }, message: `Deleted “${row.name}”${clips.length ? ` and the ${clips.length} clip${clips.length === 1 ? "" : "s"} that used it (cut_undo ${batchId} brings the clips back)` : ""}.` };
   }),
 
   handler(media.media_download, async (input, ctx, r) => {

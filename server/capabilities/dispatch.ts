@@ -170,7 +170,7 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
       const claim = await claimKey<CapabilityResult<unknown>>(scope, key, argsHash(input));
       if (claim.kind === "replay") {
         audit(ctx, name, cutId, "replayed");
-        visit?.done(claim.result);
+        visit?.done(null); // a replay changed nothing now: the agent stays where it is
         return { ok: true, name, result: replayed(claim.result) };
       }
     }

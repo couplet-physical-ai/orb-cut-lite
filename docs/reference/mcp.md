@@ -1831,6 +1831,28 @@ Example: `{"cut": "Launch teaser", "media": "old-take.mp4", "force": true}`.
 | `name` | string |  |
 | `clips_removed` | string[] | clips removed with it (force) |
 | `batch_id` | string \| null | the clip removal's batch (cut_undo brings the clips back) |
+| `changes` | object[] | the clips removed (a real delete) |
+| `changes[].kind` | `"clip"` \| `"track"` \| `"scene"` \| `"chapter"` \| `"marker"` \| `"sequence"` |  |
+| `changes[].id` | string |  |
+| `changes[].name` | string |  |
+| `changes[].action` | `"created"` \| `"removed"` \| `"moved"` \| `"trimmed"` \| `"extended"` \| `"retimed"` \| `"changed"` |  |
+| `changes[].before` | object \| null | frames [start, end); clips add track and source in/out |
+| `changes[].before.start` | integer |  |
+| `changes[].before.end` | integer |  |
+| `changes[].before.track` | string |  |
+| `changes[].before.in` | integer |  |
+| `changes[].before.out` | integer |  |
+| `changes[].after` | object \| null |  |
+| `changes[].after.start` | integer |  |
+| `changes[].after.end` | integer |  |
+| `changes[].after.track` | string |  |
+| `changes[].after.in` | integer |  |
+| `changes[].after.out` | integer |  |
+| `changes[].fields` | object[] | other fields old -> new ("volume", "generator.text") |
+| `changes[].fields[].field` | string |  |
+| `changes[].fields[].from` | any |  |
+| `changes[].fields[].to` | any |  |
+| `changes[].text` | string | one line with the id and before -> after |
 
 **Examples**
 
