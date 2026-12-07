@@ -9,7 +9,8 @@
  *   12-character prefix. Resolution looks the row up by hash and compares the hashes in constant
  *   time; revoked keys and keys of people outside the allowed domains authenticate nobody.
  * - `last_used_at` is written at most once a minute per key.
- * - Revoking a key also closes every live /collab connection it opened (4403, `closeKeyConnections`).
+ * - Revoking a key also closes every live /collab connection it opened (4403, `closeKeyConnections`)
+ *   and takes its agent out of every cut it was in (`dropKeyPresence`).
  * - `DELETE /api/keys/self`: a key caller revokes the key it is calling with (the Mac app's sign-out);
  *   nothing broader (a key still cannot list-revoke or mint). Any other caller: 400 `not_a_key`.
  * - `mintKey` is the one way to make a key (`POST /api/keys`, and the Mac app's sign-in in
@@ -22,6 +23,7 @@ import { nameFromEmail } from "../../shared/protocol/common";
 import { API_KEY_PREFIX, looksLikeApiKey, type ApiKey, type CreateApiKeyResponse } from "../../shared/protocol/keys";
 import { emailAllowed, requireCaller, setApiKeyResolver, type AppEnv, type Caller } from "../auth";
 import { closeKeyConnections } from "../collab";
+import { dropKeyPresence } from "../capabilities/presence";
 import { dbConfigured, getPool, iso, maybeOne, one, query, type Queryable } from "../db";
 import { apiError, isUuid, readJson } from "../http";
 import { isPlaceholderName, type NameSource, type PictureSource } from "../people";
@@ -110,7 +112,7 @@ export async function resolveApiKey(token: string): Promise<Caller | null> {
   const name = row.user_name || nameFromEmail(row.owner_email);
   const nameSource: NameSource = row.name_source ?? (isPlaceholderName(name, row.owner_email) ? "email" : "claim");
   const pictureSource: PictureSource | null = row.picture ? (row.picture_source ?? "claim") : null;
-  return { email: row.owner_email, name, picture: row.picture ?? null, auth: "key", keyId: row.id, nameSource, pictureSource };
+  return { email: row.owner_email, name, picture: row.picture ?? null, auth: "key", keyId: row.id, keyName: row.name, nameSource, pictureSource };
 }
 
 const CreateKey = z.strictObject({ name: z.string().trim().min(1, "name is required").max(80) });
@@ -144,6 +146,7 @@ export function registerKeyRoutes(app: Hono<AppEnv>): void {
       throw apiError(400, "Only a personal key can revoke itself; sign-in sessions manage keys at /settings/keys.", { code: "not_a_key" });
     await query("update api_keys set revoked_at = now() where id = $1 and owner_email = $2 and revoked_at is null", [caller.keyId, caller.email.toLowerCase()]);
     closeKeyConnections(caller.keyId);
+    dropKeyPresence(caller.keyId);
     return c.body(null, 204);
   });
 
@@ -157,6 +160,7 @@ export function registerKeyRoutes(app: Hono<AppEnv>): void {
     if (!row.revoked_at) await query("update api_keys set revoked_at = now() where id = $1 and revoked_at is null", [row.id]);
     // a socket it opened would otherwise keep reading and writing the person's cuts
     closeKeyConnections(row.id);
+    dropKeyPresence(row.id);
     return c.body(null, 204);
   });
 }

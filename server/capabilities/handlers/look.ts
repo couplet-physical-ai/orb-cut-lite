@@ -9,6 +9,7 @@ import { services } from "../../services";
 import { handler, needCut } from "../define";
 import { framePosition, liveDoc, mediaContext, refContext } from "../live";
 import { presenceOut, tcOf } from "../out";
+import { keyTag } from "../presence";
 
 export const LOOK_HANDLERS = [
   handler(look.cut_frame, async (input, ctx, r) => {
@@ -63,12 +64,13 @@ export const LOOK_HANDLERS = [
   handler(look.cut_presence, async (_input, ctx, r) => {
     const cut = needCut(r);
     const doc = await liveDoc(cut.id);
-    const people = presenceOut(presenceOf(cut.id), doc.fps, ctx.caller.email);
+    const people = presenceOut(presenceOf(cut.id), doc.fps, ctx.caller.email, { keyTag: ctx.caller.keyId ? keyTag(ctx.caller.keyId) : null });
     const sel = (ids: string[]) => {
       const names = ids.map((id) => doc.clips.find((c) => c.id === id)?.name ?? id);
       return names.length ? ` with ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""} selected` : "";
     };
-    const text = people.map((p) => `${p.name}${p.me ? " (you)" : ""}${p.kind === "agent" ? " (agent)" : ""} at ${p.tc}${p.playing ? ", playing" : ""}${sel(p.selection)}`).join("\n");
-    return { data: { people }, message: people.length ? `${people.length} in “${cut.name}” now: ${people.map((p) => `${p.name}${p.me ? " (you)" : ""} at ${p.tc}`).join("; ")}.` : `Nobody has “${cut.name}” open right now.`, ...(text ? { text } : {}) };
+    const tagOf = (p: (typeof people)[number]) => (p.me ? " (you)" : p.this_key ? " (agent; you, by this key)" : p.kind === "agent" ? " (agent)" : "");
+    const text = people.map((p) => `${p.name}${tagOf(p)} at ${p.tc}${p.playing ? ", playing" : ""}${p.doing ? `, ${p.doing}` : ""}${sel(p.selection)}`).join("\n");
+    return { data: { people }, message: people.length ? `${people.length} in “${cut.name}” now: ${people.map((p) => `${p.name}${p.me ? " (you)" : p.this_key ? " (you, by this key)" : ""} at ${p.tc}`).join("; ")}.` : `Nobody has “${cut.name}” open right now.`, ...(text ? { text } : {}) };
   }),
 ];

@@ -125,9 +125,9 @@ export const cut_presence = capability({
   name: "cut_presence",
   group: "look",
   title: "Who is in the cut",
-  summary: "See who has the cut open right now: their playheads and selections (people and agent runs)",
+  summary: "See who has the cut open right now: their playheads and selections (people and agents)",
   description:
-    'Everyone in the cut now: people (playhead, selection, playing) and running agents. `me: true` marks your browser session: its playhead and selection are what cut_edit means by "playhead" and "@selection".\n\nExample: `{"cut": "Launch teaser"}` -> "Ada is at 0:12;04 with “Intro” selected; the Orb Agent is at 0:30".',
+    'Everyone in the cut now: people (playhead, selection, playing) and agents (`this_key`: yours via MCP). `me: true` marks your browser session: its playhead and selection are what cut_edit means by "playhead" and "@selection".\n\nExample: `{"cut": "Launch teaser"}` -> "Ada is at 0:12;04 with “Intro” selected; the Orb Agent is at 0:30".',
   input: z.strictObject({ cut }),
   output: z.looseObject({ people: z.array(PresenceOut) }),
   annotations: READ,

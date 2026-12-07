@@ -82,7 +82,19 @@ function overallPercent(o: Obj, p: Obj | null): string {
 }
 
 const PEOPLE_SEARCH: Columns = { header: ["NAME", "EMAIL", "TITLE", "DEPARTMENT"], row: (o) => [s(o.name), s(o.email), s(o.title), s(o.department)] };
-const PRESENCE: Columns = { header: ["NAME", "EMAIL", "KIND", "AT", "SELECTION", "PLAYING"], row: (o) => [s(o.name), s(o.email), s(o.kind), tcOrFrames(o, "frame").replace(/^(\d+)$/, "$1f"), Array.isArray(o.selection) && o.selection.length ? o.selection.join(",") : "-", o.playing ? "yes" : "no"] };
+/** `ocl who`: people, the cut's agent and people's agents ("Felipe's agent · phi on my laptop", DOING what its last call did; "(you)" marks this key's) */
+const PRESENCE: Columns = {
+  header: ["NAME", "EMAIL", "KIND", "AT", "SELECTION", "PLAYING", "DOING"],
+  row: (o) => [
+    `${s(o.name)}${o.me || o.this_key ? " (you)" : ""}`,
+    s(o.email),
+    o.kind === "agent" && o.via ? `agent (${s(o.via)})` : s(o.kind),
+    tcOrFrames(o, "frame").replace(/^(\d+)$/, "$1f"),
+    Array.isArray(o.selection) && o.selection.length ? o.selection.join(",") : "-",
+    o.playing ? "yes" : "no",
+    o.doing ? s(o.doing) : "-",
+  ],
+};
 
 function printTable(out: Out, key: string, rows: Obj[], view: Columns, empty: string, full = false): void {
   if (!rows.length) {

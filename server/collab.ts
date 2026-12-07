@@ -773,6 +773,14 @@ interface PresenceEntry {
 
 const serverPresence = new Map<string, Map<string, PresenceEntry>>();
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
+/**
+ * The awareness clocks of server participants: one counter for the process, seeded from the wall
+ * clock. Awareness keeps a left participant's clock and ignores older ones, so a participant that
+ * leaves and comes back under the same clientID (someone's agent, keyed by its key) must move
+ * forward, across restarts too.
+ */
+let presenceClock = Date.now();
+const nextPresenceClock = () => ++presenceClock;
 
 /** the awareness clientID of a server participant (stable per key, >= SERVER_CLIENT_ID_MIN) */
 export function serverClientId(key: string): number {
@@ -812,19 +820,19 @@ export function setServerPresence(cutId: string, key: string, state: object | nu
     if (!m || !e) return;
     m.delete(key);
     if (!m.size) serverPresence.delete(cutId);
-    pushPresence(cutId, e.id, e.clock + 1, null);
+    pushPresence(cutId, e.id, nextPresenceClock(), null);
     return;
   }
   if (!m) serverPresence.set(cutId, (m = new Map()));
   const prev = m.get(key);
-  const e: PresenceEntry = { id: prev?.id ?? serverClientId(`${cutId}:${key}`), clock: (prev?.clock ?? 0) + 1, state: { ...(state as Record<string, unknown>), at: Date.now() } };
+  const e: PresenceEntry = { id: prev?.id ?? serverClientId(`${cutId}:${key}`), clock: nextPresenceClock(), state: { ...(state as Record<string, unknown>), at: Date.now() } };
   m.set(key, e);
   pushPresence(cutId, e.id, e.clock, e.state);
   if (!presenceTimer) {
     presenceTimer = setInterval(() => {
       for (const [cut, entries] of serverPresence)
         for (const p of entries.values()) {
-          p.clock += 1;
+          p.clock = nextPresenceClock();
           pushPresence(cut, p.id, p.clock, p.state);
         }
     }, collabTuning.presenceRenewMs);
@@ -1310,10 +1318,14 @@ export async function setCutInfo(cutId: string, info: Partial<CutInfo>): Promise
   await withCutDoc(cutId, SYSTEM_ORIGIN, (y) => yd.setInfo(y, { ...info, updated_at: new Date().toISOString() }));
 }
 
-/** people connected to a cut right now (awareness states of the loaded doc) */
+/**
+ * Who is in a cut right now: the awareness states of the loaded doc (browsers and server
+ * participants); when nobody has it open (the doc is not loaded), the server participants alone
+ * (agent runs, people's agents through MCP / the CLI).
+ */
 export function presenceOf(cutId: string): unknown[] {
   const doc = instance?.documents.get(cutDocName(cutId));
-  if (!doc) return [];
+  if (!doc || doc.isLoading) return [...(serverPresence.get(cutId)?.values() ?? [])].map((e) => e.state);
   return [...doc.awareness.getStates().values()];
 }
 

@@ -4,6 +4,7 @@
  * role checked (a cut you cannot open is `not_found`, a role too low is `forbidden`) ->
  * idempotency (persisted keys) -> the handler -> one audit line for every write -> the result, or
  * the error envelope `{error: CapabilityErrorBody}`. MCP (server/mcp.ts) and the tests call this.
+ * A personal key's call on a cut shows the key's agent in that cut (presence.ts `agentVisit`).
  */
 import { z } from "zod";
 import { CAPABILITIES, capabilityByName, LEGACY_ARGS, LEGACY_TOOL_NAMES } from "../../shared/capabilities";
@@ -15,6 +16,7 @@ import { toCapabilityError } from "./context";
 import type { HandlerEntry, Resolved } from "./define";
 import { HANDLERS } from "./handlers";
 import { argsHash, claimKey, releaseKey, storeResult } from "./idempotency";
+import { agentVisit, type AgentVisit } from "./presence";
 import { gate, resolveCut, resolveMedia, resolveRender, resolveRun } from "./resolve";
 
 export type CallOutcome = { ok: true; name: string; result: CapabilityResult<unknown> } | { ok: false; name: string; error: CapabilityErrorBody };
@@ -153,6 +155,7 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
   let cutId: string | null = null;
   let scope: string | null = null;
   let key: string | null = null;
+  let visit: AgentVisit | null = null;
   try {
     if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) throw new CapabilityError("invalid_input", "The arguments must be a JSON object.");
     const args = rewriteLegacyArgs(name, (rawArgs ?? {}) as Record<string, unknown>);
@@ -160,12 +163,14 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
     const resolved = await resolveRefs(def, input, ctx);
     cutId = resolved.cut?.id ?? null;
     const dry = input.dry_run === true;
+    if (cutId) visit = agentVisit(ctx, cutId, name, { write, dry });
     if (typeof input.idempotency_key === "string" && !dry) {
       scope = `${ctx.caller.email.toLowerCase()}|${name}|${cutId ?? ""}`;
       key = input.idempotency_key;
       const claim = await claimKey<CapabilityResult<unknown>>(scope, key, argsHash(input));
       if (claim.kind === "replay") {
         audit(ctx, name, cutId, "replayed");
+        visit?.done(claim.result);
         return { ok: true, name, result: replayed(claim.result) };
       }
     }
@@ -173,6 +178,7 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
     checkOutput(def, result);
     if (scope && key) await storeResult(scope, key, { ...result, images: undefined });
     if (write) audit(ctx, name, cutId, dry ? "dry_run" : "ok", batchOf(result));
+    visit?.done(result);
     return { ok: true, name, result };
   } catch (err) {
     if (scope && key) await releaseKey(scope, key);
@@ -180,6 +186,8 @@ export async function callCapability(rawName: string, rawArgs: unknown, ctx: Ser
     if (e.body.code === "internal") console.error(`[capability] ${name} failed (request ${ctx.requestId}):`, err);
     if (write) audit(ctx, name, cutId, `error:${e.body.code}`);
     return { ok: false, name, error: e.body };
+  } finally {
+    visit?.done(null); // no-op after done(result); never leaves the agent in flight
   }
 }
 

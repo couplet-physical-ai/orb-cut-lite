@@ -146,6 +146,23 @@ describe("BayController + MockCutSession", () => {
     ctl.destroy();
   });
 
+  it("a write through MCP / the CLI while that person's agent is here is the agent's, mine included", () => {
+    const s = new MockCutSession({ latency: 1 });
+    const ctl = new BayController(s);
+    s.presence = [{ email: "felipe@exowatt.com#agent:k1", name: "Felipe's agent · phi on my laptop", picture: null, frame: 120, selection: [], at: Date.now(), color: "#8C93F8", kind: "agent", tag: "FA agent" }];
+    s.simulateRemote((d) => applyEdit(d as unknown as CutDoc, setScene(d as unknown as CutDoc, "s_arrival01", { name: "Landing" })!) as never, "felipe@exowatt.com", "renamed a scene (via MCP)");
+    ctl.onRemote();
+    const t = ctl.toasts.at(-1)!;
+    expect(t).toMatchObject({ tone: "remote", text: "Felipe's agent renamed a scene", whoLabel: "Felipe's agent", color: "#8C93F8", agent: true });
+    // my own write in another tab, not through MCP: no toast for me (as before)
+    s.presence = [];
+    const before = ctl.toasts.length;
+    s.simulateRemote((d) => applyEdit(d as unknown as CutDoc, setScene(d as unknown as CutDoc, "s_arrival01", { name: "Arrival" })!) as never, "felipe@exowatt.com", "renamed a scene");
+    ctl.onRemote();
+    expect(ctl.toasts.length).toBe(before);
+    ctl.destroy();
+  });
+
   it("prefers the session's summary, and merges edits it hasn't handed over yet", () => {
     const s = new MockCutSession({ latency: 1 });
     const ctl = new BayController(s);

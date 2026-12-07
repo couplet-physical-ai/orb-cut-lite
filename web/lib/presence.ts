@@ -4,10 +4,13 @@
  * One awareness state per connected client: the same person in two tabs is two clients, and an
  * agent run is a client of its own. The editor shows people, not clients, so:
  * - humans merge by email (the most recent state wins, my own client wins for me);
- * - agents merge by run (`email#run_id`), each run is its own participant;
- * - the bay gets `PresenceEntry`s for everyone but me, with unique `email` keys.
+ * - agents merge by run (`email#run_id`), each run is its own participant; people's agents
+ *   (MCP / the CLI with a personal key, `state.agent`) by key (`email#key:<tag>`), so two agents
+ *   of one person are two participants, never merged with that person;
+ * - the bay gets `PresenceEntry`s for everyone but me, with unique `email` keys (someone's agent:
+ *   `owner#agent:<tag>`, so my own agent shows in my bay).
  */
-import { normalizeAwareness, type AwarenessState } from "../../shared/protocol";
+import { normalizeAwareness, participantLabel, type AwarenessState, type ExternalAgent } from "../../shared/protocol";
 import type { PresenceEntry } from "../cut/lib/api";
 import { initials } from "../cut/lib/format";
 
@@ -33,6 +36,10 @@ export interface Participant {
   me: boolean;
   /** how many clients merged into this participant (tabs) */
   clients: number;
+  /** someone's agent through MCP / the CLI: whose, which client (null: a person, or the cut's agent) */
+  agent: ExternalAgent | null;
+  /** what to call them: their name, "Agent" (the cut's agent), "Felipe's agent · phi on my laptop" */
+  label: string;
 }
 
 /** Awareness states (clientId -> raw state) to participants: me first, then people by name, then agents. */
@@ -43,7 +50,7 @@ export function participantsFrom(states: Iterable<[number, unknown]>, myClientId
     const s = normalizeAwareness(raw);
     if (!s) continue;
     const agent = s.user.kind === "agent";
-    const key = agent ? `${s.user.email}#${s.run_id ?? clientId}` : s.user.email.toLowerCase();
+    const key = agent ? `${s.user.email}#${s.run_id ?? (s.agent ? `key:${s.agent.key}` : clientId)}` : s.user.email.toLowerCase();
     const p = toParticipant(key, clientId, s, clientId === myClientId || (!agent && !!mine && s.user.email.toLowerCase() === mine));
     const prev = byKey.get(key);
     if (!prev) {
@@ -76,7 +83,14 @@ function toParticipant(key: string, clientId: number, s: AwarenessState, me: boo
     at: s.at ?? 0,
     me,
     clients: 1,
+    agent: s.user.kind === "agent" ? (s.agent ?? null) : null,
+    label: s.user.kind === "agent" && !s.agent ? "Agent" : participantLabel(s),
   };
+}
+
+/** the cut's own agent (a run), not someone's agent through MCP / the CLI */
+export function isCutAgent(p: Pick<Participant, "kind" | "agent">): boolean {
+  return p.kind === "agent" && !p.agent;
 }
 
 function byPresenceOrder(a: Participant, b: Participant): number {
@@ -91,17 +105,25 @@ export function presenceEntries(people: Participant[]): PresenceEntry[] {
   const out: PresenceEntry[] = [];
   for (const p of people) {
     if (p.me) continue;
-    let email = p.email;
+    // someone's agent never takes its owner's key (the bay leaves my own email out)
+    let email = p.agent ? `${p.email}#agent:${p.agent.key}` : p.email;
     if (seen.has(email)) email = `${p.email}#${p.run_id ?? p.clientId}`;
     seen.add(email);
-    out.push({ email, name: p.name, picture: p.picture, frame: p.frame, selection: p.selection, at: p.at || undefined, color: p.color, kind: p.kind });
+    const tag = p.agent ? `${initials(p.agent.owner, p.email)} agent` : undefined;
+    out.push({ email, name: p.agent ? p.label : p.name, picture: p.picture, frame: p.frame, selection: p.selection, at: p.at || undefined, color: p.color, kind: p.kind, ...(tag ? { tag } : {}) });
   }
   return out;
 }
 
-/** The short tag on someone's playhead: initials for people, "Agent" for an agent. */
-export function playheadTag(p: { name?: string | null; email: string; kind?: "human" | "agent" }): string {
+/** The short tag on someone's playhead: initials for people, "Agent" for the cut's agent, "FA agent" for Felipe's agent (`tag`). */
+export function playheadTag(p: { name?: string | null; email: string; kind?: "human" | "agent"; tag?: string | null }): string {
+  if (p.tag) return p.tag;
   return p.kind === "agent" ? "Agent" : initials(p.name ?? "", p.email);
+}
+
+/** The hover text of someone's playhead: "Maya Ortiz is here", "The agent is here", "Felipe's agent · phi on my laptop is here". */
+export function peerTitle(p: { name?: string | null; email: string; kind?: "human" | "agent"; tag?: string | null }): string {
+  return `${p.kind === "agent" && !p.tag ? "The agent" : p.name || p.email} is here`;
 }
 
 /** clip id -> the colours of the others who have it selected (first one draws the outline) */

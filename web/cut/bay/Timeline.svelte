@@ -11,7 +11,7 @@
   import TrackHeader from "./TrackHeader.svelte";
   import TrackLane from "./TrackLane.svelte";
   import { fadeDrag, pan } from "./tools";
-  import { playheadTag } from "../../lib/presence";
+  import { peerTitle, playheadTag } from "../../lib/presence";
 
   let { ctl }: { ctl: BayController } = $props();
 
@@ -592,7 +592,7 @@
         {#if p.frame !== null && p.frame !== undefined}
           {@const x = px(p.frame)}
           {#if x > -2 && x < ctl.laneWidth + 2}
-            <div class="peer" class:agent={p.kind === "agent"} style:left="{x}px" style:--pc={p.color || "#9aa6b8"} title="{p.kind === 'agent' ? 'The agent' : p.name || p.email} is here">
+            <div class="peer" class:agent={p.kind === "agent"} style:left="{x}px" style:--pc={p.color || "#9aa6b8"} title={peerTitle(p)}>
               <span class="peer-tag">{playheadTag(p)}</span>
             </div>
           {/if}

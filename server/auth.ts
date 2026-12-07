@@ -33,6 +33,8 @@ export interface Caller {
   auth: "sso" | "key" | "dev";
   /** personal key id when `auth === "key"` */
   keyId?: string | null;
+  /** that key's name ("phi on my laptop"): labels the person's agent in a cut's presence */
+  keyName?: string | null;
   /**
    * where `name` came from: a verified token claim (never replaced), Bingo (server/people.ts), or
    * the email address (a placeholder). Inferred when absent (`nameSourceOf`).

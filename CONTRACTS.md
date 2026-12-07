@@ -216,8 +216,8 @@ setJob(cutId, job) / removeJob(cutId, id)      // `jobs` (running/queued persist
 appendChat(cutId, msg) / updateChat(cutId, id, patch, { persist })
 setCutInfo(cutId, { name, description })       // live rename
 seedCutState(cutId, doc, info)                 // create-time state
-presenceOf(cutId)                              // awareness states of a loaded doc
-setServerPresence(cutId, key, state | null)    // a server participant (agent run): avatar, playhead, selection; renewed every 15 s
+presenceOf(cutId)                              // awareness states of a loaded doc; nobody has it open: the server participants alone
+setServerPresence(cutId, key, state | null)    // a server participant (agent run, someone's agent through MCP / the CLI): avatar, playhead, selection; renewed every 15 s; clocks from one process counter seeded from the wall clock (a participant that leaves and comes back moves forward)
 serverClientId(key)                            // its stable awareness clientID (>= SERVER_CLIENT_ID_MIN)
 snapshotCut(cutId, { kind, summary, by })      // a version when the timeline differs from the latest; serialized per cut
 writeCutDocVersion(cutId, nextDoc, origin, { kind, summary, by, ifVersion? }) // writeCutDoc + its manual/restore version, one step under the cut's version lock
@@ -268,7 +268,7 @@ AWARENESS_LIMITS, SERVER_OWNED_CLOSE, SERVER_OWNED_LOCKOUT, SERVER_OWNED_LIMIT, 
   (`readLog`, `lastLog`, `readChat`, `readJobs`) normalize anyway: strings coerced, entries
   without an id (or a valid role/kind/state) dropped, duplicate ids keep the first.
 - Awareness: a browser speaks only for itself (`user` is rewritten to its signed-in identity,
-  `run_id` dropped); clientIDs at or above `SERVER_CLIENT_ID_MIN` are server-only; at most
+  `run_id` and `agent` dropped); clientIDs at or above `SERVER_CLIENT_ID_MIN` are server-only; at most
   `AWARENESS_LIMITS.clientsPerConnection` (4) clientIDs per connection and
   `AWARENESS_LIMITS.stateBytes` (4096) bytes of JSON per state (larger states are dropped).
 - Persistence: `ydocs`, debounced (`COLLAB_STORE_DEBOUNCE_MS`, at most
@@ -425,6 +425,22 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   scene / chapter / marker with id, action and before -> after. Activity summaries end " (via MCP)" / " (via
   CLI)" (`x-ocl-client: ocl/<v>` = CLI). `dry_run` (every editing write) builds and validates
   exactly as for real and writes, logs and records nothing.
+- **People's agents in the cut** (`server/capabilities/presence.ts`): a personal-key call
+  (`auth: "key"`; not browsers, dev identities or `cut_delete`) on a cut, once its cut resolved,
+  shows the key's agent there (`setServerPresence(cut, "key:<keyId>")`): one participant per key,
+  `user` = the key's owner (email, picture), `kind: "agent"`, `name` "Felipe's agent", a colour
+  from `EXTERNAL_AGENT_COLORS` stable per key (avoiding the colours other agents in the cut wear;
+  never orange, never a person's or the cut agent's), `agent: {owner, client: the key's name, via,
+  key: sha256 tag}`, labelled `participantLabel` "Felipe's agent · phi on my laptop" ("· via MCP" /
+  "· via CLI" without a key name). `frame` = the first frame its last edit changed (`changes`; an
+  out-point trim from the cut point), the frame it looked at (`cut_frame`, the first
+  `cut_storyboard` cell), else where it was (first: its owner's playhead, else 0); `selection` =
+  the clips its last real edit touched; `tool` = a short verb (editing, looking, exporting, …,
+  "planning" for a dry run). It stays while calls run or keep coming and leaves
+  `agentPresenceTuning.lingerMs` (25 s) after the last one ends, at once on key revoke
+  (`dropKeyPresence`). Presence never fails a call. `cut_presence` / `cut_get` `people[]` carry
+  `via`, `client`, `doing`, `this_key` (the calling key's agent); the web shows it in the top bar
+  (owner's face + agent badge) and as a peer playhead tagged "FA agent".
 - **Idempotency** (`server/capabilities/idempotency.ts`, table `idempotency_keys`): scope = caller
   + tool + cut; `running` -> `done` with the stored result (a retry gets it, same `audit_id`);
   same key, other arguments -> `idempotency_mismatch`; still running -> `busy` (retry_after 2);

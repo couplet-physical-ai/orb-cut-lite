@@ -68,7 +68,7 @@ describe("summarizeLog", () => {
 describe("awareness sanitizing", () => {
   const caller = { email: "Mallory@Exowatt.com", name: "Mallory", picture: null };
   it("rewrites a state claiming someone else, or an agent, to the caller", () => {
-    const raw = { user: { email: "alice@exowatt.com", name: "Alice", picture: "p", color: "#000", kind: "agent" }, frame: 12, selection: ["c_a"], run_id: "r1" };
+    const raw = { user: { email: "alice@exowatt.com", name: "Alice", picture: "p", color: "#000", kind: "agent" }, frame: 12, selection: ["c_a"], run_id: "r1", agent: { owner: "Alice", client: "phi", via: "mcp", key: "k1" } };
     expect(impersonates(raw, caller.email)).toBe(true);
     const out = sanitizeClientAwareness(raw, caller) as Record<string, unknown>;
     expect(out).toEqual({ user: { email: "mallory@exowatt.com", name: "Mallory", picture: null, color: colorFor("mallory@exowatt.com"), kind: "human" }, frame: 12, selection: ["c_a"] });

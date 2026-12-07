@@ -77,6 +77,8 @@ export interface PresenceEntry {
   color?: string | null;
   /** Orb Cut Lite: a person or an agent run */
   kind?: "human" | "agent";
+  /** Orb Cut Lite: the playhead tag when it is not the initials / "Agent" (someone's agent through MCP / the CLI: "FA agent") */
+  tag?: string;
 }
 
 export interface SessionJob {

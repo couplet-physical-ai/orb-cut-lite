@@ -98,13 +98,17 @@ export const MarkerOut = z.looseObject({ id: z.string().describe("k_…"), name:
 export const PresenceOut = z.looseObject({
   email: z.string(),
   name: z.string(),
-  kind: z.enum(["human", "agent"]).describe("a person or an agent run"),
+  kind: z.enum(["human", "agent"]).describe("a person, or an agent: the cut's agent (a run) or someone's agent through MCP / the CLI"),
   me: z.boolean().describe("this is you (in a browser)"),
-  frame: z.number().int().describe("their playhead"),
+  frame: z.number().int().describe("their playhead; an agent's: where it last worked (the first frame its last edit changed, or the frame it looked at)"),
   tc: z.string(),
-  selection: z.array(z.string()).describe("selected clip / scene / chapter / marker ids"),
+  selection: z.array(z.string()).describe("selected clip / scene / chapter / marker ids; an agent's: the clips its last edit touched"),
   playing: z.boolean().describe("their player is running"),
-  run_id: z.string().nullable().describe("agents: the run"),
+  run_id: z.string().nullable().describe("the cut's agent: the run"),
+  via: z.enum(["mcp", "cli"]).nullable().optional().describe("someone's agent: how it connects (MCP or the ocl CLI, with their personal key); null otherwise"),
+  client: z.string().nullable().optional().describe("someone's agent: its key's name (\"phi on my laptop\"); `name` reads \"Felipe's agent · phi on my laptop\""),
+  doing: z.string().nullable().optional().describe("someone's agent: what its last call did (editing, looking, exporting, …)"),
+  this_key: z.boolean().optional().describe("this is the agent of the key you are calling with (you)"),
 });
 
 /** measured loudness (R2, FIXES item 5) */
