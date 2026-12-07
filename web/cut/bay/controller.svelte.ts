@@ -42,6 +42,15 @@ export interface Selection {
   markers: string[];
 }
 
+/** Orb Cut Lite: the activity suffix of a write through MCP / the CLI */
+const VIA_SUFFIX = / \(via (?:MCP|CLI)\)$/;
+
+/** Orb Cut Lite: the agent in the cut that holds key `agentKey` (a person's agent through MCP / the CLI) */
+function externalAgentOf(presence: readonly PresenceEntry[], by: string, agentKey: string): PresenceEntry | null {
+  const email = `${by.toLowerCase()}#agent:${agentKey}`;
+  return presence.find((p) => p.kind === "agent" && p.email.toLowerCase() === email) ?? null;
+}
+
 export interface Toast {
   id: number;
   text: string;
@@ -682,7 +691,11 @@ export class BayController {
     }
     // Orb Cut Lite: the writer's colour (their presence colour when they are here) and kind
     const agent = sig.kind === "agent";
-    const color = (sig.by && this.presence.find((p) => p.email === sig.by)?.color) || (sig.by ? personColor(sig.by) : null);
+    // a write by a person's agent through MCP / the CLI (the log entry's key tag) while that agent is
+    // in the cut is the agent's: "Felipe's agent trimmed …" in its colour with the agent mark, shown
+    // to its owner too
+    const ext = !agent && sig.by && sig.agentKey ? externalAgentOf(this.presence, sig.by, sig.agentKey) : null;
+    const color = ext?.color || (sig.by && this.presence.find((p) => p.email === sig.by)?.color) || (sig.by ? personColor(sig.by) : null);
     if (changed.size) {
       this.flash = changed;
       this.flashColor = color;
@@ -690,16 +703,16 @@ export class BayController {
         if (this.flash === changed) this.flash = new Set();
       }, 1600);
     }
-    if (what && sig.by !== this.session.me?.email) {
-      const who = agent ? "Agent" : sig.name ? sig.name.split(/\s+/)[0] : firstName(this.session, sig.by);
+    if (what && (sig.by !== this.session.me?.email || ext)) {
+      const who = ext ? (ext.name ?? "").split(" · ")[0] || "Agent" : agent ? "Agent" : sig.name ? sig.name.split(/\s+/)[0] : firstName(this.session, sig.by);
       const asker = agent && sig.onBehalfOf ? ` for ${firstName(this.session, sig.onBehalfOf)}` : "";
       const ids = [...changed].filter((id) => clipById(next, id));
-      this.toast(`${who}${asker} ${what}`, "remote", {
+      this.toast(`${who}${asker} ${ext ? what.replace(VIA_SUFFIX, "") : what}`, "remote", {
         who: sig.by ? { email: sig.by, name: sig.name || who } : null,
         whoLabel: `${who}${asker}`,
         color,
-        agent,
-        key: `remote:${sig.by ?? ""}`,
+        agent: agent || !!ext,
+        key: `remote:${ext ? ext.email : (sig.by ?? "")}`,
         action: ids.length ? { label: "Show", run: () => this.revealClips(ids) } : undefined,
       });
     }

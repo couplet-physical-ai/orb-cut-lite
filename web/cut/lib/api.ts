@@ -49,6 +49,8 @@ export interface RemoteChangeSignal {
   name?: string | null;
   kind?: "human" | "agent" | null;
   onBehalfOf?: string | null;
+  /** Orb Cut Lite: a person's agent through MCP / the CLI wrote it: its key's tag (its presence entry is `<email>#agent:<tag>`) */
+  agentKey?: string | null;
 }
 
 export interface RebaseArgs {
@@ -77,6 +79,8 @@ export interface PresenceEntry {
   color?: string | null;
   /** Orb Cut Lite: a person or an agent run */
   kind?: "human" | "agent";
+  /** Orb Cut Lite: the playhead tag when it is not the initials / "Agent" (someone's agent through MCP / the CLI: "FA agent") */
+  tag?: string;
 }
 
 export interface SessionJob {

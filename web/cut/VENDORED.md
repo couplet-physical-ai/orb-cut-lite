@@ -178,6 +178,17 @@ No orange in the bay: brand orange is the logo's only. `web/app.css` (loaded aft
     opens in the Mac's default browser through the app (`desktop.openExternal`, `POST
     /desktop/open`) instead of `window.open`; everything else (and the web) is unchanged.
 
+### People's agents in the cut (2026-12-07)
+
+28. **MCP / CLI agents as participants.** `lib/api.ts` `PresenceEntry` gains `tag` (the playhead
+    tag when it is not the initials / "Agent": "FA agent") and `RemoteChangeSignal` gains `agentKey`
+    (the activity entry's `agent_key`). `Timeline.svelte`: a peer playhead's tag is a button (the
+    tag alone takes the pointer, the line stays transparent): hover shows `peerTitle(p)`
+    (web/lib/presence.ts: "Felipe's agent · phi on my laptop is here"), click seeks there.
+    `controller.svelte.ts` `onRemote`: a write with an `agentKey` while that key's agent
+    (`<email>#agent:<key>`) is in the cut toasts as the agent ("Felipe's agent trimmed …", its
+    colour, the agent mark, the " (via MCP)" suffix dropped), to its owner too.
+
 ## Tests
 
 Ported (vitest; imports rewritten the same way; all pass):

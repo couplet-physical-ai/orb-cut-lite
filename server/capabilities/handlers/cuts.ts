@@ -12,6 +12,7 @@ import { createCut } from "../../routes/cuts";
 import { handler, needCut } from "../define";
 import { framePosition, liveDoc, mediaContext, refContext } from "../live";
 import { clipOut, cutOut, cutSummaryOut, markerOut, presenceOut, chapterOut, sceneOut, tcOf, trackOut } from "../out";
+import { keyTag } from "../presence";
 import { pageOf } from "../paging";
 
 const FORMATS: Record<string, [number, number]> = { "1920x1080": [1920, 1080], "1080x1920": [1080, 1920], "3840x2160": [3840, 2160], "1080x1080": [1080, 1080] };
@@ -81,7 +82,7 @@ export const CUT_HANDLERS = [
       scenes: doc.scenes.map((s) => sceneOut(doc, s)),
       chapters: doc.chapters.map((ch) => chapterOut(doc, ch)),
       markers: doc.markers.map((k) => markerOut(doc, k)),
-      people: presenceOut(presence, doc.fps, ctx.caller.email),
+      people: presenceOut(presence, doc.fps, ctx.caller.email, { keyTag: ctx.caller.keyId ? keyTag(ctx.caller.keyId) : null }),
       version: snap?.n ?? 0,
     };
     const text = summaryOnly ? undefined : timelineText(doc, { name: cut.name, media: m.media, presence, from, to, maxClips: max, ...(trackIds ? { tracks: trackIds } : {}) });

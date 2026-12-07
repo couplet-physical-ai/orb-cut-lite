@@ -1,8 +1,8 @@
 <script lang="ts">
   /**
    * The editor's one slim bar: the mark (home), the cut name (inline rename for editors), the
-   * save/connection chip, undo/redo, who is here (people and the agent, each in their colour;
-   * click one to jump to their playhead), Share, Export, Versions, Agent, commands and shortcuts.
+   * save/connection chip, undo/redo, who is here (people, the cut's agent and people's agents
+   * through MCP / the CLI, each in their colour; click one to jump to their playhead), Share, Export, Versions, Agent, commands and shortcuts.
    * It carries `data-bay-keys` so the bay's shortcuts keep working after a click here.
    */
   import BrandMark from "../components/BrandMark.svelte";
@@ -13,7 +13,7 @@
   import { timecode } from "../../shared/model/time";
   import { connectionChip, jobLine, visibleJobs } from "../lib/status";
   import type { YjsCutSession } from "../lib/session.svelte";
-  import type { Participant } from "../lib/presence";
+  import { isCutAgent, type Participant } from "../lib/presence";
   import type { Panel } from "./types";
 
   let {
@@ -65,7 +65,8 @@
   }
 
   function who(p: Participant): string {
-    const name = p.kind === "agent" ? "Agent" : p.me ? `${p.name} (you)` : p.name;
+    // people: their name; the cut's agent: "Agent"; someone's agent: "Felipe's agent · phi on my laptop · editing"
+    const name = p.me ? `${p.name} (you)` : `${p.label}${p.agent && p.tool ? ` · ${p.tool}` : ""}`;
     const at = ctl ? ` · ${timecode(p.frame, ctl.fps)}` : "";
     const tabs = p.clients > 1 && p.kind === "human" ? ` · ${p.clients} tabs` : "";
     return p.me ? `${name}${tabs}` : `${name}${at}${tabs} · click to jump to their playhead`;
@@ -115,10 +116,10 @@
     <div class="people" aria-label="In this cut now">
       {#each shown as p (p.key)}
         <button class="person" class:me={p.me} onclick={() => jump(p)} title={who(p)} aria-label={who(p)}>
-          <PersonAvatar email={p.email} name={p.kind === "agent" ? "Agent" : p.name} picture={p.picture} color={p.color} agent={p.kind === "agent"} size={26} title="" />
+          <PersonAvatar email={p.email} name={p.agent ? p.agent.owner : p.kind === "agent" ? "Agent" : p.name} picture={p.picture} color={p.color} agent={isCutAgent(p)} badge={!!p.agent} size={26} title="" />
         </button>
       {/each}
-      {#if people.length > shown.length}<span class="more" title={people.slice(shown.length).map((p) => p.name).join(", ")}>+{people.length - shown.length}</span>{/if}
+      {#if people.length > shown.length}<span class="more" title={people.slice(shown.length).map((p) => p.label).join(", ")}>+{people.length - shown.length}</span>{/if}
     </div>
   {/if}
 

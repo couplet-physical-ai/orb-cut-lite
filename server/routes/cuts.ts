@@ -44,7 +44,7 @@ import {
 import type { Endpoint } from "../../shared/protocol";
 import { canonicalCutDoc } from "../../shared/ydoc";
 import { atLeast, cutAccess, requireCutRole, type CutRow } from "../access";
-import { emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
+import { agentKeyOf, emailAllowed, ensureUser, requireCaller, type AppEnv, type Caller } from "../auth";
 import { closeCutConnections, flushSnapshot, livePeopleCount, readCutDoc, refreshCutAccess, seedCutState, setCutInfo, snapshotCut, writeCutDocVersion, type ServerOrigin } from "../collab";
 import { iso, maybeOne, one, query, tx } from "../db";
 import { apiError, readJson, requireJsonBody, uuidParam } from "../http";
@@ -152,7 +152,8 @@ export async function createCut(caller: Caller, p: { name: string; description?:
 
 /** a person's writes through the API, attributed to them */
 function originOf(caller: Caller): ServerOrigin {
-  return { by: caller.email, name: caller.name, kind: "human" };
+  const agentKey = agentKeyOf(caller);
+  return { by: caller.email, name: caller.name, kind: "human", ...(agentKey ? { agent_key: agentKey } : {}) };
 }
 
 const warn = (what: string) => (err: unknown) => {

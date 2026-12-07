@@ -148,6 +148,13 @@ as JSON; nothing prompts when there is no terminal. See [The command line](cli.m
 - **Live collaboration**: there is no save. Every write lands in the live timeline at once and
   everyone in the cut sees it, with your name and "(via MCP)" or "(via CLI)" in the activity
   feed. `cut_presence` shows who is in the cut and where their playheads are.
+- **You show up in the cut**: every call you make on an existing cut (except `cut_delete`) puts
+  your agent in it for the people watching, as "Felipe's agent · phi on my laptop" (your key's
+  name; "via MCP" / "via CLI" without one) with your face and an agent badge, in its own colour.
+  Its playhead sits where you last worked: the first frame your last edit changed, or the frame
+  you looked at with `cut_frame` / `cut_storyboard`; the clips your last edit touched are
+  outlined. It leaves about 25 s after your last call, and at once when you revoke the key. Name
+  your keys after the agent or machine (`POST /api/keys` `name`) so people can tell them apart.
 
 ## Look before you edit
 
@@ -238,8 +245,9 @@ a time (others queue); each person can have 3 queued or running.
 
 - Read before you write: people may have changed the timeline since your last `cut_get`. Refs
   by name or `"V1@2s"` are resolved when your batch runs.
-- `cut_presence` (`ocl who`) lists who is in the cut. Avoid editing the clips someone has
-  selected or is working on; leave them a version (`version_save`) instead of fighting.
+- `cut_presence` (`ocl who`) lists who is in the cut: people, the in-app agent and other people's
+  agents (`via`, `client`, `doing`; yours has `this_key: true`). Avoid editing the clips someone
+  has selected or is working on; leave them a version (`version_save`) instead of fighting.
 - `"playhead"` and `"@selection"` mean your own (same email) editor in a browser, for a person
   who drives an agent next to the editor. Without an open editor they are `not_in_cut`.
 - `cut_activity` (`ocl activity`) shows who changed what; your batches carry their `batch_id`.

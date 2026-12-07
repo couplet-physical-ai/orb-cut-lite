@@ -12,6 +12,7 @@
   import { api, ApiFailure } from "../lib/api";
   import { activeRun, authorName, inlineHtml, paragraphs, QUESTION_PROMPTS, runActivity, STARTER_PROMPTS, threadBlocks, toolLabel } from "../lib/chat";
   import { stamp } from "../lib/format";
+  import { isCutAgent } from "../lib/presence";
   import type { YjsCutSession } from "../lib/session.svelte";
 
   let { session, ctl, onclose }: { session: YjsCutSession; ctl: BayController | null; onclose: () => void } = $props();
@@ -187,14 +188,14 @@
   });
 
   function jumpToAgent() {
-    const a = session.people.find((p) => p.kind === "agent");
+    const a = session.people.find(isCutAgent);
     if (a && ctl) {
       ctl.seek(a.frame);
       ctl.revealFrame?.(a.frame, "center");
     }
   }
   const starters = $derived(session.canEdit ? STARTER_PROMPTS : QUESTION_PROMPTS);
-  const agentHere = $derived(session.people.some((p) => p.kind === "agent"));
+  const agentHere = $derived(session.people.some(isCutAgent));
 </script>
 
 <section class="agent" aria-label="Agent">

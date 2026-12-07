@@ -10,7 +10,7 @@ import { activeRun, authorName, inlineHtml, paragraphs, runActivity, threadBlock
 import { bytes, clockDuration, firstNameOf, frameSpec, presetLabel } from "../../web/lib/format";
 import { mcpSnippets, MCP_URL } from "../../web/lib/mcp-snippets";
 import { deriveMediaStatus, mediaStatusLine, playableUrl, splitUploadable } from "../../web/lib/media-state";
-import { participantsFrom, playheadTag, presenceEntries, selectionColors } from "../../web/lib/presence";
+import { isCutAgent, participantsFrom, peerTitle, playheadTag, presenceEntries, selectionColors } from "../../web/lib/presence";
 import { connectionChip, jobLine, renderFraction, renderLine, stepOf, visibleJobs } from "../../web/lib/status";
 
 const state = (email: string, name: string, extra: Record<string, unknown> = {}, kind: "human" | "agent" = "human") => ({
@@ -70,6 +70,33 @@ describe("presence", () => {
     const entries = presenceEntries(people);
     expect(entries.map((e) => e.email)).toEqual(["bob@exowatt.com", "agent@orb-cut-lite", "agent@orb-cut-lite#r2"]);
     expect(entries[1].kind).toBe("agent");
+  });
+
+  it("people's agents (MCP / CLI): one per key, labelled, never merged with their owner, mine in my bay", () => {
+    const ext = (key: string, client: string | null, via: "mcp" | "cli", extra: Record<string, unknown> = {}) =>
+      state("alice@exowatt.com", "Alice's agent", { agent: { owner: "Alice Doe", client, via, key }, tool: "editing", frame: 150, selection: ["c_b"], ...extra }, "agent");
+    const states: [number, unknown][] = [
+      [1, state("alice@exowatt.com", "Alice Doe")],
+      [2, state("agent@orb-cut-lite", "Orb Agent", { run_id: "r1" }, "agent")],
+      [2_000_000_001, ext("k1", "phi on my laptop", "mcp")],
+      [2_000_000_002, ext("k2", null, "cli", { at: 2000 })],
+      // a browser can't claim to be an agent (normalized as a person: no agent field)
+      [5, state("mallory@exowatt.com", "Mallory", { agent: { owner: "x", client: "y", via: "mcp", key: "k9" } })],
+    ];
+    const people = participantsFrom(states, 1, "alice@exowatt.com");
+    // me, people, then agents by name
+    expect(people.map((p) => p.key)).toEqual(["alice@exowatt.com", "mallory@exowatt.com", "alice@exowatt.com#key:k1", "alice@exowatt.com#key:k2", "agent@orb-cut-lite#r1"]);
+    expect(people.map((p) => p.label)).toEqual(["Alice Doe", "Mallory", "Alice's agent · phi on my laptop", "Alice's agent · via CLI", "Agent"]);
+    expect(people.map((p) => isCutAgent(p))).toEqual([false, false, false, false, true]);
+    expect(people[1].agent).toBeNull();
+    const entries = presenceEntries(people);
+    // my own agents stay in my bay (the bay drops entries with my email)
+    expect(entries.map((e) => e.email)).toEqual(["mallory@exowatt.com", "alice@exowatt.com#agent:k1", "alice@exowatt.com#agent:k2", "agent@orb-cut-lite"]);
+    expect(entries[1]).toMatchObject({ name: "Alice's agent · phi on my laptop", kind: "agent", tag: "AD agent", frame: 150, selection: ["c_b"] });
+    expect(playheadTag(entries[1])).toBe("AD agent");
+    expect(peerTitle(entries[1])).toBe("Alice's agent · phi on my laptop is here");
+    expect(peerTitle(entries[3])).toBe("The agent is here");
+    expect(peerTitle({ name: "Bob Roe", email: "bob@exowatt.com" })).toBe("Bob Roe is here");
   });
 
   it("tags playheads with initials, the agent as Agent", () => {

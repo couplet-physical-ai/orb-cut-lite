@@ -80,11 +80,13 @@ export function presenceLines(presence: readonly unknown[], fps: number): string
   for (const raw of presence) {
     const s = normalizeAwareness(raw) as AwarenessState | null;
     if (!s?.user?.email) continue;
-    const key = `${s.user.email}:${s.run_id ?? ""}:${s.frame}`;
+    const key = `${s.user.email}:${s.run_id ?? s.agent?.key ?? ""}:${s.frame}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const sel = s.selection?.length ? `, selected ${s.selection.slice(0, 8).join(", ")}${s.selection.length > 8 ? "…" : ""}` : "";
-    out.push(`${s.user.name || s.user.email} (${s.user.email}, ${s.user.kind}) at ${Math.round(s.frame)} (${tc(s.frame, fps)})${s.playing ? ", playing" : ""}${sel}`);
+    // a person's agent: "Felipe's agent (via MCP)", never its key's name (user text, not for the model)
+    const who = s.agent ? `${s.user.name} (via ${s.agent.via.toUpperCase()})` : s.user.name;
+    out.push(`${who} (${s.user.email}, ${s.user.kind}) at ${Math.round(s.frame)} (${tc(s.frame, fps)})${s.playing ? ", playing" : ""}${sel}`);
   }
   return out;
 }

@@ -289,6 +289,7 @@ export class YjsCutSession implements CutSession {
       name: log?.name ?? null,
       kind: log?.kind ?? null,
       onBehalfOf: log?.on_behalf_of ?? null,
+      agentKey: log?.agent_key ?? null,
     };
   }
 

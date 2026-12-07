@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { MAX_UPLOAD_BYTES } from "../protocol/media";
 import { ADD, capability, cursor, cut, dryRun, FORCE_FLAG, idempotencyKey, limit, OUT_FLAG, READ, REMOVE, SET, waitSeconds } from "./define";
-import { FrameImageOut, MediaOut, PageOut, TransferOut } from "./outputs";
+import { ChangesOut, FrameImageOut, MediaOut, PageOut, TransferOut } from "./outputs";
 import { MediaRef } from "./refs";
 import { Time } from "./time";
 
@@ -192,7 +192,7 @@ export const media_delete = capability({
   description:
     "Remove a media item and its files (editor role). While clips on the timeline use it the answer is `in_use` with their ids; `force: true` first removes those clips (one change, undoable with cut_undo) and then the media. `dry_run` says what would go.\n\nExample: `{\"cut\": \"Launch teaser\", \"media\": \"old-take.mp4\", \"force\": true}`.",
   input: z.strictObject({ media: MediaRef, cut: cutForName, force: z.boolean().optional().describe("also remove the clips that use it (default false: refuse)"), dry_run: dryRun }),
-  output: z.looseObject({ deleted: z.boolean().describe("false for a dry run"), id: z.string(), name: z.string(), clips_removed: z.array(z.string()).describe("clips removed with it (force)"), batch_id: z.string().nullable().describe("the clip removal's batch (cut_undo brings the clips back)") }),
+  output: z.looseObject({ deleted: z.boolean().describe("false for a dry run"), id: z.string(), name: z.string(), clips_removed: z.array(z.string()).describe("clips removed with it (force)"), batch_id: z.string().nullable().describe("the clip removal's batch (cut_undo brings the clips back)"), changes: ChangesOut.optional().describe("the clips removed (a real delete)") }),
   annotations: REMOVE,
   role: "editor",
   errors: ["in_use", "invalid_edit"],

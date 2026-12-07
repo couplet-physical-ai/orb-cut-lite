@@ -4,11 +4,15 @@ import {
   colorFor,
   cutDocName,
   ENDPOINTS,
+  EXTERNAL_AGENT_COLORS,
+  externalAgentColor,
+  externalAgentName,
   looksLikeApiKey,
   mediaKindOf,
   nameFromEmail,
   normalizeAwareness,
   parseCutDocName,
+  participantLabel,
   PRESENCE_COLORS,
   roleCanEdit,
   roleFromGeneralAccess,
@@ -81,6 +85,40 @@ describe("protocol", () => {
     }
     expect(new Set(SCENE_COLORS).size).toBe(SCENE_COLORS.length);
     expect(new Set(CHAPTER_COLORS).size).toBe(CHAPTER_COLORS.length);
+  });
+
+  it("people's agents: their palette is the agent family (never orange, nobody else's), named and labelled by owner and client", () => {
+    for (const c of EXTERNAL_AGENT_COLORS) {
+      expect(isOrange(c), c).toBe(false);
+      expect(PRESENCE_COLORS.map((p) => p.toLowerCase())).not.toContain(c.toLowerCase());
+      expect(c.toLowerCase()).not.toBe(AGENT_COLOR.toLowerCase());
+      // and away from every person's hue
+      for (const p of PRESENCE_COLORS) {
+        const a = hsl(c);
+        const b = hsl(p);
+        if (b.s < 0.15) continue;
+        expect(Math.min(Math.abs(a.h - b.h), 360 - Math.abs(a.h - b.h)), `${c} vs ${p}`).toBeGreaterThan(15);
+      }
+    }
+    expect(new Set(EXTERNAL_AGENT_COLORS).size).toBe(EXTERNAL_AGENT_COLORS.length);
+    expect(externalAgentColor("abc")).toBe(externalAgentColor("abc"));
+    const first = externalAgentColor("abc");
+    expect(externalAgentColor("abc", [first])).not.toBe(first);
+    expect(EXTERNAL_AGENT_COLORS).toContain(externalAgentColor("abc", EXTERNAL_AGENT_COLORS) as never);
+    // next to another agent: the free colour farthest in hue (orchid and rose are neighbours)
+    expect(externalAgentColor("abc", ["#D48BE8"])).toBe("#8C93F8");
+    expect(externalAgentColor("abc", ["#EC8DCF"])).toBe("#8C93F8");
+    expect(externalAgentColor("abc", ["#8C93F8"])).toBe("#EC8DCF");
+    expect(externalAgentName("Felipe Arce")).toBe("Felipe's agent");
+    expect(externalAgentName("", "maya.ortiz@exowatt.com")).toBe("maya's agent");
+    const agent = { owner: "Felipe Arce", client: "phi on my laptop", via: "mcp" as const, key: "k1" };
+    expect(participantLabel({ user: { email: "f@x", name: "Felipe's agent", kind: "agent" }, agent })).toBe("Felipe's agent · phi on my laptop");
+    expect(participantLabel({ user: { email: "f@x", name: "Felipe's agent", kind: "agent" }, agent: { ...agent, client: null, via: "cli" } })).toBe("Felipe's agent · via CLI");
+    expect(participantLabel({ user: { email: "f@x", name: "Felipe Arce", kind: "human" }, agent })).toBe("Felipe Arce");
+    // only agents keep the field; a malformed one is dropped
+    expect(normalizeAwareness({ user: { email: "f@x", kind: "agent" }, agent })?.agent).toEqual(agent);
+    expect(normalizeAwareness({ user: { email: "f@x", kind: "human" }, agent })?.agent).toBeUndefined();
+    expect(normalizeAwareness({ user: { email: "f@x", kind: "agent" }, agent: { owner: "x" } })?.agent).toBeUndefined();
   });
 
   it("docs that already carry the old orange chapter/scene colours stay valid", () => {

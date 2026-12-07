@@ -82,6 +82,8 @@ export interface LogEntry {
   on_behalf_of?: string | null;
   /** agents: the run */
   run_id?: string | null;
+  /** a person's agent through MCP / the CLI (`kind: "human"`, `by` = the person): its key's opaque tag, as in its presence's `agent.key` */
+  agent_key?: string | null;
 }
 
 export type ChatRole = "user" | "agent" | "tool";

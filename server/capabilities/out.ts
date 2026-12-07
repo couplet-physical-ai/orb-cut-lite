@@ -2,7 +2,7 @@
  * Server objects -> the registry's output shapes (shared/capabilities/outputs.ts). Every time is
  * frames AND a label (`atLabel`: "0:02;15") that the time grammar reads back exactly.
  */
-import { normalizeAwareness } from "../../shared/protocol/awareness";
+import { normalizeAwareness, participantLabel } from "../../shared/protocol/awareness";
 import type { AgentRun } from "../../shared/protocol/agent";
 import type { ChatMessage, LogEntry } from "../../shared/protocol/collab";
 import type { Person } from "../../shared/protocol/common";
@@ -117,16 +117,17 @@ export function markerOut(doc: CutDoc, m: Marker) {
   return { id: m.id, name: m.name, frame: m.frame, tc: atLabel(m.frame, doc.fps), color: m.color ?? null };
 }
 
-/** awareness states -> people (humans and agents), the caller's own browser marked `me` */
-export function presenceOut(states: readonly unknown[], fps: number, email: string) {
-  const out: { email: string; name: string; kind: "human" | "agent"; me: boolean; frame: number; tc: string; selection: string[]; playing: boolean; run_id: string | null; at: number }[] = [];
+/** awareness states -> people (humans and agents), the caller's own browser marked `me`, the calling key's own agent `this_key` (`opts.keyTag`, presence.ts `keyTag`) */
+export function presenceOut(states: readonly unknown[], fps: number, email: string, opts: { keyTag?: string | null } = {}) {
+  const out: { email: string; name: string; kind: "human" | "agent"; me: boolean; frame: number; tc: string; selection: string[]; playing: boolean; run_id: string | null; via: "mcp" | "cli" | null; client: string | null; doing: string | null; this_key: boolean; at: number }[] = [];
   for (const raw of states) {
     const s = normalizeAwareness(raw);
     if (!s?.user?.email) continue;
     const frame = Math.max(0, Math.round(s.frame ?? 0));
+    const ext = s.user.kind === "agent" ? (s.agent ?? null) : null;
     out.push({
       email: s.user.email,
-      name: s.user.name ?? s.user.email,
+      name: participantLabel(s),
       kind: s.user.kind === "agent" ? "agent" : "human",
       me: s.user.kind !== "agent" && s.user.email.toLowerCase() === email.toLowerCase(),
       frame,
@@ -134,6 +135,10 @@ export function presenceOut(states: readonly unknown[], fps: number, email: stri
       selection: [...(s.selection ?? [])],
       playing: !!s.playing,
       run_id: s.run_id ?? null,
+      via: ext?.via ?? null,
+      client: ext?.client ?? null,
+      doing: ext ? (s.tool ?? null) : null,
+      this_key: !!ext && !!opts.keyTag && ext.key === opts.keyTag,
       at: s.at ?? 0,
     });
   }

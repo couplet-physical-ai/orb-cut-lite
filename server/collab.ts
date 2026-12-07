@@ -121,6 +121,8 @@ export interface ServerOrigin {
   /** agents: the person who asked */
   on_behalf_of?: string | null;
   run_id?: string | null;
+  /** a person's agent through MCP / the CLI: the key's tag (auth.ts `keyTag`, its presence's `agent.key`) */
+  agent_key?: string | null;
 }
 
 /** the system writer (jobs, info, seeding, merge repairs) */
@@ -195,6 +197,9 @@ export const SERVER_OWNED_CLOSE: CloseSpec = { code: 1008, reason: "Only the ser
 export const SERVER_OWNED_LOCKOUT: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "Too many changes to parts of this cut only the server writes; try again in a few minutes." };
 /** how many server-owned writes per person and cut before the lockout, and over what window */
 export const SERVER_OWNED_LIMIT = { strikes: 3, windowMs: 10 * 60_000 };
+/** log entry fields only the server writes: a browser's entries lose them */
+const SERVER_LOG_FIELDS = ["on_behalf_of", "run_id", "agent_key"] as const;
+
 /** a revoked personal key's connections */
 export const KEY_REVOKED_CLOSE: CloseSpec = { code: COLLAB_CLOSE.revoked.code, reason: "The personal key this connection used was revoked." };
 
@@ -582,16 +587,21 @@ function applyRole(conn: CollabConnection, role: Role | null): void {
  */
 export async function refreshCutAccess(cutId: string, emails?: readonly string[]): Promise<void> {
   forgetRoles(cutId);
+  const only = emails ? new Set(emails.map((e) => e.toLowerCase())) : null;
+  const roles = new Map<string, Role | null>();
+  const roleOf = async (email: string) => {
+    if (!roles.has(email)) roles.set(email, await currentRole(cutId, email, true));
+    return roles.get(email)!;
+  };
+  // people's agents (MCP / the CLI, server participants `key:<id>`) of someone who can no longer open it leave
+  for (const [key, e] of [...(serverPresence.get(cutId) ?? [])]) {
+    const email = key.startsWith("key:") ? String((e.state.user as { email?: unknown } | undefined)?.email ?? "").toLowerCase() : "";
+    if (email && (!only || only.has(email)) && !(await roleOf(email))) setServerPresence(cutId, key, null);
+  }
   const set = liveConns.get(cutId);
   if (!set?.size) return;
-  const only = emails ? new Set(emails.map((e) => e.toLowerCase())) : null;
   const conns = [...set].filter((c) => c.context.user && (!only || only.has(c.context.user.email.toLowerCase())));
-  const roles = new Map<string, Role | null>();
-  for (const c of conns) {
-    const email = c.context.user!.email.toLowerCase();
-    if (!roles.has(email)) roles.set(email, await currentRole(cutId, email, true));
-    applyRole(c, roles.get(email)!);
-  }
+  for (const c of conns) applyRole(c, await roleOf(c.context.user!.email.toLowerCase()));
 }
 
 /** close every live connection to a cut (archived: `COLLAB_CLOSE.archived`) */
@@ -611,12 +621,19 @@ function keyRevoked(user: Caller | undefined): boolean {
   return !!user?.keyId && revokedKeys.has(user.keyId);
 }
 
+/** the key was revoked while this process runs */
+export function isKeyRevoked(keyId: string): boolean {
+  return revokedKeys.has(keyId);
+}
+
 /**
  * A personal key was revoked: close every live connection it opened (on every cut) with
- * `KEY_REVOKED_CLOSE` (4403, no reconnect). Returns how many were closed.
+ * `KEY_REVOKED_CLOSE` (4403, no reconnect), and take its agent (server participant `key:<id>`,
+ * capabilities/presence.ts) out of every cut. Returns how many connections were closed.
  */
 export function closeKeyConnections(keyId: string): number {
   revokedKeys.add(keyId);
+  for (const cut of [...serverPresence.keys()]) setServerPresence(cut, `key:${keyId}`, null);
   let n = 0;
   for (const set of liveConns.values())
     for (const c of [...set])
@@ -773,6 +790,14 @@ interface PresenceEntry {
 
 const serverPresence = new Map<string, Map<string, PresenceEntry>>();
 let presenceTimer: ReturnType<typeof setInterval> | null = null;
+/**
+ * The awareness clocks of server participants: one counter for the process, seeded from the wall
+ * clock. Awareness keeps a left participant's clock and ignores older ones, so a participant that
+ * leaves and comes back under the same clientID (someone's agent, keyed by its key) must move
+ * forward, across restarts too.
+ */
+let presenceClock = Date.now();
+const nextPresenceClock = () => ++presenceClock;
 
 /** the awareness clientID of a server participant (stable per key, >= SERVER_CLIENT_ID_MIN) */
 export function serverClientId(key: string): number {
@@ -805,6 +830,19 @@ function pushPresence(cutId: string, id: number, clock: number, state: Record<st
  * "agent"}, frame, selection, playing: false, tool: null, view: "edit", run_id: runId})`. Kept
  * alive (re-announced every 15 s) until removed; re-applied when the doc loads again.
  */
+/** a server participant `key` is in the cut now */
+export function hasServerPresence(cutId: string, key: string): boolean {
+  return !!serverPresence.get(cutId)?.has(key);
+}
+
+/** a clientID for a new server participant in a cut: its hash, moved on past the ones taken there */
+function freeServerClientId(cutId: string, key: string, taken: Iterable<PresenceEntry>): number {
+  const used = new Set([...taken].map((e) => e.id));
+  let id = serverClientId(`${cutId}:${key}`);
+  while (used.has(id)) id = SERVER_CLIENT_ID_MIN + ((id - SERVER_CLIENT_ID_MIN + 1) % 0xfffff);
+  return id;
+}
+
 export function setServerPresence(cutId: string, key: string, state: object | null): void {
   let m = serverPresence.get(cutId);
   if (state === null) {
@@ -812,19 +850,19 @@ export function setServerPresence(cutId: string, key: string, state: object | nu
     if (!m || !e) return;
     m.delete(key);
     if (!m.size) serverPresence.delete(cutId);
-    pushPresence(cutId, e.id, e.clock + 1, null);
+    pushPresence(cutId, e.id, nextPresenceClock(), null);
     return;
   }
   if (!m) serverPresence.set(cutId, (m = new Map()));
   const prev = m.get(key);
-  const e: PresenceEntry = { id: prev?.id ?? serverClientId(`${cutId}:${key}`), clock: (prev?.clock ?? 0) + 1, state: { ...(state as Record<string, unknown>), at: Date.now() } };
+  const e: PresenceEntry = { id: prev?.id ?? freeServerClientId(cutId, key, m.values()), clock: nextPresenceClock(), state: { ...(state as Record<string, unknown>), at: Date.now() } };
   m.set(key, e);
   pushPresence(cutId, e.id, e.clock, e.state);
   if (!presenceTimer) {
     presenceTimer = setInterval(() => {
       for (const [cut, entries] of serverPresence)
         for (const p of entries.values()) {
-          p.clock += 1;
+          p.clock = nextPresenceClock();
           pushPresence(cut, p.id, p.clock, p.state);
         }
     }, collabTuning.presenceRenewMs);
@@ -939,7 +977,7 @@ function policeLog(document: Document, cutId: string, tr: Y.Transaction, conn: C
     junk.length > 0 ||
     restore.length > 0 ||
     log.length > LOG_CAP ||
-    fresh.some((m) => Object.entries(want).some(([k, v]) => m.get(k) !== v) || (m.get("on_behalf_of") ?? null) !== null || (m.get("run_id") ?? null) !== null);
+    fresh.some((m) => Object.entries(want).some(([k, v]) => m.get(k) !== v) || SERVER_LOG_FIELDS.some((k) => (m.get(k) ?? null) !== null));
   if (!needs) return;
   document.transact(() => {
     for (const r of restore) {
@@ -948,7 +986,7 @@ function policeLog(document: Document, cutId: string, tr: Y.Transaction, conn: C
     }
     for (const m of fresh) {
       for (const [k, v] of Object.entries(want)) if (m.get(k) !== v) m.set(k, v);
-      for (const k of ["on_behalf_of", "run_id"]) if ((m.get(k) ?? null) !== null) m.delete(k);
+      for (const k of SERVER_LOG_FIELDS) if ((m.get(k) ?? null) !== null) m.delete(k);
     }
     for (const i of junk.sort((a, b) => b - a)) if (i < log.length) log.delete(i, 1);
     if (log.length > LOG_CAP) log.delete(0, log.length - LOG_CAP);
@@ -1247,7 +1285,7 @@ export async function withCutDoc<T>(cutId: string, origin: ServerOrigin, fn: (yd
 
 /** the log entry for a write by `origin` */
 export function logEntryFor(origin: ServerOrigin, summary: string): Omit<LogEntry, "id" | "at"> {
-  return { by: origin.by, name: origin.name, summary, kind: origin.kind, on_behalf_of: origin.on_behalf_of ?? null, run_id: origin.run_id ?? null };
+  return { by: origin.by, name: origin.name, summary, kind: origin.kind, on_behalf_of: origin.on_behalf_of ?? null, run_id: origin.run_id ?? null, ...(origin.agent_key ? { agent_key: origin.agent_key } : {}) };
 }
 
 /**
@@ -1310,10 +1348,14 @@ export async function setCutInfo(cutId: string, info: Partial<CutInfo>): Promise
   await withCutDoc(cutId, SYSTEM_ORIGIN, (y) => yd.setInfo(y, { ...info, updated_at: new Date().toISOString() }));
 }
 
-/** people connected to a cut right now (awareness states of the loaded doc) */
+/**
+ * Who is in a cut right now: the awareness states of the loaded doc (browsers and server
+ * participants); when nobody has it open (the doc is not loaded), the server participants alone
+ * (agent runs, people's agents through MCP / the CLI).
+ */
 export function presenceOf(cutId: string): unknown[] {
   const doc = instance?.documents.get(cutDocName(cutId));
-  if (!doc) return [];
+  if (!doc || doc.isLoading) return [...(serverPresence.get(cutId)?.values() ?? [])].map((e) => e.state);
   return [...doc.awareness.getStates().values()];
 }
 

@@ -247,7 +247,7 @@ describe.skipIf(!DB)("security review: live server (Postgres)", () => {
     b.doc.transact(() => {
       const cur = ydocToCutDoc(b.doc);
       applyCutDocToY(b.doc, { ...cur, clips: cur.clips.map((c) => (c.id === "c_b" ? { ...c, start: 40 } : c)) });
-      appendLog(b.doc, { by: "ceo@exowatt.com", name: "The CEO", summary: "moved B", kind: "agent", on_behalf_of: "x@exowatt.com", run_id: "r_fake" });
+      appendLog(b.doc, { by: "ceo@exowatt.com", name: "The CEO", summary: "moved B", kind: "agent", on_behalf_of: "x@exowatt.com", run_id: "r_fake", agent_key: "0123456789ab" });
       const log = cutTypes(b.doc).log;
       log.push(["junk entry"] as never);
       const honest = log.toArray().find((m) => m instanceof Y.Map && m.get("summary") === "an honest entry") as Y.Map<unknown>;
@@ -269,6 +269,7 @@ describe.skipIf(!DB)("security review: live server (Postgres)", () => {
     expect(log.find((e) => e.summary === "moved B")).toEqual(expect.objectContaining({ by: alice, name: nameFromEmail(alice), kind: "human" }));
     expect(log.find((e) => e.summary === "moved B")?.run_id ?? null).toBeNull();
     expect(log.find((e) => e.summary === "moved B")?.on_behalf_of ?? null).toBeNull();
+    expect(log.find((e) => e.summary === "moved B")?.agent_key ?? null).toBeNull();
     expect(log.find((e) => e.summary === "an honest entry")).toMatchObject({ by: alice, name: "Alice" });
     expect(log.some((e) => e.summary === "rewritten history")).toBe(false);
     // the timeline edit itself stands, and the log is not a server-owned part: no close

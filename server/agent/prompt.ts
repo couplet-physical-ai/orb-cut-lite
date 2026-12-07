@@ -60,7 +60,7 @@ export function openingMessage(c: OpeningContext): string {
       `- ${c.asker.name}'s playhead is at frame ${c.playhead} (${atLabel(c.playhead, fps)})${c.selection.length ? `; selected: ${c.selection.slice(0, 20).join(", ")}` : "; nothing selected"}. "Here", "this clip" and "the selection" refer to these: in edits, "playhead" and "@selection" mean exactly them.`,
     );
   } else L.push(`- ${c.asker.name} is not in the cut right now (no playhead or selection: give times and names, not "playhead" or "@selection").`);
-  const others = presenceLines(c.presence, fps).filter((l) => !l.includes(`(${c.asker.email},`));
+  const others = presenceLines(c.presence, fps).filter((l) => !l.includes(`(${c.asker.email}, human)`));
   if (others.length) L.push(`- Also in the cut: ${others.join("; ")}.`);
   const prior = c.history.filter((m) => (m.role === "user" || m.role === "agent") && m.run_id !== c.runId && m.text.trim()).slice(-8);
   if (prior.length) {
