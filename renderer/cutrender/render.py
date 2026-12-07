@@ -801,8 +801,9 @@ def _gb(n):
     return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{max(0, n) / 1e6:.0f} MB"
 
 
-def memory_plan(ctx, segs, preset, budget=None, cpus=None, room=AUTO):
-    """Fit a render in `budget` bytes (default memory_budget()); `segs` as segments() gives them.
+def memory_plan(ctx, segs, preset, budget=None, cpus=None, room=AUTO, need=None):
+    """Fit a render in `budget` bytes (default memory_budget()); `segs` as segments() gives them, `need` the indexes
+    of those that will run (None: all; cut-lite: an export renders only the chunks its cache lacks).
 
     * The segments keep what the heaviest one needs alone with one decoder thread per input, at least SEG_SHARE
       of the budget; the encoder gets the rest: x264's own thread count (1.5 a core) down to ENC_THREADS_MIN
@@ -834,7 +835,8 @@ def memory_plan(ctx, segs, preset, budget=None, cpus=None, room=AUTO):
     soft = budget if room is None else min(budget, room)
     fixed = PY_MB * _MB + 2 * ctx.frame_bytes
     rest = soft - fixed
-    heaviest = max([segment_bytes(ctx, act, 1) for _a, _b, act in segs] or [0])
+    heaviest = max([segment_bytes(ctx, act, 1) for i, (_a, _b, act) in enumerate(segs)
+                    if need is None or i in need] or [0])
     enc_room = rest - max(heaviest, int(soft * SEG_SHARE))
 
     def enc(t, la):
@@ -1561,14 +1563,22 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
         keys = sorted({x["start"] for x in man["chapters"] + man["scenes"] if x["start"] > 0})[:1000]
         part = out_dir / f".{name}.mp4.part"
         segs = segments(layers, r0, r1)
-        mem = memory_plan(ctx, segs, preset)  # cut-lite: x264 threads/lookahead, decoder threads, look-ahead
-        if mem.over_budget and warn:  # cut-lite: a 4K picture: x264 alone needs more than the budget leaves
-            la = mem.lookahead or cfg["lookahead"]
-            where = (f"within the {_gb(mem.room)} this server has free" if mem.room is not None
-                     else "over the budget (no memory limit found)")
-            warn(f"{W}x{H} at {d['fps']} fps needs about {_gb(mem.need)} of memory, more than the "
-                 f"{mem.budget // _MB} MB render budget: x264 runs with 1 thread and a {la}-frame look-ahead "
-                 f"(slower), {where}")
+
+        def mem_plan(todo):
+            """cut-lite: x264 threads/lookahead, decoder threads, look-ahead, for the segments `todo` touches (after
+            the cache lookup: an export whose chunks are all cached needs no encoder memory)."""
+            need = {i for i, (a, b, _act) in enumerate(segs) for ch in todo if a < ch.b and b > ch.a}
+            m = memory_plan(ctx, segs, preset, need=need)
+            if m.over_budget and warn:  # cut-lite: a 4K picture: x264 alone needs more than the budget leaves
+                la = m.lookahead or cfg["lookahead"]
+                where = (f"within the {_gb(m.room)} this server has free" if m.room is not None
+                         else "over the budget (no memory limit found)")
+                warn(f"{W}x{H} at {d['fps']} fps needs about {_gb(m.need)} of memory, more than the "
+                     f"{m.budget // _MB} MB render budget: x264 runs with 1 thread and a {la}-frame look-ahead "
+                     f"(slower), {where}")
+            return m
+
+        mem = None
         # cut-lite: the picture in chunks (see the chunks section above): reuse what the cache has, render the rest
         tkeys = [k + r0 for k in keys]  # chapter/scene starts in timeline frames
         cache = Path(chunk_cache).expanduser().resolve() if chunk_cache else None  # the concat list is elsewhere
@@ -1583,10 +1593,17 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                 warn(f"the chunk cache {cache} can't be written: this export reuses what is there and keeps nothing")
         used = {L.path for L in layers if L.path}
         ident = {e["path"]: media_identity(e) for e in media.values() if e.get("path") in used}
+        # every chunk ends with the VBV buffer as full as the next one assumes at its start (vbv-end = the initial
+        # occupancy, 1 s of maxrate), so the joined stream keeps the preset's rate cap across joins
+        vbv_max, vbv_buf = _vbv(W, H, fps, preset)
+        x264_params = f"stitchable=1:vbv-end={vbv_max / vbv_buf:g}"
+        # the key has the preset's encoder flags, not the x264 threads and look-ahead memory_plan picks for the memory
+        # free at the time: those are not in the stream's headers, change the pictures by a fraction of a dB (as they
+        # do for a render without a cache), and keying them would make reuse depend on the load and on the heaviest
+        # segment anywhere in the cut
         common = {"w": W, "h": H, "doc_size": [d["width"], d["height"]], "fps": str(ctx.fps), "bg": ctx.bg,
-                  "preset": preset, "cfg": cfg, "pad": CHUNK_PAD,
-                  "enc": video_encode_args(cfg, preset, fps, W, H, threads=mem.enc_threads, lookahead=mem.lookahead),
-                  "machinery": renderer_identity(ff), "pull": ctx.pull}
+                  "preset": preset, "cfg": cfg, "pad": CHUNK_PAD, "enc": video_encode_args(cfg, preset, fps, W, H),
+                  "x264_params": x264_params, "machinery": renderer_identity(ff), "pull": ctx.pull}
         chunks = [Chunk(a, b) for a, b in chunk_bounds(segs, tkeys, r0, r1, ctx.fps)]
         first = {}  # key -> the first chunk with it
         for i, ch in enumerate(chunks):
@@ -1619,7 +1636,7 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
             kargs = ["-force_key_frames", "expr:" + "+".join(f"eq(n,{k})" for k in keys),
                      "-bsf:v", f"noise=drop=gte(n\\,{ch.n})"]
             return [*chunk_args, *video_encode_args(cfg, preset, fps, W, H, kargs, mem.enc_threads, mem.lookahead),
-                    "-x264-params", "stitchable=1", *color, "-an", "-f", "mp4", str(dest)]
+                    "-x264-params", x264_params, *color, "-an", "-f", "mp4", str(dest)]
 
         def land(e):
             """Wait for a chunk's encoder, check its file and put it in the cache (or keep it for this render)."""
@@ -1765,22 +1782,34 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
 
         state["done"] = frames_total - sum(ch.n for ch in chunks if ch.todo)  # reused chunks count as done
         report("video", state["done"] / frames_total, progress_msg())
-        produce([ch for ch in chunks if ch.todo])
+        def run(todo):
+            nonlocal mem
+            if todo:
+                mem = mem_plan(todo)
+                produce(todo)
+
+        run([ch for ch in chunks if ch.todo])
         # every chunk must have the same SPS/PPS to join by stream copy: a cached one that doesn't (nothing the key
         # covers should allow it) is rendered again
-        ref = next((ch.avcc for ch in chunks if ch.dup_of is None and not ch.reused), None)
-        if ref is None:
-            ref = collections.Counter(ch.avcc for ch in chunks if ch.dup_of is None).most_common(1)[0][0]
-        stale = [ch for ch in chunks if ch.dup_of is None and ch.avcc != ref]
+        def again(stale):  # (done stays where it is: it never goes back)
+            for ch in stale:
+                ch.path.unlink(missing_ok=True)
+                ch.path, ch.avcc, ch.reused = None, None, False
+            run(stale)
+
+        own = [ch for ch in chunks if ch.dup_of is None]
+        if all(ch.reused for ch in own) and len({ch.avcc for ch in own}) > 1:
+            again(own[:1])  # all from the cache and they disagree: what this encoder writes decides
+        ref = next(ch.avcc for ch in own if not ch.reused) if not all(ch.reused for ch in own) else own[0].avcc
+        stale = [ch for ch in own if ch.avcc != ref]
         if any(not ch.reused for ch in stale):
             raise OrbError("the encoder wrote chunks that can't be joined (their H.264 headers differ)")
         if stale:
             if warn:
                 warn(f"{len(stale)} cached chunk(s) did not match this encoder's settings; rendering them again")
-            for ch in stale:  # (done stays where it is: it never goes back)
-                ch.path.unlink(missing_ok=True)
-                ch.path, ch.avcc, ch.reused = None, None, False
-            produce(stale)
+            again(stale)
+        if any(ch.avcc != ref for ch in own):
+            raise OrbError("the encoder wrote chunks that can't be joined (their H.264 headers differ)")
         for ch in chunks:
             if ch.dup_of is not None:
                 src = chunks[ch.dup_of]

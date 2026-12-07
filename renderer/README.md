@@ -338,8 +338,8 @@ in front of x264 instead of 26).
 #### Incremental export (cut-lite)
 
 A re-export after a small change renders only what the change touched. The picture is encoded in
-**chunks**, each its own x264 run (the same flags as a whole-file encode, plus `stitchable=1`), so
-each starts with an IDR frame and decodes on its own. The chunks are joined by stream copy (ffmpeg's
+**chunks**, each its own x264 run (the same flags as a whole-file encode, plus `stitchable=1` and
+`vbv-end`, below), so each starts with an IDR frame and decodes on its own. The chunks are joined by stream copy (ffmpeg's
 concat demuxer) with the mix's AAC into one `+faststart` MP4; the audio is always mixed whole.
 
 - **Where the chunks are cut**: at every segment boundary (the set of visible clips changes), every
@@ -353,13 +353,23 @@ concat demuxer) with the mix's AAC into one `+faststart` MP4; the audio is alway
   identity: the server's `sha256`, else path, size and mtime; the source position and speed), fit,
   opacity, transform, the fade/transition ramps, a title's or solid's whole generator (text, style).
   Plus everything common: output and document size, fps, background, preset and its x264 flags, and
-  the machinery (this renderer's files and fonts, `ffmpeg -version`, Pillow's version). A change of
-  any of them is a different chunk; the cache is only an optimisation.
-- **The cache** (`--chunk-cache DIR`): one `<key>.mp4` per chunk, written as a `.part` and renamed.
-  Before a cached chunk is used its SPS/PPS (`avcC`) and frame count are read back; a damaged or
-  short file is rendered again, and so is one whose SPS/PPS differ from this render's. A chunk in
-  which a source ran short (a held frame) is never kept. Reusing a chunk touches its mtime; the
-  server prunes by least recent use (`server/render/chunks.ts`, `RENDER_CACHE_BYTES`).
+  x264's threads and look-ahead (`memory_plan`'s), and the machinery (this renderer's files, the title
+  and subtitle font files in use, `ffmpeg -version`, Pillow's version). A change of any of them is a
+  different chunk; the cache is only an optimisation.
+- **The cache** (`--chunk-cache DIR`, made absolute): one `<key>.<sha256 of the file>.mp4` per
+  chunk, written as a `.part` and renamed. Before a cached chunk is used its bytes are checked
+  against that checksum and its SPS/PPS (`avcC`) and frame count are read back; a damaged or short
+  file is rendered again, and so is one whose SPS/PPS differ from this render's encoder (when every
+  chunk came from the cache and they disagree, the first is rendered again to settle it). A chunk in
+  which a source ran short (a held frame) is never kept; a directory the renderer can't write is
+  only read (a warning). Reusing a chunk touches its mtime; the server prunes by least recent use
+  (`server/render/chunks.ts`, `RENDER_CACHE_BYTES`). `reused_frames` counts cache hits only; a
+  chunk repeated within one export (a long slate) is encoded once and counted as rendered.
+- **A segment restarted at a missing chunk** (its earlier chunks were cached) gives the same pictures
+  as one started at the segment's first frame, except near a video layer's end: the overlay holds a
+  layer's last picture only if it decoded one. So such a segment starts at least 2 s
+  (`SOURCE_TAIL_S`) before any of its video streams ends (at its own start when ffprobe can't say)
+  and its frames before the chunk are dropped.
 - **Exact timing**: the concat list gives every chunk its exact duration in whole microseconds
   (rounded once at each chunk's end): without it ffmpeg 5.1 drifted by up to 10 ticks a join at 60
   fps. Checked on ffmpeg 5.1, 6.1, 7.0, 7.1 and 9.1 at 24, 30000/1001, 30 and 60 fps: every frame's
@@ -370,15 +380,18 @@ concat demuxer) with the mix's AAC into one `+faststart` MP4; the audio is alway
   more times (`CHUNK_PAD`) behind a forced IDR (`-force_key_frames expr:eq(n,N)`) and those packets
   are dropped as they leave the encoder (`-bsf:v noise=drop=gte(n,N)`); with a closed GOP the
   chunk's frames are exactly the packets before that IDR. About 0.1 s of x264 a chunk.
+- **The rate cap across joins**: each encoder starts with the VBV buffer at 1 s of maxrate (half
+  full, `-rc_init_occupancy`) and must end there too (`vbv-end=0.5`), so a chunk never spends the
+  next one's allowance and the joined stream keeps the preset's cap as one encode would.
 - **Memory**: up to 2 chunk encoders are alive at once (`enc_slots`: one being fed while the one
   before drains its look-ahead) when both fit the budget, else 1 (a 4K picture always 1). The
   plan counts each. The AAC encode beside the picture is about 20 MB.
 - **Equal to a whole render**: a chunked render decodes to the same pictures as a render of the same
   doc without a cache (PSNR per frame over 45 dB; with the same chunks, identical), with the same
   frame count, timestamps and stream facts (`tests/test_incremental.py`). Against one long encode
-  of 9b71b4c9 (1,891 frames, 20 chunks; PSNR against a master encode): mean 48.4 vs 48.6 dB, the
-  same worst frame (37.9), 0.5 % more bytes. A first export costs more time: on 2 CPUs 60 s
-  instead of 56 (x264 starts per chunk, and the repeats above).
+  of 9b71b4c9 (1,891 frames, 20 chunks; PSNR against a master encode): mean 48.5 vs 48.6 dB, the
+  same worst frame (38.0 vs 37.9), 0.4 % more bytes. A first export costs more time: on 2 CPUs 62 s
+  instead of 57 (x264 starts per chunk, and the repeats above).
 
 ### `frame`
 

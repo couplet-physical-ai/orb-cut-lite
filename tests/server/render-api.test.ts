@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
 import { HocuspocusProvider } from "@hocuspocus/provider";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
 import { emptyDoc, makeClip } from "../../shared/model/doc";
@@ -205,6 +205,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
   });
 
   it.skipIf(!tools)("incremental export: a re-export renders only the chunks a change touched and says how many frames it reused", async () => {
+    vi.stubEnv("RENDER_CACHE_BYTES", String(2 ** 31)); // on, whatever the environment running the tests says
     const cut = await createCut("Incremental");
     // red media, then blue with a 10-frame box: chunks [0,60) [60,75) [75,90) (the 5 frames after the box join it)
     const doc = (box: string) =>
@@ -245,6 +246,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     const { renderOut } = await import("../../server/capabilities/out");
     expect(renderOut(changed, base).reused_frames).toBe(75);
   }, 180_000);
+  afterEach(() => vi.unstubAllEnvs());
 
   it.skipIf(!tools)("cancel mid-render: SIGTERM, status cancelled, no partial file anywhere", async () => {
     const cut = await createCut("Long one");

@@ -78,12 +78,19 @@ export async function pruneRenderCache(cap: number = renderCacheCap(), root: str
   }
   entries.sort((a, b) => a.mtime - b.mtime);
   let bytes = entries.reduce((n, e) => n + e.size, 0);
-  let i = 0;
-  for (; i < entries.length && bytes > cap; i++) {
-    const e = entries[i]!;
-    if (await unlink(e.path).then(() => true, () => false)) removed++;
+  let files = entries.length;
+  for (const e of entries) {
+    if (bytes <= cap) break;
+    // gone counts only when it is (one this process can't delete stays counted; the scan goes on)
+    const gone = await unlink(e.path).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+    if (!gone) continue;
+    removed++;
+    files--;
     bytes -= e.size;
   }
   for (const cut of cuts) await rmdir(join(root, cut)).catch(() => {}); // only the empty ones go
-  return { files: entries.length - i, bytes, removed };
+  return { files, bytes, removed };
 }

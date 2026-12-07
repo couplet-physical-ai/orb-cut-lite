@@ -330,7 +330,7 @@ class Renders(unittest.TestCase):
                 self.assertEqual((opt["-progress"], opt["-stats_period"]), ("pipe:1", R.FLOW_REPORT_S))  # flow control
                 self.assertEqual((opt["-crf"], opt["-profile:v"]), (str(R.PRESETS[preset]["crf"]), "high"))
                 self.assertEqual((opt["-preset"], opt["-c:v"], opt["-x264-params"]),
-                                 (R.PRESETS[preset]["x264"], "libx264", "stitchable=1"))
+                                 (R.PRESETS[preset]["x264"], "libx264", "stitchable=1:vbv-end=0.5"))
                 self.assertIn("-an", cmd)  # the picture only
                 # no chapters/scenes: only the IDR in front of the chunk's end padding, whose packets are dropped
                 self.assertEqual((opt["-force_key_frames"], opt["-bsf:v"]), ("expr:eq(n,20)", "noise=drop=gte(n\\,20)"))

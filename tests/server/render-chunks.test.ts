@@ -3,7 +3,7 @@
  * the per-cut directory, the RENDER_CACHE_BYTES cap (0 turns it off) and the LRU prune by mtime (the
  * renderer touches what it reuses), stale .part files and empty cut directories. No DB, no renderer.
  */
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -36,6 +36,7 @@ describe("render chunk cache", () => {
   });
 
   it("one directory per cut, never outside the cache; none when the cache is off", () => {
+    vi.stubEnv("RENDER_CACHE_BYTES", ""); // the default, whatever the environment running the tests says
     expect(renderCacheDir(CUT_A.toUpperCase(), root)).toBe(join(root, CUT_A));
     expect(renderCacheDir("../../etc", root)).toBeNull();
     expect(renderCacheDir("", root)).toBeNull();
@@ -59,6 +60,22 @@ describe("render chunk cache", () => {
     expect(await pruneRenderCache(400, r, now)).toMatchObject({ files: 1, removed: 1 });
     expect(existsSync(join(r, CUT_B))).toBe(false);
     expect(statSync(join(r, CUT_A)).isDirectory()).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("a chunk it can't delete stays counted and the scan goes on", async () => {
+    const r = join(root, "locked");
+    const now = Date.now();
+    const locked = chunk(join(r, CUT_A), "aa.mp4", 400, 300, now); // the oldest, in a directory it can't write
+    const old = chunk(join(r, CUT_B), "bb.mp4", 400, 200, now);
+    const fresh = chunk(join(r, CUT_B), "cc.mp4", 400, 100, now);
+    chmodSync(join(r, CUT_A), 0o555);
+    try {
+      expect(await pruneRenderCache(900, r, now)).toEqual({ files: 2, bytes: 800, removed: 1 });
+      expect(existsSync(locked) && existsSync(fresh)).toBe(true);
+      expect(existsSync(old)).toBe(false);
+    } finally {
+      chmodSync(join(r, CUT_A), 0o755);
+    }
   });
 
   it("removes a dead renderer's .part files, not a running one's", async () => {

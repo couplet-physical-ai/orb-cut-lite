@@ -148,6 +148,17 @@ class Incremental(unittest.TestCase):
         r = R.render(doc, media, self.tmp, name="three", preset="final", chunk_cache=self.cache)
         self.assertEqual(r["rendered_frames"], 0)
 
+    def test_a_fully_cached_export_needs_no_encoder_memory(self):
+        """memory_plan runs only for chunks to render: with every chunk cached, a server without the memory for x264
+        (a 4K cut while other work runs) still exports; a change then needs it again."""
+        doc = three_shots("solid")
+        self.render(doc, "one")
+        with mock.patch.object(R, "service_room", lambda: 1):
+            r = self.render(doc, "two")
+            self.assertEqual(r["rendered_frames"], 0)
+            with self.assertRaisesRegex(OrbError, "more than this server can give"):
+                self.render(three_shots("solid", value="#FF00FF"), "three")
+
     def test_presets_have_their_own_chunks(self):
         doc = three_shots("solid")
         self.render(doc, "final")
@@ -163,6 +174,22 @@ class Incremental(unittest.TestCase):
         self.assertEqual(vids, sorted(vids))
         self.assertAlmostEqual(vids[0], 150 / 180)  # the reused frames are done from the start
         self.assertEqual(vids[-1], 1.0)
+
+    def test_cached_chunks_whose_headers_disagree_are_settled_by_the_encoder(self):
+        """All chunks from the cache, one with other SPS/PPS (a valid file, checksum and all): this render's encoder
+        decides which headers are right, the odd one is rendered again, and the file joins cleanly."""
+        doc = three_shots("solid")
+        self.render(doc, "one")
+        first = min(self.cache.glob("*.mp4"), key=lambda p: p.stat().st_mtime_ns)  # [0, 60): the palette shot
+        other = self.tmp / "other.mp4"
+        S.ff("-f", "lavfi", "-i", f"color=c=gray:s={S.W}x{S.H}:r=30", "-frames:v", "60", "-c:v", "libx264",
+             "-profile:v", "main", "-pix_fmt", "yuv420p", str(other))
+        key = first.name.split(".")[0]
+        first.unlink()
+        other.rename(self.cache / f"{key}.{R.file_sha256(other)}.mp4")
+        r = self.render(doc, "two")
+        self.assertEqual((r["chunks_reused"], r["rendered_frames"]), (4, 60))
+        self.assert_same_as_full(r, doc, "two")
 
     def test_cancel_leaves_nothing_in_the_cache(self):
         stop = threading.Event()
