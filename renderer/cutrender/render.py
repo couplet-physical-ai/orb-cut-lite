@@ -28,6 +28,7 @@ How (frame-accurate for any number of clips):
 from __future__ import annotations
 
 import functools
+import io
 import itertools
 import json
 import math
@@ -51,16 +52,24 @@ from .titles import render_title
 # gop_s: the longest keyframe interval (seconds). Short GOPs make every seek cheap (a seek decodes at most
 # gop_s of frames), which is what keeps synced playback (the present page, Studio's monitors) smooth; the
 # VBV cap (_vbv) keeps 1 s peaks within what a slow shareable-link connection can carry.
-# lookahead (cut-lite): x264's own rc-lookahead for that x264 preset (veryfast 10, medium 40); memory_plan may
-# shorten it, never below the GOP.
+# lookahead (cut-lite): x264's own rc-lookahead for that x264 preset (veryfast 10, medium 40, slow 50); memory_plan
+# may shorten it, never below the GOP.
+# vbv (cut-lite): how the VBV maxrate scales (_vbv): "share" (preview, final: for watching over a shared link) or
+# "master" (an upload master for X / YouTube, which re-encode it: a much higher cap).
 PRESETS = {
     "preview": {"max_width": 960, "crf": 28, "x264": "veryfast", "audio_bitrate": "128k", "gop_s": 0.5,
-                "lookahead": 10},
+                "lookahead": 10, "vbv": "share"},
     "final": {"max_width": None, "crf": 20, "x264": "medium", "audio_bitrate": "192k", "gop_s": 0.5,
-              "lookahead": 40},
+              "lookahead": 40, "vbv": "share"},
+    "master": {"max_width": None, "crf": 15, "x264": "slow", "audio_bitrate": "320k", "gop_s": 0.5,
+               "lookahead": 50, "vbv": "master"},
 }
 VBV_REF_MBPS = 6.0  # the cap at 1920x1080, 30 fps; scaled by pixel rate
 VBV_MIN_MBPS, VBV_MAX_MBPS = 4.0, 20.0
+# cut-lite: master's cap: 20 Mbps at 1920x1080, 30 fps, scaled by the square root of the pixel rate (YouTube's own
+# upload recommendations grow about that way: 4K60 gets 57 Mbps, where a linear scale would give 160), 10-100 Mbps
+MASTER_VBV_REF_MBPS = 20.0
+MASTER_VBV_MIN_MBPS, MASTER_VBV_MAX_MBPS = 10.0, 100.0
 SR = 48000
 EPS = 0.001  # seconds: a source frame this close after a frame's time still counts as on it
 AUDIO_BATCH = 32
@@ -139,14 +148,20 @@ def output_size(doc, preset):
     return w, h
 
 
-def _vbv(w, h, fps):
-    """(maxrate, bufsize) in kbit/s for an H.264 encode of w x h at fps.
+def _vbv(w, h, fps, preset="final"):
+    """(maxrate, bufsize) in kbit/s for an H.264 encode of w x h at fps with a preset.
 
-    maxrate = 6 Mbps x (w*h*fps) / (1920*1080*30), clamped to 4-20 Mbps; bufsize = 2 x maxrate. So
-    1080p30 gets 6M/12M and 1080p60 12M/24M."""
+    preview, final: maxrate = 6 Mbps x (w*h*fps) / (1920*1080*30), clamped to 4-20 Mbps. So 1080p30 gets 6M/12M
+    and 1080p60 12M/24M.
+    master (cut-lite): maxrate = 20 Mbps x sqrt((w*h*fps) / (1920*1080*30)), clamped to 10-100 Mbps. So 1080p30
+    gets 20M, 1080p60 28M, 1440p60 38M, 4K30 40M and 4K60 57M.
+    bufsize = 2 x maxrate."""
     rate = float(fps) if fps else 30.0
-    mbps = VBV_REF_MBPS * (int(w) * int(h) * rate) / (1920 * 1080 * 30)
-    mbps = min(VBV_MAX_MBPS, max(VBV_MIN_MBPS, mbps))
+    ratio = (int(w) * int(h) * rate) / (1920 * 1080 * 30)
+    if PRESETS[preset].get("vbv") == "master":
+        mbps = min(MASTER_VBV_MAX_MBPS, max(MASTER_VBV_MIN_MBPS, MASTER_VBV_REF_MBPS * math.sqrt(ratio)))
+    else:
+        mbps = min(VBV_MAX_MBPS, max(VBV_MIN_MBPS, VBV_REF_MBPS * ratio))
     maxrate = int(round(mbps * 1000))
     return maxrate, 2 * maxrate
 
@@ -166,7 +181,7 @@ def video_encode_args(cfg, preset, fps, w, h, key_args=(), threads=None, lookahe
     cut-lite: `threads` x264 threads (None: x264's 1.5 a core), `lookahead` its rc-lookahead (None: the
     preset's); memory_plan picks both."""
     g = gop_frames(fps, preset)
-    maxrate, bufsize = _vbv(w, h, fps)
+    maxrate, bufsize = _vbv(w, h, fps, preset)
     mem = (["-threads", str(threads)] if threads else []) + (["-rc-lookahead", str(lookahead)] if lookahead else [])
     return ["-c:v", "libx264", "-preset", cfg["x264"], "-crf", str(cfg["crf"]),
             "-maxrate", f"{maxrate}k", "-bufsize", f"{bufsize}k", "-rc_init_occupancy", f"{maxrate}k",
@@ -557,16 +572,41 @@ def segments(layers, r0, r1):
 # with every queue full (a segment waiting on its pipe); ffmpeg 5.1 (the server's), without the threads and queues
 # of >= 7, holds less. ffmpeg 7.x is the exception: it lets a many-layer segment buffer most of its frames in the
 # graph (8.1 and 9 do not), which no estimate here covers. Measurements: renderer/README.md (Memory).
+#
+# The encoder (4K, cut-lite): x264 holds about 2 raw frames per look-ahead frame (the picture and its half-size
+# copies), 23 MiB at 3840x2160, so at 4K x264 alone needs 624 MiB at 1 thread and lookahead 10 and 1090 MiB at
+# lookahead 30 (Debian trixie's ffmpeg 7.1, measured). The encoder model below is calibrated there, at 4K and
+# 1080p, with flow control (_EncoderFlow) keeping ffmpeg's own queues in front of x264 (26 raw frames, 309 MiB at
+# 4K) empty. A 4K60 render can't fit 900 MB at any x264 setting worth a final: memory_plan then lets it use what
+# the service has left (service_room) at 1 thread, or refuses it, instead of letting the kernel kill the service.
 
 MEMORY_MB = 900  # ORB_RENDER_MEMORY_MB's default: the renderer beside the Node server in a 1.8 GiB service
 _MB = 1 << 20
 PROC_MB = 20  # an ffmpeg before any frame: code, libraries, contexts
+ENC_PROC_MB = 55  # the encoder's ffmpeg and x264 before any frame (x264's per-thread and rate-control buffers)
 PY_MB = 30  # this python
 INPUT_MB = 12  # per input: demuxer, decoder and filter contexts, packets
 HELD = 4  # decoded frames an input holds besides those of its decoding threads (the queue to the filter graph)
 DPB = 7  # reference and reordering frames of an inter-coded source (H.264, HEVC, VP9, ...)
 OUT_HELD = 10  # raw frames a segment holds for its pipe (8 queued to the rawvideo encoder, the muxer's, one)
-ENC_QUEUED = 24  # raw frames the encoder's ffmpeg queues (demuxer, decoder, filter: 8 each)
+ENC_QUEUED = 26  # raw frames ffmpeg 7.x queues in front of x264 when nothing holds them back (3 queues of 8 + 1 each)
+# raw frames _EncoderFlow lets the encoder hold beyond x264's own delay: FLOW_SLACK_MB of them, 4 to 32 (3840x2160: 4,
+# 1920x1080: 11). Fewer starve x264 between two progress reports (a 1080p final took 1.6x as long with 4)
+FLOW_SLACK_MB, FLOW_SLACK_MIN, FLOW_SLACK_MAX = 32, 4, 32
+FLOW_REPORT_S = "0.05"  # the encoder's -stats_period: how often it says how many frames it has written
+FLOW_STALL_S = 20.0  # a write that waits this long with no frame encoded widens the window (never a deadlock)
+# x264's frames, in raw frames (w*h*3/2), measured on ffmpeg 7.1 at 3840x2160 and 1920x1080 (renderer/README.md):
+# a base, each frame thread (its reconstructed picture and buffers), each frame in the look-ahead (and the
+# threaded look-ahead's B-frames + 1 when threads > 1), each reference above 3 (slow keeps 5)
+X264_BASE, X264_THREAD, X264_LOOKAHEAD, X264_REF = 23.0, 5.5, 1.96, 2.3
+X264_BFRAMES = 3  # every x264 preset used here (veryfast, medium, slow)
+X264_REFS = {"ultrafast": 1, "superfast": 1, "veryfast": 1, "faster": 2, "fast": 2, "medium": 3, "slow": 5,
+             "slower": 8, "veryslow": 16, "placebo": 16}
+X264_TRELLIS = frozenset({"slow", "slower", "veryslow", "placebo"})  # b-adapt 2: x264 decides 4x the B-frames ahead
+SERVICE_HEADROOM_MB = 250  # what service_room leaves the Node server and anything else in the service
+CGROUP_ROOT, PROC_SELF = Path("/sys/fs/cgroup"), Path("/proc/self")  # where service_room reads (tests move them)
+AUTO = object()  # memory_plan(room=AUTO): read the service's limit (service_room)
+LOOKAHEAD_FLOOR = 10  # within the service's room, x264's look-ahead may go below the GOP down to preview's (10)
 SEG_SHARE = 0.25  # the segments keep at least this share of the budget, or what the heaviest needs alone
 ENC_THREADS_MIN = 2  # x264 threads memory_plan keeps (one thread encodes at half the speed)
 DEC_THREADS_MAX = 4  # decoder threads per input at most (decoding is rarely what limits a render)
@@ -648,11 +688,83 @@ def segment_bytes(ctx, active, threads=1):
             + sum(_layer_bytes(ctx, L, threads) for L in active))
 
 
-def encoder_bytes(W, H, threads, lookahead):
-    """Estimated peak memory (bytes) of the encoder's ffmpeg: its queued raw frames and x264's frames (a picture
-    with its lowres copies, about 2 raw frames each: the lookahead, 8 for B-frames and references, 3.5 a thread)."""
+def flow_slack(W, H):
+    """Raw frames _EncoderFlow lets the encoder hold beyond x264's delay for a W x H picture (FLOW_SLACK_*)."""
+    return max(FLOW_SLACK_MIN, min(FLOW_SLACK_MAX, round(FLOW_SLACK_MB * _MB / (W * H * 3 // 2))))
+
+
+def encoder_bytes(W, H, threads, lookahead, x264="medium", queued=None):
+    """Estimated peak memory (bytes) of the encoder's ffmpeg at an x264 preset: the raw frames queued in front of x264
+    (`queued`; None: what _EncoderFlow lets in, flow_slack + 2; ENC_QUEUED without it) and x264's own (X264_*).
+    Measured on ffmpeg 7.1 (MiB, nothing queued): 3840x2160 medium 1 thread lookahead 10 / 15 / 30: 624 / 742 / 1090,
+    2 threads 15 / 30: 888 / 1235, 3 threads 30: 1313, slow 1 thread 30: 1144; 1920x1080 medium 1 thread 15: 231,
+    3 threads 40: 440; 960x540 veryfast 3 threads 10: 107."""
     raw = W * H * 3 // 2
-    return PROC_MB * _MB + int(raw * (ENC_QUEUED + 2 * (lookahead + 8 + 3.5 * threads)))
+    queued = flow_slack(W, H) + 2 if queued is None else queued
+    t = max(1, int(threads))
+    sync = X264_BFRAMES + 1 if t > 1 else 0  # x264's threaded look-ahead (sync-lookahead auto)
+    refs = max(0, X264_REFS.get(x264, 3) - 3)
+    frames = X264_BASE + X264_THREAD * t + X264_LOOKAHEAD * (lookahead + sync) + X264_REF * refs
+    return ENC_PROC_MB * _MB + int(raw * (queued + frames))
+
+
+def x264_delay(x264, threads, lookahead):
+    """Frames x264 takes in before it gives one back (x264's encoder.c, i_delay): the look-ahead (at least the B-frames,
+    4x them with b-adapt 2), one per extra frame thread, the threaded look-ahead's B-frames + 1, and one more for
+    ffmpeg's libx264 wrapper."""
+    t = max(1, int(threads))
+    b = X264_BFRAMES * 4 if x264 in X264_TRELLIS else X264_BFRAMES
+    return max(b, int(lookahead)) + (t - 1) + (X264_BFRAMES + 1 if t > 1 else 0) + 1
+
+
+def _read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def service_room():
+    """Bytes the service this renderer runs in can still give a render (cut-lite), or None when no limit is known
+    (macOS, cgroup v1, an unlimited cgroup).
+
+    The limit is the lowest memory.high / memory.max from this process's cgroup (Linux, cgroup v2: the server's
+    systemd service) up to the root of its cgroup namespace. From it go what that cgroup holds now that can't be
+    reclaimed (memory.current less its file cache, shared memory kept: the Node server, mostly), less this
+    process's own (memory_plan counts it as PY_MB), and SERVICE_HEADROOM_MB for whatever else the service does
+    while the render runs."""
+    if not sys.platform.startswith("linux"):
+        return None
+    rel = next((ln.strip()[3:] for ln in (_read(PROC_SELF / "cgroup") or "").splitlines() if ln.startswith("0::")),
+               None)
+    if rel is None:
+        return None
+    root = CGROUP_ROOT
+    cg = root / rel.lstrip("/")
+    best = None
+    while True:
+        for name in ("memory.max", "memory.high"):
+            v = _read(cg / name)
+            if v and v.isdigit() and (best is None or int(v) < best[0]):
+                best = (int(v), cg)
+        if cg == root or root not in cg.parents:
+            break
+        cg = cg.parent
+    if best is None:
+        return None
+    limit, at = best
+    cur = _read(at / "memory.current")
+    stat = {}
+    for ln in (_read(at / "memory.stat") or "").splitlines():
+        k, _, v = ln.partition(" ")
+        if v.strip().isdigit():
+            stat[k] = int(v)
+    used = (int(cur) if cur and cur.isdigit() else 0) - stat.get("file", 0) + stat.get("shmem", 0)
+    own = 0
+    for ln in (_read(PROC_SELF / "status") or "").splitlines():
+        if ln.startswith("RssAnon:"):
+            own = int(ln.split()[1]) * 1024
+    return limit - max(0, used - own) - SERVICE_HEADROOM_MB * _MB
 
 
 def decoder_threads(ctx, active, share, cpus=None):
@@ -672,39 +784,144 @@ class MemoryPlan:
     seg_budget: int  # bytes the segment processes in flight may use together
     seg_threads: list  # decoder threads per video input, per segment
     seg_bytes: list  # the estimate of each segment (0: a gap)
+    need: int = 0  # the estimate of the render at its peak: this python, the encoder and the heaviest segment
+    room: int | None = None  # what the service can give the render (service_room); None: no limit known
+    over_budget: bool = False  # it can't keep to `budget` (a 4K picture): 1 x264 thread, within `room`
+    flow_window: int = 0  # frames _EncoderFlow lets into the encoder (x264's delay + flow_slack)
 
 
-def memory_plan(ctx, segs, preset, budget=None, cpus=None):
+def _gb(n):
+    return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{max(0, n) / 1e6:.0f} MB"
+
+
+def memory_plan(ctx, segs, preset, budget=None, cpus=None, room=AUTO):
     """Fit a render in `budget` bytes (default memory_budget()); `segs` as segments() gives them.
 
     * The segments keep what the heaviest one needs alone with one decoder thread per input, at least SEG_SHARE
       of the budget; the encoder gets the rest: x264's own thread count (1.5 a core) down to ENC_THREADS_MIN
       while it does not fit, then (only then) a shorter rc-lookahead, never below the GOP: mb-tree never looks
       past a keyframe, so only the VBV's planning horizon gets shorter.
+    * cut-lite (4K): when that still does not fit, 1 x264 thread, with the longest look-ahead that fits again.
+    * cut-lite (4K): when even 1 thread and the GOP's look-ahead do not fit, the render can't keep to the budget
+      (x264 alone holds 1.1 GB at 3840x2160 there). `room` is what the service can give it (default
+      service_room(); None: no limit known, e.g. a Mac): the render runs at 1 thread with the longest look-ahead
+      that fits `room` (over_budget; render() says so in a warning): the GOP's or more when it fits, else down to
+      preview's (LOOKAHEAD_FLOOR); when even that does not fit, memory_plan refuses it (OrbError) rather than
+      letting the kernel kill the service.
+      Without a known limit it runs at 1 thread and the GOP's look-ahead, over the budget, as a heavy section
+      always has.
     * Each segment decodes with as many threads per input (up to DEC_THREADS_MAX, the cores) as fit half of
       what the segments have, so another can run ahead of it.
     * render() starts segments ahead (at most AHEAD) only while the ones in flight fit `seg_budget`: an 8-layer
       segment runs alone, 1-2-layer ones still pipeline. The one the encoder needs always starts.
-    More cores never mean more than the budget."""
+    More cores never mean more than the budget (or than `room`)."""
     budget = memory_budget() if budget is None else int(budget)
+    room = service_room() if room is AUTO else (None if room is None else int(room))
     cpus = cpu_count() if cpus is None else max(1, int(cpus))
     cfg = PRESETS[preset]
+    x264 = cfg["x264"]
     W, H = ctx.W, ctx.H
-    rest = budget - PY_MB * _MB - 2 * ctx.frame_bytes
+    soft = budget if room is None else min(budget, room)
+    fixed = PY_MB * _MB + 2 * ctx.frame_bytes
+    rest = soft - fixed
     heaviest = max([segment_bytes(ctx, act, 1) for _a, _b, act in segs] or [0])
-    enc_room = rest - max(heaviest, int(budget * SEG_SHARE))
+    enc_room = rest - max(heaviest, int(soft * SEG_SHARE))
+
+    def enc(t, la):
+        return encoder_bytes(W, H, t, la, x264)
+
     t = max(1, cpus * 3 // 2)
     t_min = min(ENC_THREADS_MIN, t)
-    la = cfg["lookahead"]
+    la_max = cfg["lookahead"]
+    la = la_max
     la_min = min(la, gop_frames(ctx.fps_f, preset))
-    while t > t_min and encoder_bytes(W, H, t, la) > enc_room:
+    while t > t_min and enc(t, la) > enc_room:
         t -= 1
-    while la > la_min and encoder_bytes(W, H, t, la) > enc_room:
+    while la > la_min and enc(t, la) > enc_room:
         la -= 1
-    seg_budget = rest - encoder_bytes(W, H, t, la)
+    if enc(t, la) > enc_room and t > 1:  # cut-lite: 1 thread, then the longest look-ahead that fits again
+        t = 1
+        while la < la_max and enc(t, la + 1) <= enc_room:
+            la += 1
+    over = enc(t, la) > enc_room
+    limit = soft
+    if over:
+        t = 1
+        if room is not None:
+            limit = room
+            hard = room - fixed - heaviest
+            floor = min(la_min, LOOKAHEAD_FLOOR)  # below the GOP only as far as preview's look-ahead
+            if enc(t, floor) > hard:
+                need = fixed + heaviest + enc(t, floor)
+                raise OrbError(
+                    f"this export needs about {_gb(need)} of memory ({W}x{H} at {ctx.doc['fps']} fps, {preset}: "
+                    f"x264 with 1 thread and a {floor}-frame look-ahead), more than this server can give a render "
+                    f"now (about {_gb(max(0, room))}): export it with the preview preset or at a smaller size, or "
+                    "render it on a computer with more memory")
+            la = floor
+            while la < la_max and enc(t, la + 1) <= hard:
+                la += 1
+    seg_budget = limit - fixed - enc(t, la)
     threads = [decoder_threads(ctx, act, seg_budget / 2, cpus) for _a, _b, act in segs]
     sizes = [segment_bytes(ctx, act, n) for (_a, _b, act), n in zip(segs, threads)]
-    return MemoryPlan(budget, t, None if la == cfg["lookahead"] else la, seg_budget, threads, sizes)
+    return MemoryPlan(budget, t, None if la == la_max else la, seg_budget, threads, sizes,
+                      need=fixed + enc(t, la) + max(sizes or [0]), room=room, over_budget=over,
+                      flow_window=x264_delay(x264, t, la) + flow_slack(W, H))
+
+
+class _EncoderFlow:
+    """cut-lite: flow control in front of the encoder. Whenever x264 is the slowest step (always at 4K), ffmpeg 7.x
+    fills the fixed queues between its stdin and x264 (demuxer, decoder, filter: 8 each): about 26 raw frames,
+    0.33 GB at 3840x2160. The encoder reports the frames it has written out (-progress: `frame=`), and render()
+    writes a frame into its stdin only while fewer than `window` (x264's own delay + flow_slack) are inside it.
+    The frames and their order are the same; only when they are written changes. If the count stops while a write
+    waits (an ffmpeg that counts differently, a delay this misses), the window grows after FLOW_STALL_S: it slows a
+    render down at worst, never deadlocks it. ffmpeg 5.1 (single-threaded, no such queues) counts the frames it
+    hands x264 instead, so there the window only ever holds back frames ffmpeg has not read yet."""
+
+    def __init__(self, window, stall_s=FLOW_STALL_S):
+        self.window = max(1, int(window))
+        self.stall_s = stall_s
+        self.encoded = 0
+        self.alive = True
+        self.grown = 0
+        self.cv = threading.Condition()
+
+    def follow(self, stream):
+        """Read the encoder's -progress output to its end (a thread): `frame=N` is how many frames it has written."""
+        try:
+            for line in stream:
+                if line.startswith(b"frame="):
+                    try:
+                        n = int(line[6:].strip() or 0)
+                    except ValueError:
+                        continue
+                    with self.cv:
+                        if n > self.encoded:
+                            self.encoded = n
+                            self.cv.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self.cv:
+                self.alive = False
+                self.cv.notify_all()
+
+    def wait(self, written, cancel):
+        """Return once a frame may follow the `written` ones already in the encoder (at once when it has ended)."""
+        with self.cv:
+            last, since = self.encoded, time.monotonic()
+            while self.alive and written - self.encoded >= self.window:
+                if cancel.is_set():
+                    raise Cancelled("render cancelled")
+                self.cv.wait(0.2)
+                now = time.monotonic()
+                if self.encoded != last:
+                    last, since = self.encoded, now
+                elif now - since >= self.stall_s:
+                    self.window += max(4, self.window // 2)
+                    self.grown += 1
+                    since = now
 
 
 class _Seg:
@@ -973,7 +1190,7 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
     man = manifest(d, r0, r1, W, H, cut_id, doc_version)
     tmp = Path(tempfile.mkdtemp(prefix="orb-cut-render-"))
     ff = ffmpeg_exe()
-    enc = seg = enc_err = None
+    enc = seg = enc_err = follower = progress_out = None
     pending = {}  # segment index -> its running _Seg (None: a gap), started but not streamed yet
     try:
         ctx = _Ctx(d, W, H, tmp, cancel)
@@ -992,8 +1209,17 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
         part = out_dir / f".{name}.mp4.part"
         segs = segments(layers, r0, r1)
         mem = memory_plan(ctx, segs, preset)  # cut-lite: x264 threads/lookahead, decoder threads, look-ahead
+        if mem.over_budget and warn:  # cut-lite: a 4K picture: x264 alone needs more than the budget leaves
+            la = mem.lookahead or cfg["lookahead"]
+            where = (f"within the {_gb(mem.room)} this server has free" if mem.room is not None
+                     else "over the budget (no memory limit found)")
+            warn(f"{W}x{H} at {d['fps']} fps needs about {_gb(mem.need)} of memory, more than the "
+                 f"{mem.budget // _MB} MB render budget: x264 runs with 1 thread and a {la}-frame look-ahead "
+                 f"(slower), {where}")
         enc_err = tempfile.TemporaryFile(dir=tmp)  # noqa: SIM115 - closed in finally
-        enc_cmd = [ff, "-v", "error", "-hide_banner", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}",
+        # cut-lite: -progress reports the frames written out, which _EncoderFlow keeps the frames inside it to
+        enc_cmd = [ff, "-v", "error", "-hide_banner", "-nostats", "-progress", "pipe:1", "-stats_period", FLOW_REPORT_S,
+                   "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}",
                    "-framerate", ctx.fps_s, *RAW_INPUT_COLOR, "-i", "pipe:0", "-i", str(wav), *meta_args,
                    "-map", "0:v:0", "-map", "1:a:0",
                    *video_encode_args(cfg, preset, fps, W, H, key_args, mem.enc_threads, mem.lookahead),
@@ -1001,7 +1227,12 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                    "-c:a", "aac", "-b:a", cfg["audio_bitrate"], "-ar", str(SR), "-ac", "2",
                    "-metadata", f"title={title or name}",
                    "-movflags", "+faststart", "-f", "mp4", str(part)]
-        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=enc_err, bufsize=0)
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=enc_err, bufsize=0)
+        flow = _EncoderFlow(mem.flow_window)
+        progress_out = io.BufferedReader(enc.stdout)
+        follower = threading.Thread(target=flow.follow, args=(progress_out,), daemon=True)
+        follower.start()
+        written = 0  # frames written into the encoder
         bg = None
         frames_total, done = r1 - r0, 0
         last_report = 0.0
@@ -1027,8 +1258,11 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                 nxt += 1
 
         def write(data):
+            nonlocal written
+            flow.wait(written, cancel)  # cut-lite: no queue of raw frames in front of x264
             try:
                 enc.stdin.write(data)
+                written += 1
             except (BrokenPipeError, OSError):
                 enc.wait()
                 enc_err.seek(0)
@@ -1106,6 +1340,10 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
     finally:
         if enc_err is not None:
             enc_err.close()
+        if follower is not None:  # cut-lite: the encoder has ended (its -progress pipe is at its end)
+            follower.join(5)
+            if not follower.is_alive():
+                progress_out.close()
         if not keep_temp:
             shutil.rmtree(tmp, ignore_errors=True)
     return {"path": str(out), "manifest_path": str(man_path), "manifest": man, "frames": r1 - r0, "width": W,

@@ -132,9 +132,10 @@ Roles in short:
 
 **Export** in the top bar. Editors choose:
 
-- **Quality**: **Preview** (at most 960 px wide, fast, for review) or **Final** (the cut's full
-  frame size, full quality). Both are H.264 MP4 with AAC audio, frame-exact: frame *n* of the file
-  is timeline frame *start + n*.
+- **Quality**: **Preview** (at most 960 px wide, fast, for review), **Final** (the cut's full
+  frame size, full quality) or **Master** (the cut's full frame size and frame rate at upload
+  quality, for X or YouTube: the most bits and the slowest export). All are H.264 MP4 with AAC
+  audio, frame-exact: frame *n* of the file is timeline frame *start + n*.
 - **What**: **Whole cut**, **A chapter** (pick one), or **In to out** (set an in point with I and
   an out point with O on the timeline first).
 - **Export** starts it. **A chapter** needs chapters on the timeline; **In to out** needs an in

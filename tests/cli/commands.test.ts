@@ -458,6 +458,17 @@ describe("export, renders and frames", () => {
     expect(b.code).toBe(2);
     expect(b.stderr).toContain("contradict");
     expect(mock.calls.length).toBe(n);
+    const m = await sb.run(["export", CUT_ID, "--master", "--no-wait", "--json"]);
+    expect(m.code).toBe(0);
+    expect(lastCall("render_create").args).toMatchObject({ cut: CUT_ID, preset: "master" });
+    const p = await sb.run(["render", "new", CUT_ID, "--preset", "master", "--no-wait", "--json"]);
+    expect(p.code).toBe(0);
+    expect(lastCall("render_create").args).toMatchObject({ cut: CUT_ID, preset: "master" });
+    const k = mock.calls.length;
+    const c = await sb.run(["export", CUT_ID, "--master", "--final"]);
+    expect(c.code).toBe(2);
+    expect(c.stderr).toContain("--final and --master contradict");
+    expect(mock.calls.length).toBe(k);
   });
 
   it("names the file after the cut, won't overwrite it, and sends times as typed", async () => {

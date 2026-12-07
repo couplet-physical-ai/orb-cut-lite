@@ -1,6 +1,6 @@
 <script lang="ts">
   /**
-   * Export: a preset (Preview 960 px / Final full size), what to render (whole cut, a chapter, or
+   * Export: a preset (Preview 960 px / Final full size / Master: full size, upload quality), what to render (whole cut, a chapter, or
    * the in/out range), Start; live progress for everyone (the Y.Doc `jobs` entry of the render,
    * else the render row), and the cut's past renders with Download and Copy watch link. Inside
    * Orb Cut Lite for Mac, Download saves into ~/Downloads through the app, with progress.
@@ -18,7 +18,7 @@
   import type { BayController } from "../cut/bay/controller.svelte";
   import { api, ApiFailure, withAs } from "../lib/api";
   import { desktop, exportFileName, type DesktopDownloadHandle } from "../lib/desktop.svelte";
-  import { ago, bytes, clockDuration } from "../lib/format";
+  import { ago, bytes, clockDuration, presetLabel } from "../lib/format";
   import type { YjsCutSession } from "../lib/session.svelte";
   import { renderDone, renderFraction, renderLine } from "../lib/status";
   import { colorFor } from "../../shared/protocol";
@@ -169,7 +169,7 @@
   {#if session.canEdit}
     <fieldset>
       <legend class="section-label">Quality</legend>
-      <div class="options cols-2">
+      <div class="options cols-3">
         <label class="opt">
           <input type="radio" name="preset" value="preview" bind:group={preset} />
           <b>Preview</b>
@@ -179,6 +179,11 @@
           <input type="radio" name="preset" value="final" bind:group={preset} />
           <b>Final</b>
           <small>{finalSize} · full quality</small>
+        </label>
+        <label class="opt" title="For uploading to X or YouTube: the most bits and the slowest export">
+          <input type="radio" name="preset" value="master" bind:group={preset} />
+          <b>Master</b>
+          <small>{finalSize} · upload quality, slowest</small>
         </label>
       </div>
     </fieldset>
@@ -224,7 +229,7 @@
           {@const f = renderFraction(r, j)}
           <li class="live">
             <div class="l1">
-              <b>{r.preset === "final" ? "Final" : "Preview"}</b>
+              <b>{presetLabel(r.preset)}</b>
               <span class="faint">{rangeLabel(r)}</span>
               <span class="spacer"></span>
               <span class="pct num">{f === null ? "" : `${Math.floor(f * 100)}%`}</span>
@@ -251,7 +256,7 @@
             <PersonAvatar email={r.by.email} name={r.by.name} picture={r.by.picture} color={colorFor(r.by.email)} size={26} ring={false} />
             <div class="info">
               <span class="l1">
-                <b>{r.preset === "final" ? "Final" : "Preview"}</b>
+                <b>{presetLabel(r.preset)}</b>
                 <span class="faint">{rangeLabel(r)}</span>
               </span>
               <span class="l2">

@@ -9,8 +9,8 @@
  * `failed` with the renderer's message). Cancel = SIGTERM (the renderer removes its partial
  * files; nothing was uploaded yet, or the upload is deleted). At start, rows whose worker is gone
  * are requeued once, then failed ("server restarted"). A render may run for
- * stepTimeoutMs("render", its length) (8x real time by default, 10 min .. 12 h); then it is
- * stopped and failed. Recording the outcome retries a DB blip and never throws: the loop goes on.
+ * stepTimeoutMs("render", renderWorkSeconds(…)) (8x real time at 1080p30 by default, more for a
+ * bigger picture or the master preset; 10 min .. 12 h); then it is stopped and failed. Recording the outcome retries a DB blip and never throws: the loop goes on.
  */
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -32,6 +32,20 @@ import { CliError, runCli, type CliProgress, type RenderDone } from "./cli";
 import { getRenderRow, renderKeys, toRender, type RenderRow } from "./rows";
 
 const HEARTBEAT_MS = 3_000;
+
+/** how much slower than `final` a preset renders, for its timeout (master: x264 slow, 1 thread at 4K on a 2 GB server) */
+const PRESET_COST: Record<string, number> = { preview: 1, final: 1, master: 2.5 };
+
+/**
+ * The seconds of media a render stands for, for its timeout: its length, times its pixel rate over
+ * 1080p30 when that is more (a 4K60 cut decodes, composites and encodes 8x the pixels a second),
+ * times its preset's cost (PRESET_COST).
+ */
+export function renderWorkSeconds(frames: number, doc: { fps: number; width: number; height: number }, preset: string): number {
+  const fps = doc.fps > 0 ? doc.fps : 30;
+  const pixels = Math.max(1, (Math.max(1, doc.width) * Math.max(1, doc.height) * fps) / (1920 * 1080 * 30));
+  return (Math.max(0, frames) / fps) * pixels * (PRESET_COST[preset] ?? 1);
+}
 const PROGRESS_MS = 250;
 const MAX_ATTEMPTS = 2;
 
@@ -344,8 +358,7 @@ async function runRender(row: RenderRow): Promise<void> {
     const args = renderArgs({ docPath, mediaPath, outPath, manPath, preset: row.preset, cutId: row.cut_id, title: cut?.name || "Orb Cut", chapter: row.chapter, start: row.start_frame, end: row.end_frame, planEnd: plan.end, docVersion: row.doc_version });
 
     let rendererSteps = 1;
-    const fps = plan.doc.fps > 0 ? plan.doc.fps : 30;
-    const timeoutMs = stepTimeoutMs("render", (plan.end - plan.start) / fps);
+    const timeoutMs = stepTimeoutMs("render", renderWorkSeconds(plan.end - plan.start, plan.doc, row.preset));
     const res = await runCli<RenderDone>("render", args, {
       signal: controller.signal,
       timeoutMs,

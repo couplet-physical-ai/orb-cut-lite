@@ -311,6 +311,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
       { preset: "preview", chapter: "ch2" },
       { preset: "final", start: 30, end: 60 },
       { preset: "preview", start: 35, end: 60 },
+      { preset: "master", start: 30, end: 60 },
     ];
     for (const ask of asks) {
       const created = await api<Render>(`/api/cuts/${cutId}/renders`, { method: "POST", as: alice, json: ask });

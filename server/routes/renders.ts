@@ -16,7 +16,7 @@
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { Endpoint } from "../../shared/protocol";
-import type { Render } from "../../shared/protocol/renders";
+import { RENDER_PRESETS, type Render, type RenderPreset } from "../../shared/protocol/renders";
 import { requireCutRole } from "../access";
 import { requireCaller, type AppEnv } from "../auth";
 import { apiError, readJson, uuidParam } from "../http";
@@ -32,7 +32,7 @@ export const RENDER_STUBS: readonly Endpoint[] = [];
 
 const createSchema = z
   .object({
-    preset: z.enum(["preview", "final"]).default("final"),
+    preset: z.enum(RENDER_PRESETS as [RenderPreset, ...RenderPreset[]]).default("final"),
     chapter: z.string().trim().min(1).max(200).optional(),
     start: z.number().int().min(0).optional(),
     end: z.number().int().min(1).optional(),

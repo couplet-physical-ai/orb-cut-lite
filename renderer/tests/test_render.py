@@ -309,7 +309,7 @@ class Renders(unittest.TestCase):
         doc = S.mkdoc([{"id": "a", "track": "t_v1", "media": "m_red", "start": 0, "out": 20}])
         doc["fps"] = 60
         with mock.patch.object(R.subprocess, "Popen", spy):
-            for preset in ("final", "preview"):
+            for preset in ("final", "preview", "master"):
                 seen.clear()
                 R.render(doc, S.media(), self.tmp, name=f"flags-{preset}", preset=preset)
                 (cmd,) = seen
@@ -317,7 +317,10 @@ class Renders(unittest.TestCase):
                 self.assertEqual(opt["-g"], "30")  # 0.5 s at 60 fps
                 self.assertEqual(opt["-keyint_min"], "30")
                 self.assertEqual((opt["-maxrate"], opt["-bufsize"], opt["-rc_init_occupancy"]),
-                                 ("4000k", "8000k", "4000k"))
+                                 ("10000k", "20000k", "10000k") if preset == "master" else ("4000k", "8000k", "4000k"))
+                self.assertEqual(opt["-b:a"], R.PRESETS[preset]["audio_bitrate"])
+                self.assertEqual((opt["-colorspace"], opt["-color_primaries"], opt["-color_trc"]), ("bt709",) * 3)
+                self.assertEqual((opt["-progress"], opt["-stats_period"]), ("pipe:1", R.FLOW_REPORT_S))  # flow control
                 self.assertEqual((opt["-crf"], opt["-profile:v"]), (str(R.PRESETS[preset]["crf"]), "high"))
                 self.assertEqual((opt["-preset"], opt["-movflags"], opt["-c:v"]),
                                  (R.PRESETS[preset]["x264"], "+faststart", "libx264"))
@@ -339,6 +342,26 @@ class Math(unittest.TestCase):
         self.assertEqual((R.PRESETS["final"]["x264"], R.PRESETS["preview"]["x264"]), ("medium", "veryfast"))
         self.assertEqual(R.PRESETS["final"]["gop_s"], 0.5)
         self.assertEqual(R.PRESETS["preview"]["gop_s"], 0.5)
+
+    def test_master_preset(self):
+        """cut-lite: an upload master for X / YouTube: full size, x264 slow CRF 15, AAC 320k, the same GOP rules and a
+        VBV cap of 20 Mbps at 1080p30 scaled by the square root of the pixel rate (10-100 Mbps)."""
+        m = R.PRESETS["master"]
+        self.assertEqual((m["max_width"], m["x264"], m["crf"], m["audio_bitrate"], m["gop_s"], m["lookahead"]),
+                         (None, "slow", 15, "320k", 0.5, 50))
+        self.assertEqual(R.output_size({"width": 3840, "height": 2160}, "master"), (3840, 2160))
+        self.assertEqual(R._vbv(1920, 1080, 30, "master"), (20000, 40000))
+        self.assertEqual(R._vbv(1920, 1080, 60, "master"), (28284, 56568))
+        self.assertEqual(R._vbv(3840, 2160, 30, "master"), (40000, 80000))
+        self.assertEqual(R._vbv(3840, 2160, 60, "master"), (56569, 113138))  # ~57 Mbps; final keeps its 20
+        self.assertEqual(R._vbv(3840, 2160, 60, "final"), (20000, 40000))
+        self.assertEqual(R._vbv(160, 90, 30, "master"), (10000, 20000))  # floor 10 Mbps
+        self.assertEqual(R._vbv(7680, 4320, 120, "master"), (100000, 200000))  # ceiling 100 Mbps
+        self.assertEqual(R.gop_frames(60, "master"), 30)
+        args = R.video_encode_args(m, "master", 60, 3840, 2160)
+        opt = {args[i]: args[i + 1] for i in range(len(args) - 1) if args[i].startswith("-")}
+        self.assertEqual((opt["-preset"], opt["-crf"], opt["-maxrate"], opt["-bufsize"], opt["-g"], opt["-profile:v"]),
+                         ("slow", "15", "56569k", "113138k", "30", "high"))
 
 
 def title_doc(align="center", text="HELLO", subtitle=None, bg="rgba(0,0,0,0)"):

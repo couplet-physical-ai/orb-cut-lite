@@ -1953,7 +1953,7 @@ ocl media frame drone-wide.mov --at 0s --at 5s --at 10s -o look.jpg
 - Old names: `cut_render` (still accepted)
 - REST: `POST /api/cuts/:id/renders`
 
-Queue an MP4 export of the live timeline (editor role): `preview` (fast) or `final`; the whole cut, a range (start/end) or one chapter. One render runs at a time; everyone sees the progress. `wait_seconds` waits, else render_get; then render_download.
+Queue an MP4 export of the live timeline (editor role): the whole cut, a range (start/end) or one chapter. One render runs at a time; everyone sees the progress. `wait_seconds` waits, else render_get; then render_download.
 
 Example: `{"cut": "Launch teaser", "preset": "final", "chapter": "Intro", "wait_seconds": 120}`.
 
@@ -1962,7 +1962,7 @@ Example: `{"cut": "Launch teaser", "preset": "final", "chapter": "Intro", "wait_
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `cut` | string | yes |  | Which cut: its id, a unique id prefix, its editor URL or its exact name ([refs](errors.md#refs)). The CLI takes it from `ocl use` / `OCL_CUT` when left out. |
-| `preset` | `"preview"` \| `"final"` |  | `"preview"` | preview (default; fast, small) or final (full quality) |
+| `preset` | `"preview"` \| `"final"` \| `"master"` |  | `"preview"` | preview (default; fast, small), final (full quality) or master (upload quality, slowest) |
 | `start` | [position](errors.md#positions) |  | the beginning | range start (default the beginning) |
 | `end` | [position](errors.md#positions) |  | the end | range end, exclusive (default the end) |
 | `chapter` | string |  |  | export only this chapter (instead of start/end) |
@@ -2002,6 +2002,16 @@ Just the intro chapter, preview:
 
 ```sh
 ocl export --chapter Intro --no-wait --json
+```
+
+An upload master for X or YouTube, queued:
+
+```json
+{"name": "render_create", "arguments": {"cut": "Launch teaser", "preset": "master"}}
+```
+
+```sh
+ocl export --master --no-wait
 ```
 
 **Errors**: [`invalid_input`](errors.md#invalid_input), [`bad_time`](errors.md#bad_time), [`ambiguous_ref`](errors.md#ambiguous_ref), [`idempotency_mismatch`](errors.md#idempotency_mismatch), [`unauthenticated`](errors.md#unauthenticated), [`forbidden`](errors.md#forbidden), [`not_found`](errors.md#not_found), [`not_in_cut`](errors.md#not_in_cut), [`media_not_ready`](errors.md#media_not_ready), [`media_missing`](errors.md#media_missing), [`empty_range`](errors.md#empty_range), [`busy`](errors.md#busy), [`unavailable`](errors.md#unavailable), [`internal`](errors.md#internal).
@@ -2600,7 +2610,7 @@ Objects that several tools return. Fields are only ever added; ignore the ones y
 | --- | --- | --- |
 | `id` | string |  |
 | `cut_id` | string |  |
-| `preset` | `"preview"` \| `"final"` | preview (fast, small) or final (full quality) |
+| `preset` | `"preview"` \| `"final"` \| `"master"` | preview (fast, small), final (full quality) or master (upload quality) |
 | `status` | `"queued"` \| `"rendering"` \| `"uploading"` \| `"ready"` \| `"failed"` \| `"cancelled"` | queued (waiting its turn), rendering, uploading (storing the file), ready (download it), failed (see error) or cancelled |
 | `done` | boolean | ready, failed or cancelled |
 | `progress` | object \| null |  |

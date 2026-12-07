@@ -218,10 +218,11 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
 ## Export
 
 `render_create` (`ocl export`) queues an MP4 of the timeline as it is now: `preset` `preview`
-(fast) or `final`, the whole cut, a range (`start`, `end`) or one `chapter` (only the media
-inside the range has to be ready). `wait_seconds` (up to 120 per call) waits; call `render_get`
-to keep waiting. When it is `ready`, `render_download` gives the file and `audio_levels` the
-mix's loudness. `ocl export` waits, shows progress and saves the file.
+(fast), `final` or `master` (an upload master for X or YouTube: full size and fps, the most bits,
+the slowest; `ocl export --master`), the whole cut, a range (`start`, `end`) or one `chapter`
+(only the media inside the range has to be ready). `wait_seconds` (up to 120 per call) waits;
+call `render_get` to keep waiting. When it is `ready`, `render_download` gives the file and
+`audio_levels` the mix's loudness. `ocl export` waits, shows progress and saves the file.
 
 ## The in-app agent or direct edits
 

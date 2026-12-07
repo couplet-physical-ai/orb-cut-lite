@@ -28,7 +28,7 @@ import { AGENT_COLOR, AGENT_LIMITS, AGENT_MODELS, AGENT_PERSON, type AgentModel,
 import { normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import { JOB_LINGER_MS, type ChatMessage, type JobState } from "../../shared/protocol/collab";
 import { roleCanEdit, type Role } from "../../shared/protocol/cuts";
-import type { CreateRenderRequest } from "../../shared/protocol/renders";
+import type { CreateRenderRequest, RenderPreset } from "../../shared/protocol/renders";
 import * as yd from "../../shared/ydoc";
 import { cutAccess } from "../access";
 import type { Caller } from "../auth";
@@ -105,7 +105,7 @@ function toolDefs(canEdit: boolean): Tool[] {
         input_schema: {
           type: "object",
           properties: {
-            preset: { type: "string", enum: ["preview", "final"], description: "preview (fast, small) or final (full quality)" },
+            preset: { type: "string", enum: ["preview", "final", "master"], description: "preview (fast, small), final (full quality) or master (upload quality for X / YouTube; the slowest)" },
             start: { ...TIME_SCHEMA, description: "range start (optional)" },
             end: { ...TIME_SCHEMA, description: "range end, exclusive (optional)" },
             chapter: { type: "string", description: "render just this chapter id (optional)" },
@@ -819,7 +819,7 @@ class AgentRunner {
 
   private async render(input: Record<string, unknown>): Promise<ToolOutput> {
     const doc = await this.liveDoc();
-    const preset = input.preset === "final" ? "final" : "preview";
+    const preset: RenderPreset = input.preset === "final" || input.preset === "master" ? input.preset : "preview";
     const req: CreateRenderRequest = { preset };
     if (typeof input.chapter === "string" && input.chapter) req.chapter = input.chapter;
     if (input.start !== undefined) req.start = toFrames(input.start as string | number, doc.fps, "start");

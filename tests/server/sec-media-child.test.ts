@@ -220,6 +220,16 @@ describe("media/render child processes", () => {
       expect(stepTimeoutMs("peaks", 7200)).toBe(7200_000); // 1/4 x 4 x 2 h
       expect(stepTimeoutMs("render", 100 * 3600)).toBe(12 * 3600_000); // ceiling
       expect(stepTimeoutMs("proxy", null)).toBe(5 * 60_000); // unknown length: the floor
+      // a render's work: its length x its pixel rate over 1080p30 x its preset's cost
+      const { renderWorkSeconds } = await import("../../server/render/queue");
+      const hd30 = { fps: 30, width: 1920, height: 1080 };
+      const uhd60 = { fps: 60, width: 3840, height: 2160 };
+      expect(renderWorkSeconds(900, hd30, "final")).toBe(30);
+      expect(renderWorkSeconds(900, { ...hd30, width: 1280, height: 720 }, "preview")).toBe(30); // never less than its length
+      expect(renderWorkSeconds(1891, uhd60, "final")).toBeCloseTo((1891 / 60) * 8);
+      expect(renderWorkSeconds(1891, uhd60, "master")).toBeCloseTo((1891 / 60) * 8 * 2.5);
+      expect(stepTimeoutMs("render", renderWorkSeconds(1891, uhd60, "master"))).toBe(Math.round((1891 / 60) * 8 * 2.5 * 8000));
+      expect(stepTimeoutMs("render", renderWorkSeconds(60, hd30, "final"))).toBe(10 * 60_000); // the floor, as before
       process.env.MEDIA_TIMEOUT_FACTOR = "1";
       process.env.MEDIA_TIMEOUT_MIN_MS = "1000";
       process.env.MEDIA_TIMEOUT_MAX_MS = "60000";

@@ -107,7 +107,7 @@ the **media's** own fps; to get the longest `out` a media allows in a cut, use
 
 ```sh
 python3 -m cutrender render --doc DOC.json --media MEDIA.json --out OUT.mp4 \
-    [--preset preview|final] [--chapter C | --start F --end F] [--manifest OUT.cut.json] \
+    [--preset preview|final|master] [--chapter C | --start F --end F] [--manifest OUT.cut.json] \
     [--title T] [--cut-id ID] [--doc-version N]
 ```
 
@@ -115,10 +115,17 @@ Renders the `orb-cut/1` document to a frame-exact MP4 and its manifest (`docs/cu
 orb is the full contract):
 
 - **preview** (default): at most 960 wide, x264 `veryfast` CRF 28, AAC 128k. **final**: the
-  document's size, x264 `medium` CRF 20, AAC 192k. Both: H.264 High yuv420p BT.709 (tagged), a
-  closed GOP of at most 0.5 s plus a keyframe at every chapter/scene start, a VBV cap (6 Mbps at
-  1080p30 scaled by pixel rate, clamped 4–20 Mbps; buffer 2× maxrate), AAC 48 kHz stereo,
-  `+faststart`, constant frame rate = `doc.fps`. Width and height are even.
+  document's size, x264 `medium` CRF 20, AAC 192k. **master** (cut-lite): the document's size and
+  fps at upload quality, for X or YouTube (which re-encode what they get, so the more bits the
+  better): x264 `slow` CRF 15, AAC 320k. All: H.264 High yuv420p BT.709 (tagged), a closed GOP of
+  at most 0.5 s plus a keyframe at every chapter/scene start, a VBV cap (buffer 2× maxrate), AAC
+  48 kHz stereo, `+faststart`, constant frame rate = `doc.fps`. Width and height are even.
+- **The VBV cap**: preview and final (for watching over a shared link): 6 Mbps at 1080p30 scaled by
+  the pixel rate (width × height × fps), clamped 4–20 Mbps. master: 20 Mbps at 1080p30 scaled by the
+  **square root** of the pixel rate, clamped 10–100 Mbps: 1080p30 20, 1080p60 28, 1440p60 38, 4K30
+  40, 4K60 57 Mbps (YouTube's own upload recommendations grow about that way; a linear scale would
+  give 4K60 160 Mbps). master is `slow`, not `medium`: at 4K it holds about 50 MiB more (5 reference
+  frames, not 3) and takes about 1.3-1.6x as long, which an upload master can afford.
 - **Exactly the frames of the range**: frame *n* of the MP4 is timeline frame *start + n*. The
   range is the whole sequence (0 to the last clip end on a visible track), or `--chapter C` (id,
   name, or 1-based number: its first scene's start to its last scene's end), or `--start F`
@@ -189,7 +196,18 @@ each render in it from the media's size and pixel format (probed):
 - **Encoder**: x264's own thread count (1.5 a core) while it fits; else fewer (at least 2); only then
   a shorter `rc-lookahead`, never below the GOP (15 frames at 30 fps). mb-tree never looks past a
   keyframe, so that only shortens the VBV's planning horizon. The preview preset (lookahead 10) is
-  never shortened. The CRF, VBV, preset and GOP never change.
+  never shortened. The CRF, VBV, preset and GOP never change. Beyond that (a 4K picture), 1 thread,
+  then the budget's limits below ([4K](#4k-cut-lite)).
+- **Flow control into the encoder**: whenever x264 is the slowest step, ffmpeg 7.x fills its fixed
+  queues between stdin and x264 (demuxer, decoder, filter: 8 each, about 26 raw frames: 77 MiB at
+  1080p, 309 MiB at 4K). The encoder reports the frames it has written (`-progress pipe:1
+  -stats_period 0.05`), and the renderer writes a frame only while fewer than x264's own delay
+  (`x264_delay`: the look-ahead, frame threads - 1, the threaded look-ahead's B-frames + 1, one for
+  ffmpeg's wrapper; measured exactly on 7.1) plus `flow_slack` (32 MiB of raw frames, 4 to 32: 4 at
+  4K, 11 at 1080p) are inside it. The same frames in the same order, only written later; a
+  window x264 can't fill (a delay the estimate misses) grows after 20 s without a frame instead of
+  deadlocking. Fewer than ~11 at 1080p starves x264 between two reports (4 made a 1080p final 1.6x
+  slower).
 - More cores never mean more than the budget. The composited pictures are the same bit for bit
   whatever the budget (checked: every frame the segments hand to x264 hashes the same as before).
   x264's output was never bit-reproducible run to run (frame threads), so the MP4s differ in bits.
@@ -250,7 +268,61 @@ process-tree RSS, the budget alone (6e3bf4b) → with movie sources:
 The film's heaviest segment now holds 0.44 GB (estimated 0.54). The ordinary cut stays over
 900 MB because 7.1's x264 encoder holds about 90 MB more than `encoder_bytes` (calibrated on
 ffmpeg 9) once it is the bottleneck (545 MB at 3 threads and lookahead 40): within the service
-(1.8 GiB with Node's 0.1 GB), not within the budget.
+(1.8 GiB with Node's 0.1 GB), not within the budget. Since the 4K work (below), `encoder_bytes` is calibrated on 7.1 and
+flow control keeps 7.1's queue in front of x264 short.
+
+#### 4K (cut-lite)
+
+A 3840x2160 frame is 4x a 1080p one (11.9 MiB as yuv420p, 31.6 MiB as RGBA), and x264 holds about
+2 raw frames per look-ahead frame (the picture and its half-size copies): 23 MiB each at 4K. Measured
+on Debian trixie's ffmpeg 7.1.6 (2 CPUs, the encoder alone, nothing queued in front of x264, MiB):
+
+| x264 | 1 thread | 2 threads | 3 threads |
+| --- | --- | --- | --- |
+| medium, look-ahead 10 / 15 / 30 | 624 / 742 / 1090 | - / 888 / 1235 | - / - / 1313 |
+| slow, look-ahead 30 | 1144 | 1277 | |
+| medium at 1920x1080, look-ahead 15 / 40 | 231 / - | | - / 440 |
+
+`encoder_bytes` is fitted to these (within 6 %): 55 MiB + raw × (queued + 23 + 5.5 × threads + 1.96 ×
+(look-ahead + the threaded look-ahead's 4) + 2.3 × references above 3). A 4K segment of one plate needs
+about 0.45 GiB (one decoder thread, the background, the fitted RGBA picture, the overlay, 10 raw frames
+for the pipe). So **no 4K60 render fits 900 MB**: x264 alone needs 624 MiB at 1 thread and preview's
+look-ahead. `memory_plan` then:
+
+1. drops x264 to 1 thread and takes the longest look-ahead that fits the budget again;
+2. when that still does not fit, reads what the service can give the render (`service_room`: the
+   lowest `memory.high` / `memory.max` from the renderer's cgroup up, Linux cgroup v2, less what the
+   cgroup holds that can't be reclaimed (`memory.current` less its file cache: the Node server, mostly),
+   less 250 MB for anything else the service does meanwhile) and runs at 1 thread with the longest
+   look-ahead that fits it: the GOP's (30 at 60 fps) or more when it fits, else down to preview's 10.
+   A `warning` event says so (`3840x2160 at 60 fps needs about 1.59 GB of memory, more than the 900
+   MB render budget: x264 runs with 1 thread and a 23-frame look-ahead (slower), within the 1.60 GB
+   this server has free`);
+3. when even look-ahead 10 does not fit, refuses the render with an `error` (`this export needs about
+   1.25 GB of memory (3840x2160 at 60 fps, final: …), more than this server can give a render now
+   (about 944 MB): export it with the preview preset or at a smaller size, …`) instead of letting the
+   kernel OOM-kill the whole service. With no limit known (a Mac) it runs at 1 thread and the GOP's
+   look-ahead, over the budget, as a heavy section always has.
+
+A server with 4 GB (`ORB_RENDER_MEMORY_MB` about 2600) keeps 4K renders inside the budget, with
+x264's threads and full look-ahead. The render timeout grows with the picture (server: the range ×
+its pixel rate over 1080p30 × 2.5 for master).
+
+Cut a9993305 (3840x2160, 60 fps, 1891 frames: six 4K H.264 plates cut together, one layer a segment,
+a music track), `--preset final` unless said, Debian trixie ffmpeg 7.1.6 in a container pinned to 2
+CPUs (arm64), peak RSS of the render's process tree (the cgroup's peak in brackets, with a 120 MiB
+process standing in for the Node server), budget 900:
+
+| What | Peak memory | Wall | Pictures |
+| --- | --- | --- | --- |
+| before (d6736b4), no cap | 2131 MiB (2138): python 36 + segment 493 + x264 1602 (2 threads, look-ahead 30) | 212 s | |
+| before, capped at 1.5 GiB | OOM-killed at frame 60 (2.5 s in); the server died at frame 67 | | |
+| after, in a 1904 MiB cgroup (the server's) | 1471 MiB (1600): x264 973 at 1 thread, look-ahead 23; estimated 1516 | 117 s | same md5 |
+| after, `--preset master`, same | 1443 MiB (1571): x264 945 at 1 thread, look-ahead 20; estimated 1500 | 211 s (beside the final) | same md5 |
+
+Cut 9b71b4c9 (the same film at 1920x1080, 60 fps), final, no cap: 905-916 → 843-869 MiB, 25-32 →
+28-32 s, the same md5 (x264 at 3 threads and look-ahead 40, as before; flow control keeps 11 frames
+in front of x264 instead of 26).
 
 ### `frame`
 

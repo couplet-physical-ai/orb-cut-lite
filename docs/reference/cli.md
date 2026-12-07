@@ -1163,7 +1163,7 @@ ocl media frame drone-wide.mov --at 0s --at 5s --at 10s -o look.jpg
 
 ### ocl render new
 
-Export to MP4, follow the progress and save it: `ocl export [CUT] [--final] [--chapter C] [--start T --end T] [-o FILE] [--no-wait]`.
+Export to MP4, follow the progress and save it: `ocl export [CUT] [--final \| --master] [--chapter C] [--start T --end T] [-o FILE] [--no-wait]`.
 
 ```text
 ocl render new [CUT] [options]
@@ -1180,7 +1180,7 @@ Tool: [`render_create`](mcp.md#render_create) (needs editor).
 | Flag | Type | Description |
 | --- | --- | --- |
 | `--cut <cut>` | string | Which cut: its id, a unique id prefix, its editor URL or its exact name ([refs](errors.md#refs)). The CLI takes it from `ocl use` / `OCL_CUT` when left out. |
-| `--preset` | `preview` \| `final` | preview (default; fast, small) or final (full quality) |
+| `--preset` | `preview` \| `final` \| `master` | preview (default; fast, small), final (full quality) or master (upload quality, slowest) |
 | `--start <time>` | time | range start (default the beginning) |
 | `--end <time>` | time | range end, exclusive (default the end) |
 | `-c`, `--chapter <text>` | string | export only this chapter (instead of start/end) |
@@ -1189,6 +1189,7 @@ Tool: [`render_create`](mcp.md#render_create) (needs editor).
 | `-o`, `--out <file>` | string | where to save it (default: a name in the current directory; - writes to stdout). Local: not sent to the server. |
 | `-f`, `--force` | boolean | overwrite --out when it exists. Local: not sent to the server. |
 | `--final` | boolean | same as --preset final. Local: not sent to the server. |
+| `--master` | boolean | same as --preset master (upload quality for X / YouTube). Local: not sent to the server. |
 | `--preview` | boolean | same as --preset preview (the default). Local: not sent to the server. |
 | `--no-wait` | boolean | queue it and print the render id; do not wait or download. Local: not sent to the server. |
 | `--timeout <seconds>` | string | with --wait: stop waiting after this many seconds (exit 8; the job goes on). Default: no limit. Local: not sent to the server. |
@@ -1198,6 +1199,7 @@ Saves the file behind the signed download URL to `--out` (a temporary file renam
 ```sh
 ocl export --final -o teaser.mp4
 ocl export --chapter Intro --no-wait --json
+ocl export --master --no-wait
 ```
 
 `--json` prints `{"render": …}`. Exit codes: `0`, `1`, `2`, `3`, `4`, `5`, `7`, `8`, `130`.
