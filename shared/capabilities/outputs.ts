@@ -157,6 +157,7 @@ export const RenderOut = z.looseObject({
   size: z.number().int().nullable().describe("the MP4's bytes, once ready"),
   duration_frames: z.number().int().nullable().describe("the export's length in frames"),
   audio_levels: AudioLevelsOut.optional().describe("the mix's measured loudness, once ready"),
+  reused_frames: z.number().int().nullable().optional().describe("once ready: frames reused from earlier exports of this cut (unchanged chunks) instead of rendered again; duration_frames - reused_frames were rendered"),
   watch_url: z.string().describe("the watch page (absolute; needs sign-in)"),
   by: PersonOut,
   created_at: iso,

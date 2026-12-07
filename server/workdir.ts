@@ -7,8 +7,10 @@
  *                   a dead process are swept when the media/render workers start
  *   cache/media/    S3 objects pulled for ffmpeg/the renderer: LRU, MEDIA_CACHE_BYTES (default 4 GB)
  *   cache/thumbs/   generated filmstrip thumbs: LRU, THUMB_CACHE_BYTES (default 256 MB)
+ *   cache/renders/  incremental export: each cut's encoded chunks (`<cutId>/<key>.mp4`), reused by its
+ *                   next export: LRU, RENDER_CACHE_BYTES (default 2 GB; server/render/chunks.ts)
  *
- * The CT has a 16 GB disk shared with the app and node_modules, so 4 GB + 256 MB + one job's
+ * The CT has a 16 GB disk shared with the app and node_modules, so 4 GB + 256 MB + 2 GB + one job's
  * scratch is the ceiling; uploads also refuse (507) when less than MEDIA_MIN_FREE_BYTES would stay
  * free. `ensureWorkDirs()` creates the tree at startup and fails fast when it is not writable.
  */
@@ -27,17 +29,19 @@ export interface WorkPaths {
   tmp: string;
   mediaCache: string;
   thumbCache: string;
+  /** incremental export's chunk cache (server/render/chunks.ts) */
+  renderCache: string;
 }
 
 export function workPaths(root: string = config.workDir): WorkPaths {
-  return { root, tmp: join(root, "tmp"), mediaCache: join(root, "cache", "media"), thumbCache: join(root, "cache", "thumbs") };
+  return { root, tmp: join(root, "tmp"), mediaCache: join(root, "cache", "media"), thumbCache: join(root, "cache", "thumbs"), renderCache: join(root, "cache", "renders") };
 }
 
 /** create WORK_DIR and its subdirectories; throws a clear error when it cannot be written */
 export async function ensureWorkDirs(root: string = config.workDir): Promise<WorkPaths> {
   const p = workPaths(root);
   try {
-    for (const d of [p.root, p.tmp, p.mediaCache, p.thumbCache]) await mkdir(d, { recursive: true });
+    for (const d of [p.root, p.tmp, p.mediaCache, p.thumbCache, p.renderCache]) await mkdir(d, { recursive: true });
     await access(p.root, constants.W_OK);
   } catch (err) {
     throw new Error(`WORK_DIR ${root} is not usable (${(err as Error).message}); set WORK_DIR to a writable directory`, { cause: err });

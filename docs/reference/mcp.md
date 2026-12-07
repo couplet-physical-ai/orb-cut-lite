@@ -2657,6 +2657,7 @@ Objects that several tools return. Fields are only ever added; ignore the ones y
 | `audio_levels.lufs` | number \| null | integrated loudness, LUFS (EBU R128; null: silent) |
 | `audio_levels.peak_db` | number \| null | sample peak, dBFS |
 | `audio_levels.mean_db` | number \| null | mean volume, dB |
+| `reused_frames` | integer \| null | once ready: frames reused from earlier exports of this cut (unchanged chunks) instead of rendered again; duration_frames - reused_frames were rendered |
 | `watch_url` | string | the watch page (absolute; needs sign-in) |
 | `by` | [Person](#person-object) |  |
 | `created_at` | string | ISO-8601 time (UTC) |

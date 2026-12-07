@@ -190,6 +190,11 @@ export interface RenderDone {
   scenes: number;
   /** the mix's measured loudness (null when it could not be measured) */
   audio_levels?: AudioLevels | null;
+  /** cut-lite (incremental export): frames rendered now / taken from the chunk cache, and the chunks */
+  rendered_frames?: number;
+  reused_frames?: number;
+  chunks?: number;
+  chunks_reused?: number;
 }
 
 /** `levels FILE`: the measured loudness of a file's audio */

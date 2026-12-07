@@ -34,12 +34,13 @@ describe("WORK_DIR", () => {
     expect((await import("../../server/config")).config.workDir).toBe(join(work, "explicit"));
   });
 
-  it("ensureWorkDirs creates tmp + both caches, and fails clearly when it cannot", async () => {
+  it("ensureWorkDirs creates tmp + the caches, and fails clearly when it cannot", async () => {
     const { ensureWorkDirs, workPaths, MEDIA_CACHE_DEFAULT_BYTES, THUMB_CACHE_DEFAULT_BYTES } = await import("../../server/workdir");
     const root = join(work, "made");
     const p = await ensureWorkDirs(root);
     expect(p).toEqual(workPaths(root));
-    for (const d of [p.root, p.tmp, p.mediaCache, p.thumbCache]) expect(statSync(d).isDirectory()).toBe(true);
+    for (const d of [p.root, p.tmp, p.mediaCache, p.thumbCache, p.renderCache]) expect(statSync(d).isDirectory()).toBe(true);
+    expect(p.renderCache).toBe(join(root, "cache", "renders"));
     // idempotent
     await ensureWorkDirs(root);
     // a file where the directory should be

@@ -8,7 +8,9 @@
  * cut's `jobs` map (~4/s). The MP4 and its manifest are uploaded, then the row is `ready` (or
  * `failed` with the renderer's message). Cancel = SIGTERM (the renderer removes its partial
  * files; nothing was uploaded yet, or the upload is deleted). At start, rows whose worker is gone
- * are requeued once, then failed ("server restarted"). A render may run for
+ * are requeued once, then failed ("server restarted"). Incremental export: the renderer keeps the
+ * picture's encoded chunks in the cut's chunk cache (./chunks.ts) and renders only the chunks a change
+ * touched; the row's `reused_frames` says how many frames came from it. A render may run for
  * stepTimeoutMs("render", renderWorkSeconds(…)) (8x real time at 1080p30 by default, more for a
  * bigger picture or the master preset; 10 min .. 12 h); then it is stopped and failed. Recording the outcome retries a DB blip and never throws: the loop goes on.
  */
@@ -28,6 +30,7 @@ import { publishJob } from "../media/jobs";
 import { mediaKeys, type MediaRow } from "../media/rows";
 import { humanMs, stepTimeoutMs } from "../media/child";
 import { ownerGone, scratchDir, shortError, storeId, sweepScratch, WORKER_ID } from "../media/util";
+import { pruneRenderCache, renderCacheDir } from "./chunks";
 import { CliError, runCli, type CliProgress, type RenderDone } from "./cli";
 import { getRenderRow, renderKeys, toRender, type RenderRow } from "./rows";
 
@@ -58,6 +61,8 @@ interface Running {
 
 const running = new Map<string, Running>();
 let started = false;
+/** recovery and the startup prune: every entry to loop() waits for them, so neither races a render */
+let ready: Promise<void> = Promise.resolve();
 let busy = false;
 let again = false;
 let idleWaiters: (() => void)[] = [];
@@ -156,17 +161,16 @@ export async function startRender(cutId: string, byEmail: string, req: CreateRen
 export function startRenderWorker(): void {
   if (started || !dbConfigured()) return;
   started = true;
-  setImmediate(() => {
-    void recoverRenders()
-      .catch((err) => console.warn("[render] queue recovery failed:", (err as Error).message))
-      .then(() => loop())
-      .catch((err) => console.error("[render] queue stopped:", err));
-  });
+  ready = new Promise<void>((resolve) => setImmediate(resolve))
+    .then(() => recoverRenders())
+    .catch((err) => console.warn("[render] queue recovery failed:", (err as Error).message))
+    .then(() => pruneChunks());
+  kickRender();
 }
 
 export function kickRender(): void {
   if (!started) return startRenderWorker();
-  loop().catch((err) => console.error("[render] queue stopped:", err));
+  ready.then(() => loop()).catch((err) => console.error("[render] queue stopped:", err));
 }
 
 /** tests: resolves when the worker has nothing left to do */
@@ -195,6 +199,15 @@ export async function cancelRender(rid: string): Promise<RenderRow | null> {
     await query("update renders set cancel_requested = true, updated_at = now() where id = $1 and status in ('rendering', 'uploading')", [rid]);
   }
   return getRenderRow(rid);
+}
+
+/** keep the chunk cache under its cap (never throws: the cache is only an optimisation) */
+async function pruneChunks(): Promise<void> {
+  try {
+    await pruneRenderCache();
+  } catch (err) {
+    console.warn("[render] chunk cache prune failed:", (err as Error).message);
+  }
 }
 
 /** requeue (once) or fail renders whose worker is gone; runs when the worker starts */
@@ -337,14 +350,15 @@ async function runRender(row: RenderRow): Promise<void> {
     dir = await scratchDir(`render-${row.id}`);
 
     // the originals the range uses, local (pinned)
-    const table: Record<string, { path: string; kind: string; has_audio: boolean | null; name: string }> = {};
+    // sha256: the file's identity in the renderer's chunk keys (a re-upload of other bytes renders again)
+    const table: Record<string, { path: string; kind: string; has_audio: boolean | null; name: string; sha256?: string }> = {};
     progress = { step: 1, steps: 2, label: "Fetching media", done: 0, total: media.length, unit: "files" };
     writeProgress(true);
     for (const m of media) {
       if (controller.signal.aborted) throw new CliError("cancelled", { cancelled: true });
       const f = await localObject(m.original_key ?? mediaKeys.original(m.cut_id, m.id), Number(m.size));
       pins.push(f);
-      table[m.id] = { path: f.path, kind: m.kind, has_audio: m.has_audio, name: m.name };
+      table[m.id] = { path: f.path, kind: m.kind, has_audio: m.has_audio, name: m.name, ...(m.sha256 ? { sha256: m.sha256 } : {}) };
       progress = { ...progress, done: progress.done + 1 };
       writeProgress();
     }
@@ -355,7 +369,7 @@ async function runRender(row: RenderRow): Promise<void> {
     await writeFile(docPath, JSON.stringify(row.doc));
     await writeFile(mediaPath, JSON.stringify(table));
     const cut = await maybeOne<{ name: string }>("select name from cuts where id = $1", [row.cut_id]);
-    const args = renderArgs({ docPath, mediaPath, outPath, manPath, preset: row.preset, cutId: row.cut_id, title: cut?.name || "Orb Cut", chapter: row.chapter, start: row.start_frame, end: row.end_frame, planEnd: plan.end, docVersion: row.doc_version });
+    const args = renderArgs({ docPath, mediaPath, outPath, manPath, preset: row.preset, cutId: row.cut_id, title: cut?.name || "Orb Cut", chapter: row.chapter, start: row.start_frame, end: row.end_frame, planEnd: plan.end, docVersion: row.doc_version, chunkCache: renderCacheDir(row.cut_id) });
 
     let rendererSteps = 1;
     const timeoutMs = stepTimeoutMs("render", renderWorkSeconds(plan.end - plan.start, plan.doc, row.preset));
@@ -391,16 +405,17 @@ async function runRender(row: RenderRow): Promise<void> {
     progress = { ...progress, done: put.size, total: put.size };
     const ok = await maybeOne<{ id: string }>(
       `update renders set status = 'ready', storage_key = $2, manifest_key = $3, manifest = $4, size = $5, duration_frames = $6,
-              fps = $7, width = $8, height = $9, progress = $10, audio_levels = $12, finished_at = now(), updated_at = now(), owner = null, pid = null
+              fps = $7, width = $8, height = $9, progress = $10, audio_levels = $12, reused_frames = $13, finished_at = now(), updated_at = now(), owner = null, pid = null
         where id = $1 and owner = $11 returning id`,
-      [row.id, mp4Key, manifest ? manifestKey : null, manifest ? JSON.stringify(manifest) : null, put.size, res.frames, res.fps, res.width, res.height, JSON.stringify(progress), WORKER_ID, res.audio_levels ? JSON.stringify(res.audio_levels) : null],
+      [row.id, mp4Key, manifest ? manifestKey : null, manifest ? JSON.stringify(manifest) : null, put.size, res.frames, res.fps, res.width, res.height, JSON.stringify(progress), WORKER_ID, res.audio_levels ? JSON.stringify(res.audio_levels) : null, typeof res.reused_frames === "number" ? res.reused_frames : null],
     );
     if (!ok) {
       // the row went away (the cut was deleted)
       await deleteOutputs(mp4Key, manifestKey);
       return;
     }
-    await publishJob(row.cut_id, { ...job, label: `Rendered · ${row.preset}`, done: res.frames, total: res.frames, unit: "frames", state: "done" }, true);
+    const reused = typeof res.reused_frames === "number" && res.reused_frames > 0 ? ` · ${res.reused_frames} of ${res.frames} frames reused` : "";
+    await publishJob(row.cut_id, { ...job, label: `Rendered · ${row.preset}${reused}`, done: res.frames, total: res.frames, unit: "frames", state: "done" }, true);
   } catch (err) {
     if (uploaded) await deleteOutputs(mp4Key, manifestKey);
     const isCancel = controller.signal.aborted || (err instanceof CliError && err.cancelled);
@@ -418,6 +433,7 @@ async function runRender(row: RenderRow): Promise<void> {
     clearInterval(beat);
     for (const p of pins) p.release();
     if (dir) await rm(dir, { recursive: true, force: true }).catch((err) => console.warn(`[render] ${row.id}: could not remove its scratch:`, (err as Error).message));
+    await pruneChunks();
     running.delete(row.id);
     finish();
   }
@@ -440,11 +456,14 @@ export function renderArgs(a: {
   end?: number | null;
   planEnd: number;
   docVersion?: number | null;
+  /** the cut's chunk cache (incremental export), null: off */
+  chunkCache?: string | null;
 }): string[] {
   const args = [`--doc=${a.docPath}`, `--media=${a.mediaPath}`, `--out=${a.outPath}`, `--manifest=${a.manPath}`, `--preset=${a.preset}`, `--cut-id=${a.cutId}`, `--title=${a.title}`];
   if (a.chapter) args.push(`--chapter=${a.chapter}`);
   else if ((a.start ?? null) !== null || (a.end ?? null) !== null) args.push(`--start=${a.start ?? 0}`, `--end=${a.end ?? a.planEnd}`);
   if (a.docVersion !== null && a.docVersion !== undefined) args.push(`--doc-version=${a.docVersion}`);
+  if (a.chunkCache) args.push(`--chunk-cache=${a.chunkCache}`);
   return args;
 }
 

@@ -203,7 +203,9 @@ def load_json(path, what):
 
 def load_media(path):
     """MEDIA.json -> render's media table {id: {path, kind, has_audio, has_video}}. Values are a path or
-    {"path", "kind"?, "has_audio"?, "has_video"?}; relative paths are against MEDIA.json's folder."""
+    {"path", "kind"?, "has_audio"?, "has_video"?, "sha256"?}; relative paths are against MEDIA.json's folder.
+    cut-lite: sha256 (the file's content hash) identifies the file in the chunk cache's keys; without it the file's
+    path, size and modification time do."""
     if path is None:
         return {}
     raw = load_json(path, "the media table")
@@ -224,6 +226,9 @@ def load_media(path):
                     "has_audio": entry.get("has_audio"),
                     "has_video": entry.get("has_video") if entry.get("has_video") is not None
                     else (None if kind is None else kind in ("video", "image"))}
+        sha = entry.get("sha256")  # cut-lite: the file's content hash: its identity in chunk keys (render.py)
+        if isinstance(sha, str) and len(sha) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in sha):
+            out[mid]["sha256"] = sha.lower()
     return out
 
 
@@ -372,7 +377,7 @@ def cmd_render(a):
             res = R.render(doc, media, staging, name="render", title=a.title or out.stem, preset=a.preset,
                            chapter=a.chapter, cut_id=a.cut_id, doc_version=a.doc_version, on_progress=on_progress,
                            warn=lambda m: emit({"event": "warning", "message": m}), cancel=cancel,
-                           frame_range=frame_range)
+                           frame_range=frame_range, chunk_cache=a.chunk_cache)
             if cancel.is_set():
                 raise Cancelled("render cancelled")
             man_path.parent.mkdir(parents=True, exist_ok=True)
@@ -394,7 +399,9 @@ def cmd_render(a):
         return {"event": "done", "path": str(out), "manifest": str(man_path), "frames": res["frames"],
                 "width": res["width"], "height": res["height"], "fps": res["fps"], "seconds": res["seconds"],
                 "preset": res["preset"], "range": res["range"], "chapters": len(res["manifest"]["chapters"]),
-                "scenes": len(res["manifest"]["scenes"]), "audio_levels": res.get("audio_levels")}
+                "scenes": len(res["manifest"]["scenes"]), "audio_levels": res.get("audio_levels"),
+                "rendered_frames": res["rendered_frames"], "reused_frames": res["reused_frames"],
+                "chunks": res["chunks"], "chunks_reused": res["chunks_reused"], "timings": res.get("timings")}
 
     out.parent.mkdir(parents=True, exist_ok=True)
     return finish(*run_job(job, [lambda: shutil.rmtree(staging, ignore_errors=True)]), done=done)
@@ -553,6 +560,8 @@ def parser():
     r.add_argument("--title", help="the MP4's title metadata (default: OUT's name)")
     r.add_argument("--cut-id", help="the manifest's `cut`")
     r.add_argument("--doc-version", type=int, help="the manifest's `doc_version`")
+    r.add_argument("--chunk-cache", help="cut-lite: a directory of encoded chunks to reuse and add to (incremental "
+                   "export: only the chunks that changed are rendered)")
     f = sub.add_parser("frame", help="one composited timeline frame as a JPEG")
     f.add_argument("--doc", required=True)
     f.add_argument("--media")

@@ -62,9 +62,10 @@ Optional knobs (defaults in brackets):
 | Variable | Use |
 | --- | --- |
 | `STORAGE_DIR` [`storage`] | filesystem storage when S3 is not configured |
-| `WORK_DIR` [production `/var/tmp/orb-cut-lite`, else `$TMPDIR/orb-cut-lite`] | scratch for media and render jobs (`tmp/`) and the local caches (`cache/media`, `cache/thumbs`); created at start, which fails if it is not writable; keep it on a real disk, never `/tmp` |
+| `WORK_DIR` [production `/var/tmp/orb-cut-lite`, else `$TMPDIR/orb-cut-lite`] | scratch for media and render jobs (`tmp/`) and the local caches (`cache/media`, `cache/thumbs`, `cache/renders`); created at start, which fails if it is not writable; keep it on a real disk, never `/tmp` |
 | `MEDIA_CACHE_BYTES` [4 GiB] | local cache of media originals pulled from S3 for processing and renders (LRU; files in use are never evicted) |
 | `THUMB_CACHE_BYTES` [256 MiB] | local cache of filmstrip thumbs |
+| `RENDER_CACHE_BYTES` [2 GiB; `0` turns it off] | incremental export: every cut's encoded picture chunks (`cache/renders/<cutId>/`), so a re-export renders only the chunks a change touched (`renderer/README.md`, Incremental export). LRU by last use across cuts, pruned when the render worker starts and after every render; a lost chunk is simply rendered again. A 1080p60 final holds about 27 MB a minute of picture. Disk: an export's chunks are its picture, which the final MP4 is joined from, so a render needs about twice its file size free on top of this cap (a 4K master is about 0.3 GB a minute) |
 | `MEDIA_MIN_FREE_BYTES` [1 GiB] | free disk an upload must leave, else 507 (uploads in flight count with their declared size) |
 | `MEDIA_UPLOAD_SLOTS` [4] | uploads streamed at once; one more is 429 `busy` with `Retry-After: 5` |
 | `MEDIA_TIMEOUT_FACTOR` [4], `MEDIA_TIMEOUT_MIN_MS` [per step], `MEDIA_TIMEOUT_MAX_MS` [12 h] | step time limits (see Limits) |
@@ -155,7 +156,7 @@ After a start:
 - Agent runs that were not stopped cleanly (a crash) are failed ("The server restarted while the
   agent was working; its edits so far stay"); queued runs start.
 - Scratch directories of dead processes under `WORK_DIR/tmp` are removed; the caches are trimmed
-  to their caps.
+  to their caps (the render chunk cache when the render worker starts).
 
 Live documents are kept in the `ydocs` table, so no edit that reached the server is lost.
 

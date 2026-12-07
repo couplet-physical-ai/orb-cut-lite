@@ -216,6 +216,7 @@ export function renderOut(r: Render, origin: string) {
     size: r.size ?? null,
     duration_frames: r.duration_frames ?? null,
     audio_levels: r.audio_levels ?? null,
+    reused_frames: r.reused_frames ?? null,
     watch_url: `${origin}${r.watch_url}`,
     by: personOut(r.by),
     created_at: r.created_at,

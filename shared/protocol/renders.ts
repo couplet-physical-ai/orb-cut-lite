@@ -67,6 +67,11 @@ export interface Render {
   height: number | null;
   /** the mix's measured loudness (cut-lite: integrated LUFS, peak and mean dB of the MP4's audio) when ready */
   audio_levels?: AudioLevels | null;
+  /**
+   * cut-lite (incremental export): of `duration_frames`, how many came from the cut's chunk cache (unchanged
+   * since an earlier export) instead of being rendered again; null until it is ready (and for older renders)
+   */
+  reused_frames?: number | null;
   /** `/api/renders/:rid/content` when ready, else null */
   content_url: string | null;
   /** `/api/renders/:rid/content?download=1` (content-disposition: attachment) when ready */

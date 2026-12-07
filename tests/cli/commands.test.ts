@@ -440,6 +440,8 @@ describe("export, renders and frames", () => {
     const r = await sb.run(["export", "Launch teaser", "--final", "--chapter", "opening", "-o", "teaser.mp4"]);
     expect(r.code).toBe(0);
     expect(r.stdout.trim()).toBe(join(sb.dir, "teaser.mp4"));
+    // incremental export: the frames that came from unchanged chunks of earlier exports
+    expect(r.stderr).toMatch(/Exported final render .*re-rendered 30 of 90 frames, 60 reused\)\./);
     expect(readFileSync(join(sb.dir, "teaser.mp4"), "utf8")).toBe("fake-mp4-ok");
     expect(existsSync(join(sb.dir, "teaser.mp4.part"))).toBe(false);
     expect(lastCall("render_create").args).toMatchObject({ cut: "Launch teaser", preset: "final", chapter: "opening" });
