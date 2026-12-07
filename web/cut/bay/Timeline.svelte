@@ -592,8 +592,10 @@
         {#if p.frame !== null && p.frame !== undefined}
           {@const x = px(p.frame)}
           {#if x > -2 && x < ctl.laneWidth + 2}
-            <div class="peer" class:agent={p.kind === "agent"} style:left="{x}px" style:--pc={p.color || "#9aa6b8"} title={peerTitle(p)}>
-              <span class="peer-tag">{playheadTag(p)}</span>
+            {@const at = p.frame}
+            <div class="peer" class:agent={p.kind === "agent"} style:left="{x}px" style:--pc={p.color || "#9aa6b8"}>
+              <!-- Orb Cut Lite: the tag alone takes the pointer (hover: who it is; click: go there); the line stays transparent -->
+              <button type="button" class="peer-tag" tabindex="-1" title={peerTitle(p)} onclick={() => ctl.seek(at)}>{playheadTag(p)}</button>
             </div>
           {/if}
         {/if}
@@ -1011,6 +1013,10 @@
     background: var(--pc);
     color: #0f1115;
     white-space: nowrap;
+    border: 0;
+    font-family: inherit;
+    pointer-events: auto;
+    cursor: pointer;
   }
   .peer.agent .peer-tag {
     border-radius: 8px;

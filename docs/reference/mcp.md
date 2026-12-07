@@ -965,7 +965,7 @@ ocl storyboard -c 16 --to 30s --columns 4
 - Kind: read-only, idempotent (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)
 - CLI: [`ocl who`](cli.md#ocl-who)
 
-Everyone in the cut now: people (playhead, selection, playing) and agents (`this_key`: yours via MCP). `me: true` marks your browser session: its playhead and selection are what cut_edit means by "playhead" and "&#64;selection".
+Everyone in the cut now: people (playhead, selection, playing) and agents (via MCP too). `me: true` marks your browser session: its playhead and selection are what cut_edit means by "playhead" and "&#64;selection".
 
 Example: `{"cut": "Launch teaser"}` -> "Ada is at 0:12;04 with “Intro” selected; the Orb Agent is at 0:30".
 

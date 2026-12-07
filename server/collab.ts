@@ -587,16 +587,21 @@ function applyRole(conn: CollabConnection, role: Role | null): void {
  */
 export async function refreshCutAccess(cutId: string, emails?: readonly string[]): Promise<void> {
   forgetRoles(cutId);
+  const only = emails ? new Set(emails.map((e) => e.toLowerCase())) : null;
+  const roles = new Map<string, Role | null>();
+  const roleOf = async (email: string) => {
+    if (!roles.has(email)) roles.set(email, await currentRole(cutId, email, true));
+    return roles.get(email)!;
+  };
+  // people's agents (MCP / the CLI, server participants `key:<id>`) of someone who can no longer open it leave
+  for (const [key, e] of [...(serverPresence.get(cutId) ?? [])]) {
+    const email = key.startsWith("key:") ? String((e.state.user as { email?: unknown } | undefined)?.email ?? "").toLowerCase() : "";
+    if (email && (!only || only.has(email)) && !(await roleOf(email))) setServerPresence(cutId, key, null);
+  }
   const set = liveConns.get(cutId);
   if (!set?.size) return;
-  const only = emails ? new Set(emails.map((e) => e.toLowerCase())) : null;
   const conns = [...set].filter((c) => c.context.user && (!only || only.has(c.context.user.email.toLowerCase())));
-  const roles = new Map<string, Role | null>();
-  for (const c of conns) {
-    const email = c.context.user!.email.toLowerCase();
-    if (!roles.has(email)) roles.set(email, await currentRole(cutId, email, true));
-    applyRole(c, roles.get(email)!);
-  }
+  for (const c of conns) applyRole(c, await roleOf(c.context.user!.email.toLowerCase()));
 }
 
 /** close every live connection to a cut (archived: `COLLAB_CLOSE.archived`) */
@@ -825,6 +830,19 @@ function pushPresence(cutId: string, id: number, clock: number, state: Record<st
  * "agent"}, frame, selection, playing: false, tool: null, view: "edit", run_id: runId})`. Kept
  * alive (re-announced every 15 s) until removed; re-applied when the doc loads again.
  */
+/** a server participant `key` is in the cut now */
+export function hasServerPresence(cutId: string, key: string): boolean {
+  return !!serverPresence.get(cutId)?.has(key);
+}
+
+/** a clientID for a new server participant in a cut: its hash, moved on past the ones taken there */
+function freeServerClientId(cutId: string, key: string, taken: Iterable<PresenceEntry>): number {
+  const used = new Set([...taken].map((e) => e.id));
+  let id = serverClientId(`${cutId}:${key}`);
+  while (used.has(id)) id = SERVER_CLIENT_ID_MIN + ((id - SERVER_CLIENT_ID_MIN + 1) % 0xfffff);
+  return id;
+}
+
 export function setServerPresence(cutId: string, key: string, state: object | null): void {
   let m = serverPresence.get(cutId);
   if (state === null) {
@@ -837,7 +855,7 @@ export function setServerPresence(cutId: string, key: string, state: object | nu
   }
   if (!m) serverPresence.set(cutId, (m = new Map()));
   const prev = m.get(key);
-  const e: PresenceEntry = { id: prev?.id ?? serverClientId(`${cutId}:${key}`), clock: nextPresenceClock(), state: { ...(state as Record<string, unknown>), at: Date.now() } };
+  const e: PresenceEntry = { id: prev?.id ?? freeServerClientId(cutId, key, m.values()), clock: nextPresenceClock(), state: { ...(state as Record<string, unknown>), at: Date.now() } };
   m.set(key, e);
   pushPresence(cutId, e.id, e.clock, e.state);
   if (!presenceTimer) {

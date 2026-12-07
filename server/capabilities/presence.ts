@@ -17,7 +17,9 @@
  *   `agentPresenceTuning.lingerMs` (25 s) after the last one ends; what it is doing and through
  *   what (MCP / CLI) are its newest running call's, else its last finished call's;
  * - a revoked key's agent leaves at once: `closeKeyConnections` (collab.ts, every revocation path)
- *   takes its server presence out, and a visit of a revoked key never shows it again.
+ *   takes its server presence out, and a visit of a revoked key never shows it again; so does the
+ *   agent of someone who can no longer open the cut (`refreshCutAccess`). A call still in flight
+ *   then ends without bringing it back.
  *
  * `callCapability` (dispatch.ts) opens a visit after the cut resolved and closes it with the
  * result (or null on failure). Presence never fails a call: errors are logged and swallowed.
@@ -25,7 +27,7 @@
 import { externalAgentColor, externalAgentName, normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import type { CapabilityResult } from "../../shared/capabilities/types";
 import { keyTag } from "../auth";
-import { isKeyRevoked, presenceOf, setServerPresence } from "../collab";
+import { hasServerPresence, isKeyRevoked, presenceOf, setServerPresence } from "../collab";
 import type { ServerContext } from "./context";
 import { callerPresence } from "./out";
 
@@ -283,7 +285,8 @@ export function agentVisit(ctx: ServerContext, cutId: string, tool: string, opts
         try {
           visit.calls.delete(call);
           if (visits.get(k) !== visit) return; // cleared meanwhile
-          if (isKeyRevoked(keyId)) return leave(k);
+          // taken out meanwhile (the key was revoked, its owner lost access to the cut): it stays out
+          if (isKeyRevoked(keyId) || !hasServerPresence(cutId, agentPresenceKey(keyId))) return leave(k);
           visit.last = doing;
           const where = result ? whereFrom(tool, opts.write, result.data) : {};
           // a dry run moves it to where it plans to edit; only a real edit selects the clips

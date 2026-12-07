@@ -7,7 +7,7 @@
 import { chapterRange, sequenceDuration, trackClips } from "../../shared/model/doc";
 import { CLIP_DEFAULTS, clipEnd, type Clip, type CutDoc, type CutMedia, type TitleGenerator } from "../../shared/model/types";
 import { layerSize, presetOf } from "../../shared/model/transform";
-import { normalizeAwareness, participantLabel, type AwarenessState } from "../../shared/protocol/awareness";
+import { normalizeAwareness, type AwarenessState } from "../../shared/protocol/awareness";
 import { durLabel, pct, tc, truncate } from "./format";
 
 export interface TimelineTextOptions {
@@ -84,7 +84,9 @@ export function presenceLines(presence: readonly unknown[], fps: number): string
     if (seen.has(key)) continue;
     seen.add(key);
     const sel = s.selection?.length ? `, selected ${s.selection.slice(0, 8).join(", ")}${s.selection.length > 8 ? "…" : ""}` : "";
-    out.push(`${participantLabel(s)} (${s.user.email}, ${s.user.kind}) at ${Math.round(s.frame)} (${tc(s.frame, fps)})${s.playing ? ", playing" : ""}${sel}`);
+    // a person's agent: "Felipe's agent (via MCP)", never its key's name (user text, not for the model)
+    const who = s.agent ? `${s.user.name} (via ${s.agent.via.toUpperCase()})` : s.user.name;
+    out.push(`${who} (${s.user.email}, ${s.user.kind}) at ${Math.round(s.frame)} (${tc(s.frame, fps)})${s.playing ? ", playing" : ""}${sel}`);
   }
   return out;
 }

@@ -130,4 +130,20 @@ describe.skipIf(!DB)("people's agents in a live cut (Postgres)", () => {
     await waitFor(() => agentsIn(browser).length === 0, 3000, "the revoked key's agent leaves");
     browser.destroy();
   });
+
+  it("someone removed from a cut takes their agent with them", async () => {
+    const maya = at("maya");
+    const made = await api<CreateApiKeyResponse>("/api/keys", { as: maya, body: { name: "Claude Code" } });
+    const cut = await createCut(api, felipe, "Agent presence access");
+    expect((await api(`/api/cuts/${cut.id}/members`, { method: "PUT", as: felipe, body: { members: [{ email: maya, role: "editor" }] } })).status).toBe(200);
+    await api(`/api/cuts/${cut.id}`, { method: "PATCH", as: felipe, body: { general_access: "none" } });
+    const browser = openClient(srv.base, felipe, cut.id);
+    await browser.synced;
+    await call("cut_get", { cut: cut.id, detail: "summary" }, { authorization: `Bearer ${made.body.secret}` });
+    await waitFor(() => agentsIn(browser).some((s) => s.user.email === maya), 3000, "Maya's agent arrives");
+    expect(agentsIn(browser).find((s) => s.user.email === maya)?.agent?.client).toBe("Claude Code");
+    expect((await api(`/api/cuts/${cut.id}/members/${encodeURIComponent(maya)}`, { method: "DELETE", as: felipe })).status).toBe(204);
+    await waitFor(() => !agentsIn(browser).some((s) => s.user.email === maya), 3000, "Maya's agent leaves with her");
+    browser.destroy();
+  });
 });

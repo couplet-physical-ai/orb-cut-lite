@@ -429,8 +429,9 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   (`auth: "key"`; not browsers, dev identities or `cut_delete`) on a cut, once its cut resolved,
   shows the key's agent there (`setServerPresence(cut, "key:<keyId>")`): one participant per key,
   `user` = the key's owner (email, picture), `kind: "agent"`, `name` "Felipe's agent", a colour
-  from `EXTERNAL_AGENT_COLORS` stable per key (avoiding the colours other agents in the cut wear;
-  never orange, never a person's or the cut agent's), `agent: {owner, client: the key's name, via,
+  from `EXTERNAL_AGENT_COLORS` fixed for its visit (the key's own when no other agent is in the
+  cut, else the free one farthest in hue from theirs; chosen again when it comes back; never
+  orange, never a person's or the cut agent's), `agent: {owner, client: the key's name, via,
   key: sha256 tag}`, labelled `participantLabel` "Felipe's agent · phi on my laptop" ("· via MCP" /
   "· via CLI" without a key name). `frame` = the first frame its last edit changed (`changes`; an
   out-point trim from the cut point), the frame it looked at (`cut_frame`, the first
@@ -439,7 +440,9 @@ tool or field is added, renamed or removed (`whoami` reports it; the CLI warns w
   "planning" for a dry run) and `agent.via` / `client` from its newest running call, else its last
   finished one (an idempotent replay moves nothing). It stays while calls run or keep coming and
   leaves `agentPresenceTuning.lingerMs` (25 s) after the last one ends, at once on key revoke
-  (`closeKeyConnections`, every revocation path; a call in flight never brings it back). Its
+  (`closeKeyConnections`, every revocation path) or when its owner can no longer open the cut
+  (`refreshCutAccess`); a call in flight never brings it back. The in-app agent's prompt names it
+  "Felipe's agent (via MCP)", never with the key's (user-chosen) name. Its
   writes' activity entries carry `agent_key` (the same tag; `ServerOrigin.agent_key`), which the
   editor matches to the participant for "Felipe's agent trimmed …". Presence never fails a call. `cut_presence` / `cut_get` `people[]` carry
   `via`, `client`, `doing`, `this_key` (the calling key's agent); the web shows it in the top bar
