@@ -204,6 +204,48 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     expect(readdirSync(join(process.env.WORK_DIR!, "cache", "media")).some((n) => n.includes(red!.id))).toBe(true);
   });
 
+  it.skipIf(!tools)("incremental export: a re-export renders only the chunks a change touched and says how many frames it reused", async () => {
+    const cut = await createCut("Incremental");
+    // red media, then blue with a 10-frame box: chunks [0,60) [60,75) [75,90) (the 5 frames after the box join it)
+    const doc = (box: string) =>
+      small([
+        makeClip({ id: "c_red", track: "t_v1", media: red!.id, start: 0, in: 0, out: 60 }),
+        makeClip({ id: "c_sol", track: "t_v1", start: 60, in: 0, out: 30, generator: { kind: "solid", color: "#0000ff" } }),
+        makeClip({ id: "c_box", track: "t_o1", start: 75, in: 0, out: 10, generator: { kind: "solid", color: box } }),
+      ]);
+    // red is in the first cut's bin; this cut needs its own copy
+    const mine = await uploadFile(cut, "red.mp4", readBytes(join(work, "red.mp4")));
+    await waitMedia(mine.id, (m) => m.status === "ready");
+    const withMine = (box: string) => {
+      const d = doc(box);
+      d.clips[0]!.media = mine.id;
+      return d;
+    };
+    const exportIt = async () => {
+      const created = await api<Render>(`/api/cuts/${cut}/renders`, { method: "POST", as: alice, json: { preset: "final" } });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const done = await waitRender(created.body.id, (r) => r.status === "ready" || r.status === "failed");
+      expect(done.status, done.error ?? "").toBe("ready");
+      expect(done.duration_frames).toBe(90);
+      const file = join(work, `incr-${done.id}.mp4`);
+      writeFileSync(file, (await api(done.content_url!, { as: alice })).buf);
+      expect(countFrames(tools!, file)).toBe(90);
+      return done;
+    };
+    await setDoc(cut, withMine("#00ff00"));
+    const first = await exportIt();
+    expect(first.reused_frames).toBe(0);
+    const chunks = join(process.env.WORK_DIR!, "cache", "renders", cut);
+    expect(readdirSync(chunks).filter((n) => n.endsWith(".mp4")).length).toBe(3);
+    expect((await exportIt()).reused_frames).toBe(90);
+    await setDoc(cut, withMine("#ff00ff"));
+    const changed = await exportIt();
+    expect(changed.reused_frames).toBe(75); // only the box's chunk was rendered again
+    // the MCP / CLI answer says so
+    const { renderOut } = await import("../../server/capabilities/out");
+    expect(renderOut(changed, base).reused_frames).toBe(75);
+  }, 180_000);
+
   it.skipIf(!tools)("cancel mid-render: SIGTERM, status cancelled, no partial file anywhere", async () => {
     const cut = await createCut("Long one");
     const file = makeVideo(tools!, join(work, "long.mp4"), { seconds: 2, width: 640, height: 360 });

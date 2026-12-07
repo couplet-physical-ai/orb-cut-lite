@@ -298,12 +298,18 @@ class Renders(unittest.TestCase):
             R.render(S.mkdoc([]), {}, self.tmp, name="e")
 
     def test_the_encoder_command_has_the_vbv_and_gop_flags(self):
-        seen = []
+        """cut-lite: the picture is encoded in chunks (one encoder each, the same flags), then joined with the audio
+        by stream copy: the audio and container flags are on that last command."""
+        seen, muxes, audio = [], [], []
         real = R.subprocess.Popen
 
         def spy(cmd, *a, **kw):
             if "pipe:0" in cmd:
                 seen.append(list(cmd))
+            if "concat" in cmd:
+                muxes.append(list(cmd))
+            if "aac" in cmd:
+                audio.append(list(cmd))
             return real(cmd, *a, **kw)
 
         doc = S.mkdoc([{"id": "a", "track": "t_v1", "media": "m_red", "start": 0, "out": 20}])
@@ -311,20 +317,28 @@ class Renders(unittest.TestCase):
         with mock.patch.object(R.subprocess, "Popen", spy):
             for preset in ("final", "preview", "master"):
                 seen.clear()
+                muxes.clear()
+                audio.clear()
                 R.render(doc, S.media(), self.tmp, name=f"flags-{preset}", preset=preset)
-                (cmd,) = seen
+                (cmd,) = seen  # 20 frames: one chunk
                 opt = {cmd[i]: cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i].startswith("-")}
                 self.assertEqual(opt["-g"], "30")  # 0.5 s at 60 fps
                 self.assertEqual(opt["-keyint_min"], "30")
                 self.assertEqual((opt["-maxrate"], opt["-bufsize"], opt["-rc_init_occupancy"]),
                                  ("10000k", "20000k", "10000k") if preset == "master" else ("4000k", "8000k", "4000k"))
-                self.assertEqual(opt["-b:a"], R.PRESETS[preset]["audio_bitrate"])
                 self.assertEqual((opt["-colorspace"], opt["-color_primaries"], opt["-color_trc"]), ("bt709",) * 3)
                 self.assertEqual((opt["-progress"], opt["-stats_period"]), ("pipe:1", R.FLOW_REPORT_S))  # flow control
                 self.assertEqual((opt["-crf"], opt["-profile:v"]), (str(R.PRESETS[preset]["crf"]), "high"))
-                self.assertEqual((opt["-preset"], opt["-movflags"], opt["-c:v"]),
-                                 (R.PRESETS[preset]["x264"], "+faststart", "libx264"))
-                self.assertNotIn("-force_key_frames", opt)  # no chapters/scenes: nothing to force
+                self.assertEqual((opt["-preset"], opt["-c:v"], opt["-x264-params"]),
+                                 (R.PRESETS[preset]["x264"], "libx264", "stitchable=1"))
+                self.assertIn("-an", cmd)  # the picture only
+                # no chapters/scenes: only the IDR in front of the chunk's end padding, whose packets are dropped
+                self.assertEqual((opt["-force_key_frames"], opt["-bsf:v"]), ("expr:eq(n,20)", "noise=drop=gte(n\\,20)"))
+                (mux,) = muxes
+                mo = {mux[i]: mux[i + 1] for i in range(len(mux) - 1) if mux[i].startswith("-")}
+                self.assertEqual((mo["-c:v"], mo["-c:a"], mo["-movflags"]), ("copy", "copy", "+faststart"))
+                (aac,) = [c for c in audio if "-c:a" in c]  # the mix's AAC, encoded beside the picture
+                self.assertEqual(aac[aac.index("-b:a") + 1], R.PRESETS[preset]["audio_bitrate"])
                 self.assertEqual(S.count_frames(self.tmp / f"flags-{preset}.mp4"), (20, "60/1"))
 
 

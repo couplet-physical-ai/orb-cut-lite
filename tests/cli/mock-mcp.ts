@@ -225,6 +225,7 @@ function renderOut(r: NonNullable<MockState["render"]>, base: string) {
     size: r.status === "ready" ? MP4.length : null,
     duration_frames: 90,
     audio_levels: r.status === "ready" ? { lufs: -16.2, peak_db: -1.1, mean_db: -19.5 } : null,
+    reused_frames: r.status === "ready" ? 60 : null,
     watch_url: `${base}/w/${RENDER_ID}`,
     by: MAYA,
     created_at: iso(1),

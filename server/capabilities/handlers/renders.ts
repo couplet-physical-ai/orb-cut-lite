@@ -27,10 +27,18 @@ export async function waitRender(id: string, seconds: number, signal?: AbortSign
   return row ? toRender(row) : null;
 }
 
+/** incremental export: "re-rendered 210 of 1891 frames (1681 unchanged, reused)"; nothing for older renders */
+export function reusedFacts(r: { reused_frames?: number | null; duration_frames?: number | null }): string[] {
+  const reused = r.reused_frames;
+  const total = r.duration_frames;
+  if (typeof reused !== "number" || reused <= 0 || typeof total !== "number" || total <= 0) return [];
+  return [`re-rendered ${Math.max(0, total - reused)} of ${total} frames (${reused} unchanged, reused)`];
+}
+
 function renderLine(r: ReturnType<typeof renderOut>): string {
   if (r.status === "ready") {
     const mix = levelsLabel(r.audio_levels);
-    const facts = [...(r.size ? [`${(r.size / 1024 ** 2).toFixed(1)} MB`] : []), ...(mix ? [`sound ${mix}`] : [])];
+    const facts = [...(r.size ? [`${(r.size / 1024 ** 2).toFixed(1)} MB`] : []), ...(mix ? [`sound ${mix}`] : []), ...reusedFacts(r)];
     return `Render ${r.id} is ready${facts.length ? ` (${facts.join("; ")})` : ""}: render_download gives a signed URL.`;
   }
   if (r.status === "failed") return `Render ${r.id} failed: ${r.error ?? "unknown error"}.`;

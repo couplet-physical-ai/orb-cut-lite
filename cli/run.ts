@@ -701,7 +701,10 @@ async function runExport(ctx: Ctx, p: Prepared): Promise<number> {
   if (ctx.flags.json) ctx.out.json({ render: final, file: dest, name: dsc.name, size: dsc.size ?? n });
   else {
     const level = loudness(final.audio_levels);
-    ctx.out.info(`Exported ${final.preset === "final" ? "final" : "preview"} render ${id} (${bytes(n)}${level !== "-" ? `; mix ${level}` : ""}).`);
+    // incremental export: the frames that came from earlier exports' unchanged chunks
+    const reused = typeof final.reused_frames === "number" && final.reused_frames > 0 && typeof final.duration_frames === "number" ? `; re-rendered ${Math.max(0, final.duration_frames - final.reused_frames)} of ${final.duration_frames} frames, ${final.reused_frames} reused` : "";
+    const preset = typeof final.preset === "string" ? final.preset : "preview";
+    ctx.out.info(`Exported ${preset} render ${id} (${bytes(n)}${level !== "-" ? `; mix ${level}` : ""}${reused}).`);
     ctx.out.line(dest!);
   }
   return 0;

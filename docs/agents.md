@@ -231,6 +231,13 @@ the slowest; `ocl export --master`), the whole cut, a range (`start`, `end`) or 
 call `render_get` to keep waiting. When it is `ready`, `render_download` gives the file and
 `audio_levels` the mix's loudness. `ocl export` waits, shows progress and saves the file.
 
+**Re-exports are cheap.** The server keeps each export's picture in short chunks and a later export
+of the same cut renders only the chunks a change touched: after retiming a title, swapping one clip
+or recolouring a lower third, export again without worrying about the cost. `reused_frames` on the
+render (and "re-rendered 210 of 1891 frames" in its message) says how much came from earlier
+exports. The audio is always mixed whole; a first export, or one after changing the cut's size,
+fps or preset, renders everything.
+
 ## The in-app agent or direct edits
 
 Every cut has its own agent, the Orb Agent, in the cut's shared chat. `agent_ask`

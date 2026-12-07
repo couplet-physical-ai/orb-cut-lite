@@ -86,7 +86,8 @@ and what the server already knows (saves a probe per file):
 ```
 
 - `kind` is `video`, `image` or `audio`; `has_audio` / `has_video` booleans. Anything missing is
-  probed. Extra keys are ignored. Paths may be relative to MEDIA.json's folder; absolute is best.
+  probed. `sha256` (cut-lite, 64 hex digits): the file's content hash, its identity in the chunk
+  cache's keys (else its path, size and modification time). Extra keys are ignored. Paths may be relative to MEDIA.json's folder; absolute is best.
 - Files do not need an extension (uploads stored by id are fine).
 - `render` needs the media of every clip on a visible track that overlaps the rendered range (the
   whole sequence, a `--chapter` or `--start/--end`: media used only outside a partial range is never
@@ -108,7 +109,7 @@ the **media's** own fps; to get the longest `out` a media allows in a cut, use
 ```sh
 python3 -m cutrender render --doc DOC.json --media MEDIA.json --out OUT.mp4 \
     [--preset preview|final|master] [--chapter C | --start F --end F] [--manifest OUT.cut.json] \
-    [--title T] [--cut-id ID] [--doc-version N]
+    [--title T] [--cut-id ID] [--doc-version N] [--chunk-cache DIR]
 ```
 
 Renders the `orb-cut/1` document to a frame-exact MP4 and its manifest (`docs/cut.md#rendering` in
@@ -136,6 +137,9 @@ orb is the full contract):
 - `--manifest` defaults to OUT with its extension replaced by `.cut.json` (`cut.mp4` →
   `cut.cut.json`). `--cut-id` / `--doc-version` go into the manifest's `cut` / `doc_version`.
   `--title` is the MP4 title metadata (default OUT's file name without extension).
+- `--chunk-cache DIR` (cut-lite): incremental export. The picture's encoded chunks are kept in DIR
+  and a later render reuses every chunk whose content did not change ([Incremental
+  export](#incremental-export-cut-lite)). Without it every chunk is rendered (and none kept).
 - Parent directories are created. Nothing appears at `--out` until the render has fully
   succeeded (it renders into a hidden `.<OUT name>.<pid>.cutrender/` directory beside OUT and
   moves the MP4 and the manifest into place at the end).
@@ -150,14 +154,19 @@ first event of the first step has `done: 0`; the last Rendering event has `done 
 {"event":"progress","label":"Rendering","done":31,"total":85,"unit":"frames","step":2,"steps":2}
 {"event":"progress","label":"Rendering","done":85,"total":85,"unit":"frames","step":2,"steps":2}
 {"event":"done","path":"/abs/OUT.mp4","manifest":"/abs/OUT.cut.json","frames":85,"width":1920,"height":1080,
- "fps":30,"seconds":4.2,"preset":"final","range":[0,85],"chapters":2,"scenes":3}
+ "fps":30,"seconds":4.2,"preset":"final","range":[0,85],"chapters":2,"scenes":3,
+ "rendered_frames":25,"reused_frames":60,"chunks":3,"chunks_reused":2,
+ "timings":{"prepare":0.01,"audio":0.05,"video":1.9,"finish":0.3}}
 ```
 
 `done`: `path` and `manifest` are absolute paths; `frames` the frame count; `width`/`height` the
 output size; `fps` the document's fps (as in the doc: a number); `seconds` the wall time;
 `range` `[start, end)` in timeline frames; `chapters`/`scenes` the manifest's counts;
 `audio_levels` (cut-lite) the measured loudness of the output's mix, as `levels` reports it
-(`null` when the output has no audio).
+(`null` when the output has no audio). cut-lite: `rendered_frames` + `reused_frames` = `frames`
+(reused: taken from `--chunk-cache`, or the same as an earlier chunk of this render); `chunks` /
+`chunks_reused` the picture's chunks; `timings` the seconds of each stage. Progress counts reused
+frames as done from the start (`done` never goes back).
 
 The manifest (`orb-cut-render/1`), positions in output frames:
 
@@ -172,11 +181,13 @@ The manifest (`orb-cut-render/1`), positions in output frames:
 Scenes are clipped to the range (left out when none of them is in it); a chapter spans its
 scenes in the range; markers outside the range are left out.
 
-Cost: the sound is mixed first, then the picture is cut into segments wherever the set of
-visible clips changes; each segment is one ffmpeg compositing process piping raw frames into one
-x264 encoder, with up to `min(4, cpus/2)` segment processes started ahead while they fit the memory
-budget (below). On the 2-vCPU server that is at most 1 ahead: about 3 ffmpeg processes at once. Run
-one render at a time.
+Cost: the sound is mixed first (its AAC encode then runs beside the picture), then the picture is cut
+into segments wherever the set of visible clips changes; each segment is one ffmpeg compositing
+process piping raw frames into the x264 encoder of the chunk they belong to (cut-lite: [Incremental
+export](#incremental-export-cut-lite)), with up to `min(4, cpus/2)` segment processes started ahead
+while they fit the memory budget (below). On the 2-vCPU server that is at most 1 ahead: about 3-4
+ffmpeg processes at once. The chunks are joined with the AAC by stream copy. Run one render at a
+time.
 
 #### Memory (cut-lite)
 
@@ -323,6 +334,44 @@ process standing in for the Node server), budget 900:
 Cut 9b71b4c9 (the same film at 1920x1080, 60 fps), final, no cap: 905-916 → 843-869 MiB, 25-32 →
 28-32 s, the same md5 (x264 at 3 threads and look-ahead 40, as before; flow control keeps 11 frames
 in front of x264 instead of 26).
+
+#### Incremental export (cut-lite)
+
+A re-export after a small change renders only what the change touched. The picture is encoded in
+**chunks**, each its own x264 run (the same flags as a whole-file encode, plus `stitchable=1`), so
+each starts with an IDR frame and decodes on its own. The chunks are joined by stream copy (ffmpeg's
+concat demuxer) with the mix's AAC into one `+faststart` MP4; the audio is always mixed whole.
+
+- **Where the chunks are cut**: at every segment boundary (the set of visible clips changes), every
+  chapter/scene start, and every 2 s (`CHUNK_S`) counted from where the segment's bottom layer
+  appears, so a title over part of a long shot re-renders only the 2 s pieces it covers, and a shot
+  that moves along the timeline keeps its pieces. A piece shorter than 0.25 s (at least 4 frames,
+  more than x264's B-frame delay) joins the next one; the last joins the one before. A chapter/scene
+  start too close to a cut stays a forced keyframe inside its chunk.
+- **The content key** of a chunk (sha256): its length, its forced keyframes and, for each segment
+  piece inside it, every layer bottom to top relative to the chunk's first frame: the source (media
+  identity: the server's `sha256`, else path, size and mtime; the source position and speed), fit,
+  opacity, transform, the fade/transition ramps, a title's or solid's whole generator (text, style).
+  Plus everything common: output and document size, fps, background, preset and its x264 flags, and
+  the machinery (this renderer's files and fonts, `ffmpeg -version`, Pillow's version). A change of
+  any of them is a different chunk; the cache is only an optimisation.
+- **The cache** (`--chunk-cache DIR`): one `<key>.mp4` per chunk, written as a `.part` and renamed.
+  Before a cached chunk is used its SPS/PPS (`avcC`) and frame count are read back; a damaged or
+  short file is rendered again, and so is one whose SPS/PPS differ from this render's. A chunk in
+  which a source ran short (a held frame) is never kept. Reusing a chunk touches its mtime; the
+  server prunes by least recent use (`server/render/chunks.ts`, `RENDER_CACHE_BYTES`).
+- **Exact timing**: the concat list gives every chunk its exact duration in whole microseconds
+  (rounded once at each chunk's end): without it ffmpeg 5.1 drifted by up to 10 ticks a join at 60
+  fps. Checked on ffmpeg 5.1, 6.1, 7.0, 7.1 and 9.1 at 24, 30000/1001, 30 and 60 fps: every frame's
+  timestamp is its index over the frame rate, the DTS rise strictly, the duration is the range's.
+- **Memory**: up to 2 chunk encoders are alive at once (`enc_slots`: one being fed while the one
+  before drains its look-ahead) when both fit the budget, else 1 (a 4K picture always 1). The
+  plan counts each. The AAC encode beside the picture is about 20 MB.
+- **Equal to a whole render**: a chunked render decodes to the same pictures as a render of the same
+  doc without a cache (PSNR per frame over 45 dB; with the same chunks, identical), with the same
+  frame count, timestamps and stream facts (`tests/test_incremental.py`). Chunks cost 2-3 % more
+  bytes than one long encode (each starts with an IDR frame) and a little more time cold (x264
+  starts per chunk).
 
 ### `frame`
 

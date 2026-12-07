@@ -34,6 +34,8 @@ export interface RenderRow {
   height: number | null;
   /** the mix's measured loudness (migrations/0007) */
   audio_levels: AudioLevels | null;
+  /** frames taken from the chunk cache instead of rendered again (migrations/0011; null before it, or not finished) */
+  reused_frames: number | null;
   store: string;
   owner: string | null;
   pid: number | null;
@@ -50,7 +52,7 @@ export const renderKeys = {
   manifest: (cutId: string, rid: string) => `renders/${cutId}/${rid}.cut.json`,
 };
 
-const COLUMNS = ["id", "cut_id", "preset", "status", "progress", "chapter", "start_frame", "end_frame", "doc_version", "error", "created_by", "created_at", "updated_at", "started_at", "finished_at", "storage_key", "manifest_key", "manifest", "size", "duration_frames", "fps", "width", "height", "audio_levels", "store", "owner", "pid", "heartbeat_at", "attempts", "cancel_requested"];
+const COLUMNS = ["id", "cut_id", "preset", "status", "progress", "chapter", "start_frame", "end_frame", "doc_version", "error", "created_by", "created_at", "updated_at", "started_at", "finished_at", "storage_key", "manifest_key", "manifest", "size", "duration_frames", "fps", "width", "height", "audio_levels", "reused_frames", "store", "owner", "pid", "heartbeat_at", "attempts", "cancel_requested"];
 /** every column but the doc snapshot (up to 4 MiB each), with the creator's profile */
 const SELECT = `select ${COLUMNS.map((c) => `r.${c}`).join(", ")}, u.name as by_name, u.picture as by_picture from renders r left join users u on u.email = r.created_by`;
 
@@ -77,6 +79,7 @@ export function toRender(r: RenderRow): Render {
     width: r.width,
     height: r.height,
     audio_levels: r.audio_levels ?? null,
+    reused_frames: r.reused_frames ?? null,
     content_url: ready ? renderUrls.content(r.id) : null,
     download_url: ready ? renderUrls.download(r.id) : null,
     watch_url: renderUrls.watch(r.id),
