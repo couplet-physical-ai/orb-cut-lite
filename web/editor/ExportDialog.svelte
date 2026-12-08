@@ -257,7 +257,7 @@
             <div class="info">
               <span class="l1">
                 <b>{presetLabel(r.preset)}</b>
-                <span class="faint">{rangeLabel(r)}{#if reusedLine(r)} · {reusedLine(r)}{/if}</span>
+                <span class="faint">{[rangeLabel(r), reusedLine(r)].filter(Boolean).join(" · ")}</span>
               </span>
               <span class="l2">
                 {#if r.status === "ready"}
