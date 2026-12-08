@@ -1,6 +1,6 @@
 {
   "name": "orb-cut-lite",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "Orb Cut Lite: a collaborative (Hocuspocus/Yjs), agent-driven web video editor.",
   "type": "module",
