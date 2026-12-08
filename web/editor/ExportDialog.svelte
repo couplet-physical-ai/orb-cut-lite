@@ -20,7 +20,7 @@
   import { desktop, exportFileName, type DesktopDownloadHandle } from "../lib/desktop.svelte";
   import { ago, bytes, clockDuration, presetLabel } from "../lib/format";
   import type { YjsCutSession } from "../lib/session.svelte";
-  import { renderDone, renderFraction, renderLine } from "../lib/status";
+  import { renderDone, renderFraction, renderLine, reusedLine } from "../lib/status";
   import { colorFor } from "../../shared/protocol";
 
   let { session, ctl, onclose }: { session: YjsCutSession; ctl: BayController | null; onclose: () => void } = $props();
@@ -257,7 +257,7 @@
             <div class="info">
               <span class="l1">
                 <b>{presetLabel(r.preset)}</b>
-                <span class="faint">{rangeLabel(r)}</span>
+                <span class="faint">{rangeLabel(r)}{#if reusedLine(r)} · {reusedLine(r)}{/if}</span>
               </span>
               <span class="l2">
                 {#if r.status === "ready"}

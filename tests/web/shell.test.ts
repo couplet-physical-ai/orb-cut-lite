@@ -11,7 +11,7 @@ import { bytes, clockDuration, firstNameOf, frameSpec, presetLabel } from "../..
 import { mcpSnippets, MCP_URL } from "../../web/lib/mcp-snippets";
 import { deriveMediaStatus, mediaStatusLine, playableUrl, splitUploadable } from "../../web/lib/media-state";
 import { isCutAgent, participantsFrom, peerTitle, playheadTag, presenceEntries, selectionColors } from "../../web/lib/presence";
-import { connectionChip, jobLine, renderFraction, renderLine, stepOf, visibleJobs } from "../../web/lib/status";
+import { connectionChip, jobLine, renderFraction, renderLine, reusedLine, stepOf, visibleJobs } from "../../web/lib/status";
 
 const state = (email: string, name: string, extra: Record<string, unknown> = {}, kind: "human" | "agent" = "human") => ({
   user: { email, name, picture: null, color: "#5B8DEF", kind },
@@ -263,6 +263,15 @@ describe("status words", () => {
     expect(connectionChip({ ...base, synced: false, status: "connecting" }).label).toBe("Connecting…");
     expect(connectionChip({ ...base, status: "denied" }).tone).toBe("error");
     expect(connectionChip({ ...base, status: "closed", reason: "That change is too large" })).toMatchObject({ label: "Not saved", tone: "error", title: "That change is too large" });
+  });
+
+  it("a finished incremental export says how many frames it reused", () => {
+    expect(reusedLine({ status: "ready", reused_frames: 1116, duration_frames: 1236 })).toBe("1116 of 1236 frames reused");
+    expect(reusedLine({ status: "ready", reused_frames: 0, duration_frames: 1236 })).toBeNull();
+    expect(reusedLine({ status: "ready", reused_frames: null, duration_frames: 1236 })).toBeNull();
+    expect(reusedLine({ status: "ready", duration_frames: 1236 })).toBeNull();
+    expect(reusedLine({ status: "rendering", reused_frames: 100, duration_frames: 1236 })).toBeNull();
+    expect(reusedLine({ status: "ready", reused_frames: 100, duration_frames: null })).toBeNull();
   });
 
   it("render progress: live job first, then the row's steps", () => {
