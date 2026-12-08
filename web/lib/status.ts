@@ -63,6 +63,14 @@ export function renderDone(r: Pick<Render, "status">): boolean {
   return RENDER_DONE.includes(r.status);
 }
 
+/** a finished incremental export: "1116 of 1236 frames reused" (unchanged chunks of earlier exports); null otherwise */
+export function reusedLine(r: Pick<Render, "status" | "reused_frames" | "duration_frames">): string | null {
+  const reused = r.reused_frames;
+  const total = r.duration_frames;
+  if (r.status !== "ready" || typeof reused !== "number" || reused <= 0 || typeof total !== "number" || total <= 0) return null;
+  return `${Math.min(reused, total)} of ${total} frames reused`;
+}
+
 /** "… 2 of 4 …" in a job label -> {step: 2, steps: 4} */
 export function stepOf(label: string | null | undefined): { step: number; steps: number } | null {
   const m = /\b(\d+) of (\d+)\b/.exec(label ?? "");
