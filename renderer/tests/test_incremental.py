@@ -194,27 +194,62 @@ class Incremental(unittest.TestCase):
     def test_cancel_leaves_nothing_in_the_cache(self):
         stop = threading.Event()
         parts = []
-        write = R._ChunkEncoder.write
+        write = R._RunEncoder.write
 
-        def cancel_mid_chunk(enc, data, cancel):  # the second chunk's encoder, 10 frames in, its file open
+        def cancel_mid_chunk(enc, data, cancel):  # 70 frames in: the second chunk's file open, the third's begun
             write(enc, data, cancel)
-            if enc.chunk.a > 0 and enc.written == 10 and not stop.is_set():
+            if enc.written == 70 and not stop.is_set():
                 deadline = time.monotonic() + 10
-                while not Path(enc.part).exists() and time.monotonic() < deadline:
+                while not enc.files() and time.monotonic() < deadline:
                     time.sleep(0.01)
-                parts.append(Path(enc.part))
+                parts.extend(enc.files())
                 stop.set()
 
-        with mock.patch.object(R._ChunkEncoder, "write", cancel_mid_chunk), \
+        with mock.patch.object(R._RunEncoder, "write", cancel_mid_chunk), \
                 self.assertRaisesRegex(OrbError, "cancelled") as cm:
             R.render(three_shots("solid"), S.media(), self.tmp, name="c", preset="final", cancel=stop,
                      chunk_cache=self.cache)
         self.assertIsInstance(cm.exception, Cancelled)
-        self.assertEqual(len(parts), 1)
-        self.assertEqual(parts[0].parent, self.cache.resolve())  # the encoder wrote into the cache...
-        self.assertFalse(parts[0].exists())  # ...and its partial chunk is gone
+        self.assertTrue(parts)
+        self.assertEqual({p.parent for p in parts}, {self.cache.resolve()})  # the encoder wrote into the cache...
+        self.assertFalse(any(p.exists() for p in parts))  # ...and its partial chunks are gone
         self.assertEqual([p.name for p in self.cache.iterdir() if not p.name.endswith(".mp4")], [])
         self.assertFalse(list(self.tmp.glob("*.mp4")) or list(self.tmp.glob(".*.part")))
+
+    def test_consecutive_chunks_are_one_encode(self):
+        """A first export is one x264 run cut into chunk files; a re-export with two separate chunks missing runs
+        two encoders of one chunk each, and its file still equals a full render."""
+        made = []
+        init = R._RunEncoder.__init__
+
+        def count(enc, cmd, chunks, *a, **kw):
+            made.append([(ch.a, ch.b) for ch in chunks])
+            init(enc, cmd, chunks, *a, **kw)
+
+        doc = three_shots("solid")
+        with mock.patch.object(R._RunEncoder, "__init__", count):
+            first = self.render(doc, "one")
+        self.assertEqual(made, [[(0, 60), (60, 70), (70, 100), (100, 120), (120, 180)]])
+        self.assertEqual((first["chunks"], first["rendered_frames"]), (5, 180))
+        self.assertEqual(len(list(self.cache.glob("*.mp4"))), 5)
+        self.assertEqual([p.name for p in self.cache.iterdir() if not p.name.endswith(".mp4")], [])
+        changed = copy.deepcopy(doc)
+        changed["clips"][0]["transform"] = {"scale": 1.1}  # the pal shot [0, 60)
+        changed["clips"][2]["transform"] = {"scale": 1.1}  # the blue shot [120, 180)
+        made.clear()
+        with mock.patch.object(R._RunEncoder, "__init__", count):
+            r = self.render(changed, "two")
+        self.assertEqual(made, [[(0, 60)], [(120, 180)]])
+        self.assertEqual((r["rendered_frames"], r["reused_frames"]), (120, 60))
+        self.assert_same_as_full(r, changed, "two")
+
+    def test_a_cache_directory_with_a_percent_sign(self):
+        """The segment muxer's file pattern escapes the directory."""
+        cache = self.tmp / "100% cache"
+        r = R.render(three_shots("solid"), S.media(), self.tmp, name="pct", preset="final", chunk_cache=cache)
+        self.assertEqual(r["rendered_frames"], 180)
+        self.assertEqual(len(list(cache.glob("*.mp4"))), 5)
+        self.assertEqual(S.count_frames(r["path"])[0], 180)
 
     def test_without_a_cache_nothing_is_kept(self):
         r = self.render(three_shots("solid"), "nocache", cache=False)

@@ -986,6 +986,14 @@ def _read_full(f, mv):
 # checksum, its SPS/PPS and frame count); a chunk that held a frame because its source ran short is not kept, and a
 # cache directory this process can't write is only read. The cache is only an optimisation: any doubt renders.
 #
+# Runs: consecutive chunks to render are one x264 encode (a run: a whole first export is one), with an IDR forced at
+# each chunk's first frame, where ffmpeg's segment muxer starts the next chunk's file; so a chunk costs no encoder
+# start-up and flush of its own (one x264 per chunk cost ~1.3 s a chunk on the 2-CPU server: a 1891-frame cut took
+# 76-83 s instead of ~50). A chunk's bits then also depend on the rate control's state where its run reached it (a
+# fraction of a dB, as x264's threads do; not in the key). The VBV is the run's: continuous inside it, and each run
+# ends as full as a chunk assumes at its start (vbv-end, below). 0.4.0 encoded each chunk alone: its cache files have
+# the same headers and join the same way.
+#
 # A segment's ffmpeg started at a missing chunk instead of the segment's first frame gives the same pictures, except
 # where a video layer's stream is about to end (or has ended): the overlay holds a layer's last picture only when the
 # layer decoded one, so a start past the stream's end would show what is under it. There the segment starts at least
@@ -994,13 +1002,13 @@ def _read_full(f, mv):
 # Timestamps: each chunk's duration is given to the concat demuxer (in whole microseconds, rounded so that their sum
 # is the exact running time): ffmpeg 5.1 otherwise drifts by a few ticks a chunk (7.0 and later are exact anyway).
 #
-# The end of a chunk: x264's mb-tree gives a frame more bits the more later frames build on it, so at the end of a
+# The end of a run: x264's mb-tree gives a frame more bits the more later frames build on it, so at the end of a
 # stream (nothing after it) the last ~20 frames get fewer and fewer: up to 4-6 dB less PSNR on the last ones than the
-# same frames inside one long encode, then a jump at the next chunk's IDR: a pulse every 2 s. Each chunk is therefore
-# encoded with its last picture repeated CHUNK_PAD more times behind a forced IDR, and those packets are dropped as
-# they leave the encoder (closed GOP: the chunk's own frames are exactly the packets before that IDR). Measured on
-# 9b71b4c9 (1080p60 final, the 120-frame chunk at 1363): the worst of its last 20 frames 39.9 dB alone, 43.5 with
-# 8 repeats, 44.9 inside one long encode (PSNR against a master encode). It costs about 0.1 s of x264 a chunk.
+# same frames inside one long encode, then a jump at the next chunk's IDR. Each run is therefore encoded with its
+# last picture repeated CHUNK_PAD more times behind a forced IDR, and those packets are dropped as they leave the
+# encoder (closed GOP: the run's own frames are exactly the packets before that IDR). Measured on 9b71b4c9 (1080p60
+# final, the 120-frame chunk at 1363 alone): the worst of its last 20 frames 39.9 dB alone, 43.5 with 8 repeats,
+# 44.9 inside one long encode (PSNR against a master encode). The chunk ends inside a run are not stream ends.
 
 CHUNK_S = 2.0  # the grid a long segment is cut on (4 GOPs)
 CHUNK_MIN_S = 0.25  # a shorter piece joins the next (an x264 start-up for a handful of frames costs more than it saves)
@@ -1238,11 +1246,13 @@ def concat_list(chunks, r0, fps):
     return "\n".join(lines) + "\n"
 
 
-class _ChunkEncoder:
-    """cut-lite: the x264 encoder of one chunk: raw frames in (flow controlled, see _EncoderFlow), its MP4 out."""
+class _RunEncoder:
+    """cut-lite: the x264 encoder of a run of consecutive chunks: raw frames in (flow controlled, see _EncoderFlow),
+    one MP4 per chunk out: ffmpeg's segment muxer writes chunk i to `parts[i]` (all of them `stem` + ".NNNN.part")."""
 
-    def __init__(self, cmd, chunk, part, window, tmp):
-        self.chunk, self.part = chunk, part
+    def __init__(self, cmd, chunks, stem, window, tmp):
+        self.chunks, self.stem = chunks, Path(stem)
+        self.parts = [self.part(i) for i in range(len(chunks))]
         self.written = 0
         self.err = tempfile.TemporaryFile(dir=tmp)  # noqa: SIM115 - closed in finish()/kill()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, bufsize=0)
@@ -1250,6 +1260,13 @@ class _ChunkEncoder:
         self.out = io.BufferedReader(self.proc.stdout)
         self.follower = threading.Thread(target=self.flow.follow, args=(self.out,), daemon=True)
         self.follower.start()
+
+    def part(self, i):
+        return self.stem.with_name(f"{self.stem.name}.{i:04d}.part")
+
+    def files(self):
+        """Every file the segment muxer wrote (more than the chunks only if it cut where no chunk starts)."""
+        return sorted(self.stem.parent.glob(f"{self.stem.name}.*.part"))
 
     def tail(self):
         try:
@@ -1285,7 +1302,7 @@ class _ChunkEncoder:
         self.err.close()
 
     def finish(self):
-        """Wait for the encoder to write its chunk; raise if it failed."""
+        """Wait for the encoder to write its chunks; raise if it failed."""
         self.close_input()
         rc = self.proc.wait()
         tail = self.tail() if rc != 0 else ""
@@ -1298,7 +1315,8 @@ class _ChunkEncoder:
             self.proc.kill()
         self.proc.wait()
         self._release()
-        Path(self.part).unlink(missing_ok=True)
+        for p in self.files():
+            p.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------- audio
@@ -1536,7 +1554,7 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
     man = manifest(d, r0, r1, W, H, cut_id, doc_version)
     tmp = Path(tempfile.mkdtemp(prefix="orb-cut-render-"))
     ff = ffmpeg_exe()
-    live, scratch = [], []  # cut-lite: the chunk encoders alive (_ChunkEncoder), files to remove at the end
+    live, scratch = [], []  # cut-lite: the run encoders alive (_RunEncoder), files to remove at the end
     pending = {}  # work item index -> its running _Seg (None: a gap), started but not streamed yet
     aac = aac_err = None  # cut-lite: the mix's AAC encode, running beside the picture
     try:
@@ -1629,68 +1647,84 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
         buf = bytearray(ctx.frame_bytes)
         mv = memoryview(buf)
 
-        def chunk_cmd(ch, dest):
-            # keyframes by frame number (exact at any frame rate): a chapter/scene start inside the chunk, and the
-            # IDR in front of the CHUNK_PAD repeats of its last picture, whose packets the noise filter drops
-            keys = [k - ch.a for k in tkeys if ch.a < k < ch.b] + [ch.n]
+        def run_cmd(rch, stem):
+            # keyframes by frame number (exact at any frame rate): each chunk's first frame (where the segment muxer
+            # starts the next chunk's file), chapter/scene starts, and the IDR in front of the CHUNK_PAD repeats of
+            # the run's last picture, whose packets the noise filter drops
+            a0, n = rch[0].a, rch[-1].b - rch[0].a
+            cuts = [ch.a - a0 for ch in rch[1:]]
+            keys = sorted({k - a0 for k in tkeys if a0 < k < rch[-1].b} | set(cuts) | {n})
             kargs = ["-force_key_frames", "expr:" + "+".join(f"eq(n,{k})" for k in keys),
-                     "-bsf:v", f"noise=drop=gte(n\\,{ch.n})"]
+                     "-bsf:v", f"noise=drop=gte(n\\,{n})"]
+            # every chunk's file starts at its IDR with the timestamps of a chunk encoded alone (avoid_negative_ts
+            # disabled: the first one's too); the cut at n is never reached (a run of one chunk still has a list)
+            pattern = str(stem.parent).replace("%", "%%") + os.sep + stem.name + ".%04d.part"
             return [*chunk_args, *video_encode_args(cfg, preset, fps, W, H, kargs, mem.enc_threads, mem.lookahead),
-                    "-x264-params", x264_params, *color, "-an", "-f", "mp4", str(dest)]
+                    "-x264-params", x264_params, *color, "-an", "-avoid_negative_ts", "disabled", "-f", "segment",
+                    "-segment_format", "mp4", "-segment_frames", ",".join(str(c) for c in cuts + [n]),
+                    "-reset_timestamps", "1", pattern]
 
         def land(e):
-            """Wait for a chunk's encoder, check its file and put it in the cache (or keep it for this render)."""
+            """Wait for a run's encoder, check each chunk's file and put it in the cache (or keep it for this
+            render)."""
             e.finish()
             live.remove(e)
-            scratch.append(e.part)  # removed at the end unless it went into the cache
-            ch = e.chunk
-            info = mp4_video_info(e.part)
-            if info is None or info[1] != ch.n:
-                raise OrbError(f"the encoder wrote {info[1] if info else 'no'} frames for frames {ch.a}-{ch.b} "
-                               f"({ch.n})")
-            ch.avcc = info[0]
-            if keep and not ch.held:
-                ch.path = cache / f"{ch.key}.{file_sha256(e.part)}.mp4"
-                os.replace(e.part, ch.path)
-            else:
-                ch.path = e.part  # this render's only (no cache, or a frame was held): removed at the end
+            files = e.files()
+            scratch.extend(files)  # removed at the end unless they went into the cache
+            if set(files) != set(e.parts):
+                raise OrbError(f"the encoder wrote {len(files)} files for the {len(e.chunks)} chunks of frames "
+                               f"{e.chunks[0].a}-{e.chunks[-1].b}")
+            for ch, part in zip(e.chunks, e.parts):
+                info = mp4_video_info(part)
+                if info is None or info[1] != ch.n:
+                    raise OrbError(f"the encoder wrote {info[1] if info else 'no'} frames for frames {ch.a}-{ch.b} "
+                                   f"({ch.n})")
+                ch.avcc = info[0]
+                if keep and not ch.held:
+                    ch.path = cache / f"{ch.key}.{file_sha256(part)}.mp4"
+                    os.replace(part, ch.path)
+                else:
+                    ch.path = part  # this render's only (no cache, or a frame was held): removed at the end
 
         def produce(todo):
             """Render the chunks in `todo` (timeline order): the segments' ffmpegs over each run of consecutive ones,
-            their frames into one encoder per chunk (at most mem.enc_slots alive: one fed, the others finishing)."""
+            their frames into one encoder per run (at most mem.enc_slots alive: one fed, the others finishing)."""
             nonlocal bg
             runs = []
             for ch in todo:
-                if runs and runs[-1][1] == ch.a:
-                    runs[-1][1] = ch.b
+                if runs and runs[-1][-1].b == ch.a:
+                    runs[-1].append(ch)
                 else:
-                    runs.append([ch.a, ch.b])
-            work = [(max(a, ra), min(b, rb), act, i, safe_start(a, max(a, ra), act)) for ra, rb in runs
-                    for i, (a, b, act) in enumerate(segs) if a < rb and b > ra]
-            queue = collections.deque(todo)
-            feed = {"enc": None, "fed": 0}
+                    runs.append([ch])
+            work = [(max(a, r[0].a), min(b, r[-1].b), act, i, safe_start(a, max(a, r[0].a), act)) for r in runs
+                    for i, (a, b, act) in enumerate(segs) if a < r[-1].b and b > r[0].a]
+            queue = collections.deque(runs)
+            feed = {"enc": None, "i": 0, "fed": 0}  # the encoder fed, which of its chunks, that chunk's frames so far
 
             def write(data, held=False):
                 e = feed["enc"]
                 if e is None:
-                    ch = queue.popleft()
+                    rch = queue.popleft()
                     while len(live) >= mem.enc_slots:  # the oldest finishing encoder first
                         land(live[0])
                     state["n"] += 1
-                    part = (cache if keep else tmp) / f".{ch.key}.{os.getpid()}.{state['n']}.part"
-                    e = _ChunkEncoder(chunk_cmd(ch, part), ch, part, mem.flow_window, tmp)
+                    stem = (cache if keep else tmp) / f".{rch[0].key}.{os.getpid()}.{state['n']}"
+                    e = _RunEncoder(run_cmd(rch, stem), rch, stem, mem.flow_window, tmp)
                     live.append(e)
-                    feed["enc"], feed["fed"] = e, 0
+                    feed.update(enc=e, i=0, fed=0)
                 e.write(data, cancel)
+                ch = e.chunks[feed["i"]]
                 if held:
-                    e.chunk.held = True
+                    ch.held = True
                 feed["fed"] += 1
                 state["done"] += 1
-                if feed["fed"] == e.chunk.n:
-                    for _ in range(CHUNK_PAD):  # the end of the chunk encodes like a GOP end, not a stream end
-                        e.write(data, cancel)
-                    e.close_input()  # it finishes its last frames while the next chunk's encoder starts
-                    feed["enc"] = None
+                if feed["fed"] == ch.n:
+                    feed["i"], feed["fed"] = feed["i"] + 1, 0
+                    if feed["i"] == len(e.chunks):
+                        for _ in range(CHUNK_PAD):  # the end of the run encodes like a GOP end, not a stream end
+                            e.write(data, cancel)
+                        e.close_input()  # it finishes its last frames while the next run's encoder starts
+                        feed["enc"] = None
                 now = time.monotonic()
                 if now - state["last"] >= 0.5:
                     state["last"] = now
