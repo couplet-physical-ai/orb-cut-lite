@@ -11,7 +11,7 @@
  * validated with the model's rules, any failure writes nothing.
  */
 import { z } from "zod";
-import { GAIN_DB_MAX, VOLUME_MAX } from "../model/loudness";
+import { GAIN_DB_MAX, LOUDNESS_LUFS_MAX, LOUDNESS_LUFS_MIN, TRUE_PEAK_MAX, TRUE_PEAK_MIN, VOLUME_MAX } from "../model/loudness";
 import { POSITION_PRESETS, TRANSFORM_SCALE_MAX, TRANSFORM_SCALE_MIN } from "../model/transform";
 import { SPEED_MAX, SPEED_MIN } from "../model/types";
 import { AGENT_LIMITS } from "../protocol/agent";
@@ -28,7 +28,7 @@ export const Color = z
 const Name = z.string().trim().min(1).max(200);
 const Notes = z.string().max(5000);
 const Fit = z.enum(["contain", "cover", "fill"]).describe('framing: "cover" fills the frame (crops; the editor\'s "Fill"), "contain" fits inside (bars; "Fit"), "fill" stretches ("Stretch")');
-const Align = z.enum(["center", "lower_third", "top"]).describe("where the title sits: center (default), lower_third (with a box) or top");
+const Align = z.enum(["center", "lower_third", "top"]).describe("where the title sits (default center; lower_third has a box)");
 const Speed = z.number().min(SPEED_MIN).max(SPEED_MAX);
 const Volume = z.number().min(0).max(VOLUME_MAX).describe("linear gain: 1 = unchanged, 0.5 = −6 dB, 0 = silent, up to 16 (+24 dB)");
 const GainDb = z.number().min(-120).max(GAIN_DB_MAX).describe("the volume in dB instead (0 = unchanged, -6 = half, up to +24)");
@@ -45,7 +45,7 @@ const Transform = z
 const Placement = z.enum(POSITION_PRESETS).describe("corner, edge or centre for the layer (with margin, scale)");
 const Margin = z.number().min(0).max(0.5).describe("with position: edge gap, fraction of the short side (default 0.04)");
 const Scale = z.number().min(TRANSFORM_SCALE_MIN).max(TRANSFORM_SCALE_MAX).describe("layer size, times its fitted size (0.15 = a corner logo)");
-const Opacity = z.number().min(0).max(1).describe("0 (invisible) to 1 (opaque)");
+const Opacity = z.number().min(0).max(1).describe("0 invisible, 1 opaque");
 const NewId = z
   .string()
   .regex(/^c_[a-z0-9_]{1,40}$/, "c_ followed by 1-40 lowercase letters, digits or _")
@@ -94,7 +94,7 @@ export const OP_SCHEMAS = {
       position: Placement.optional(),
       margin: Margin.optional(),
       scale: Scale.optional(),
-      speed: Speed.optional().describe("playback speed 0.25-4 (1 = normal)"),
+      speed: Speed.optional().describe("playback speed, 1 = normal (0.25-4)"),
       name: Name.optional().describe("the clip's name on the timeline"),
       id: NewId.optional(),
     })
@@ -104,7 +104,7 @@ export const OP_SCHEMAS = {
       op: z.literal("title"),
       text: z.string().trim().min(1).max(300).describe("the title text"),
       subtitle: z.string().trim().max(300).optional().describe("a second, smaller line"),
-      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets: title (center, 72), lower_third (name + role, boxed), caption (top, 48, no box); explicit align/style win"),
+      preset: z.enum(["title", "lower_third", "caption"]).optional().describe("the editor's presets (title: center, 72; lower_third: name + role, boxed; caption: top, 48, no box); explicit align/style win"),
       align: Align.optional(),
       style: TitleStyle.optional(),
       backing: z.boolean().optional().describe("the editor's Backing toggle: a translucent dark box behind the text"),
@@ -159,7 +159,7 @@ export const OP_SCHEMAS = {
       clips: ClipRefs,
       ripple: z.boolean().optional().describe("true: ripple delete (later clips move earlier, closing the gap); false (default): lift (leave a gap)"),
     })
-    .describe("Remove clips from the timeline (the media stays in the bin). Ripple delete: ripple true; lift: ripple false."),
+    .describe("Remove clips from the timeline (the media stays in the bin): ripple delete or lift."),
   delete_range: z
     .strictObject({
       op: z.literal("delete_range"),
@@ -173,7 +173,7 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("set_clip"),
       clips: ClipRefs,
-      speed: Speed.optional().describe("playback speed 0.25-4; the clip's length changes (later clips follow unless ripple: false)"),
+      speed: Speed.optional().describe("playback speed; the clip's length changes (0.25-4; later clips follow unless ripple: false)"),
       ripple: z.boolean().optional().describe("with speed: later clips follow the length change (default true)"),
       media: z.string().trim().min(1).max(300).optional().describe("swap the media (id or name), keeping place, in point, speed, fades"),
       volume: Volume.optional(),
@@ -219,7 +219,7 @@ export const OP_SCHEMAS = {
       op: z.literal("transition"),
       clip: ClipRef.optional().describe("the INCOMING clip (the later one) the transition leads into"),
       after: ClipRef.optional().describe("or: the OUTGOING clip; the transition goes into the next clip on its track"),
-      kind: z.enum(["crossfade", "dip_black"]).describe("crossfade (dissolve) or dip_black (fade through black)"),
+      kind: z.enum(["crossfade", "dip_black"]).describe("dissolve, or fade through black"),
       duration: Time.optional().describe("how long the blend lasts (default 1 s; the editor's shortcut uses 0.5 s)"),
       mode: z
         .enum(["overlap", "extend"])
@@ -233,12 +233,12 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("remove_transition"),
       clip: ClipRef.describe("the incoming clip"),
-      mode: z.enum(["overlap", "extend"]).optional().describe("default: undo how it was made; overlap: slide clips back; extend: give handles back"),
+      mode: z.enum(["overlap", "extend"]).optional().describe("default: as it was made; overlap: slide clips back; extend: give handles back"),
     })
     .describe("Remove the transition into a clip, undoing how it was made."),
 
   // ------------------------------------------------------------ tracks
-  add_track: z.strictObject({ op: z.literal("add_track"), kind: TrackKind.describe("video, overlay (titles) or audio"), name: Name.optional().describe("the track's name (default the next free one: V2, Titles 2, A2, …)") }).describe("Add a track."),
+  add_track: z.strictObject({ op: z.literal("add_track"), kind: TrackKind.describe("overlay: for titles"), name: Name.optional().describe("the track's name (default the next free one: V2, Titles 2, A2, …)") }).describe("Add a track."),
   set_track: z
     .strictObject({
       op: z.literal("set_track"),
@@ -274,7 +274,7 @@ export const OP_SCHEMAS = {
     .strictObject({
       op: z.literal("split_scene"),
       at: Position.describe("the frame where the new scene starts"),
-      add_if_none: z.boolean().optional().describe("when no scene covers `at`, add one over the gap between scenes around it (default true, like the editor's S key)"),
+      add_if_none: z.boolean().optional().describe("when no scene covers `at`, add one over that gap (default true, like the editor's S key)"),
     })
     .describe("Split the scene under a frame in two (or add a scene there)."),
   set_scene: z
@@ -340,12 +340,25 @@ export const OP_SCHEMAS = {
   set_sequence: z
     .strictObject({
       op: z.literal("set_sequence"),
-      fps: z.number().int().min(1).max(240).optional().describe("frame rate; only while the cut has no clips"),
+      fps: z.number().int().min(1).max(240).optional().describe("frame rate"),
       width: z.number().int().min(16).max(8192).optional().describe("frame width (even); the editor's formats: 1920×1080 (16:9), 1080×1920 (9:16), 1080×1080 (1:1)"),
       height: z.number().int().min(16).max(8192).optional().describe("frame height (even)"),
       background: Color.optional().describe("the color behind everything"),
+      loudness_lufs: z
+        .number()
+        .min(LOUDNESS_LUFS_MIN)
+        .max(LOUDNESS_LUFS_MAX)
+        .nullable()
+        .optional()
+        .describe("LUFS of exports; null: off"),
+      true_peak_db: z
+        .number()
+        .min(TRUE_PEAK_MIN)
+        .max(TRUE_PEAK_MAX)
+        .optional()
+        .describe("dBTP ceiling, default -1"),
     })
-    .describe("Sequence settings: format (size) and background any time; fps only while the cut has no clips."),
+    .describe("Sequence settings: size, background, loudness any time; fps only while the cut has no clips."),
 } as const;
 
 export type OpName = keyof typeof OP_SCHEMAS;
@@ -413,6 +426,7 @@ export const OP_INFO: Record<OpName, OpInfo> = {
     change: "width/height allowed while the cut has clips (the Sequence inspector's Format buttons do it); fps stays empty-cut only",
     editor: ["sequence inspector: format, background"],
     positionals: [],
+    flagAliases: { loudness: "loudness_lufs", "true-peak": "true_peak_db" },
   },
 };
 
@@ -466,8 +480,8 @@ export const OP_HINTS: Record<string, string> = {
   speed: 'use {"op": "set_clip", "clips": [...], "speed": 2}',
   volume: 'use {"op": "set_clip", "clips": [...], "volume": 0.5} (or gain_db, target_lufs)',
   gain: 'use {"op": "set_clip", "clips": [...], "gain_db": -6}',
-  normalize: 'use {"op": "set_clip", "clips": [...], "target_lufs": -16}',
-  loudness: 'use {"op": "set_clip", "clips": [...], "target_lufs": -16}',
+  normalize: 'one clip: {"op": "set_clip", "clips": [...], "target_lufs": -16}; the whole exported mix: {"op": "set_sequence", "loudness_lufs": -14}',
+  loudness: 'the whole exported mix: {"op": "set_sequence", "loudness_lufs": -14, "true_peak_db": -1}; one clip: {"op": "set_clip", "clips": [...], "target_lufs": -16}',
   position: 'use {"op": "set_clip", "clips": [...], "position": "top_right", "scale": 0.15} (add_clip and title take them too)',
   transform: 'use {"op": "set_clip", "clips": [...], "transform": {"x": 0.8, "y": 0.2, "scale": 0.3}}',
   scale: 'use {"op": "set_clip", "clips": [...], "scale": 0.5}',
@@ -482,6 +496,7 @@ export const OP_HINTS: Record<string, string> = {
   resize: 'use {"op": "set_sequence", "width": 1080, "height": 1920}',
   format: 'use {"op": "set_sequence", "width": …, "height": …}',
   background: 'use {"op": "set_sequence", "background": "#000000"}',
+  mastering: 'the whole exported mix: {"op": "set_sequence", "loudness_lufs": -14, "true_peak_db": -1}',
   fps: 'use {"op": "set_sequence", "fps": …} (only while the cut has no clips)',
   reorder_track: 'use {"op": "move_track", "track": …, "to": 1}',
   undo: "use the cut_undo tool (ocl undo)",

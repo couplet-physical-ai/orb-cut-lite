@@ -117,6 +117,7 @@ export const AudioLevelsOut = z
     lufs: z.number().nullable().describe("integrated loudness, LUFS (EBU R128; null: silent)"),
     peak_db: z.number().nullable().describe("sample peak, dBFS"),
     mean_db: z.number().nullable().describe("mean volume, dB"),
+    true_peak_db: z.number().nullable().optional().describe("true peak, dBTP (ebur128 peak=true; absent on files measured before 0.4.1)"),
   })
   .nullable();
 

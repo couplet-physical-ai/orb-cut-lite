@@ -374,7 +374,7 @@ describe.skipIf(!DB)("renders + frames (Postgres, S3-like store)", () => {
     const done1 = await waitRender(act1.body.id, (r) => r.status === "ready" || r.status === "failed");
     expect(done1.status, done1.error ?? "").toBe("ready");
     expect(done1.duration_frames).toBe(30);
-    expect(Object.keys(done1.audio_levels ?? {}).sort()).toEqual(["lufs", "mean_db", "peak_db"]);
+    expect(Object.keys(done1.audio_levels ?? {}).sort()).toEqual(["lufs", "mean_db", "peak_db", "true_peak_db"]);
   }, 180_000);
 
   it("validates: empty timeline 422, unknown chapter 400, bad range 400, media not ready 409", async () => {

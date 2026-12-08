@@ -538,7 +538,8 @@ function indexFlags(flags: { name: string; short?: string; aliases?: string[]; v
   for (const f of flags) {
     long.set(f.name, { value: f.value, spec: f.spec });
     for (const a of f.aliases ?? []) long.set(a, { value: f.value, spec: f.spec });
-    if (!f.value) long.set(`no-${f.name}`, { value: false, spec: f.spec });
+    // --no-x: a switch's off, and a nullable field's null (cli/argv.ts: its name or an alias)
+    if (!f.value || f.spec?.nullable) for (const n of [f.name, ...(f.aliases ?? [])]) long.set(`no-${n}`, { value: false, spec: f.spec });
     if (f.short) short.set(f.short, f.name);
   }
   return { long, short };

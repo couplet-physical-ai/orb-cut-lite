@@ -20,11 +20,15 @@
  * - cut-lite: `transform` (optional) is an object or null; its `x`/`y` (where the layer's centre
  *   sits, a fraction of the frame) numbers 0..1 and `scale` a number 0.05..4, each optional
  *   (defaults 0.5, 0.5, 1); other keys in it are allowed (renderer/cutrender/doc.py: the same rule).
+ * - cut-lite: `loudness` (optional) is an object or null; its `lufs` a number -30..-8 (required)
+ *   and `true_peak_db` a number -9..0 (optional, default -1); other keys in it are allowed
+ *   (renderer/cutrender/doc.py: the same rule).
  * - The cloud caps the doc at 4 MB.
  *
  * Unknown keys are never an error (forward compatible). Studio must never be stricter than the
  * cloud: a doc the cloud accepts (made by `orb cut`, or another client) has to stay editable.
  */
+import { LOUDNESS_LUFS_MAX, LOUDNESS_LUFS_MIN, TRUE_PEAK_MAX, TRUE_PEAK_MIN } from "./loudness";
 import { TRANSFORM_SCALE_MAX, TRANSFORM_SCALE_MIN } from "./transform";
 import { clipDuration, clipEnd, SCHEMA, SPEED_MAX, SPEED_MIN, type Clip, type CutDoc } from "./types";
 
@@ -96,6 +100,15 @@ export function validateDoc(doc: unknown, opts: { checkSize?: boolean } = {}): V
   };
   text(d, "background", "", 100, "The doc");
   ext(d, "", "The doc");
+  if (given(d.loudness)) {
+    const l = d.loudness;
+    if (!isObj(l)) err("loudness", "loudness must be an object ({lufs, true_peak_db}) or null.");
+    else {
+      if (!isNum(l.lufs) || l.lufs < LOUDNESS_LUFS_MIN || l.lufs > LOUDNESS_LUFS_MAX) err("loudness.lufs", `loudness.lufs must be a number from ${LOUDNESS_LUFS_MIN} to ${LOUDNESS_LUFS_MAX} (LUFS).`);
+      if (given(l.true_peak_db) && (!isNum(l.true_peak_db) || l.true_peak_db < TRUE_PEAK_MIN || l.true_peak_db > TRUE_PEAK_MAX))
+        err("loudness.true_peak_db", `loudness.true_peak_db must be a number from ${TRUE_PEAK_MIN} to ${TRUE_PEAK_MAX} (dBTP).`);
+    }
+  }
   const lists = {} as Record<(typeof LISTS)[number], unknown[]>;
   for (const k of LISTS) {
     if (given(d[k]) && !Array.isArray(d[k])) err(k, `${k} must be a list.`);

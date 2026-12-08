@@ -30,10 +30,43 @@ export function volumeForTarget(targetLufs: number, mediaLufs: number): { volume
 }
 
 /** levels as words: "-23.1 LUFS, peak -3.2 dBFS, mean -26.0 dB"; "silent" when nothing is measurable; null when unknown */
-export function levelsLabel(l: { lufs: number | null; peak_db: number | null; mean_db: number | null } | null | undefined): string | null {
+export function levelsLabel(l: { lufs: number | null; peak_db: number | null; mean_db: number | null; true_peak_db?: number | null } | null | undefined): string | null {
   if (!l) return null;
   const n = (v: number) => v.toFixed(1);
   if (l.lufs === null && (l.peak_db === null || l.peak_db <= -90)) return "silent";
-  const parts = [l.lufs !== null ? `${n(l.lufs)} LUFS` : "below -70 LUFS", ...(l.peak_db !== null ? [`peak ${n(l.peak_db)} dBFS`] : []), ...(l.mean_db !== null ? [`mean ${n(l.mean_db)} dB`] : [])];
+  const parts = [
+    l.lufs !== null ? `${n(l.lufs)} LUFS` : "below -70 LUFS",
+    ...(typeof l.true_peak_db === "number" ? [`true peak ${n(l.true_peak_db)} dBTP`] : []),
+    ...(l.peak_db !== null ? [`peak ${n(l.peak_db)} dBFS`] : []),
+    ...(l.mean_db !== null ? [`mean ${n(l.mean_db)} dB`] : []),
+  ];
   return parts.join(", ");
+}
+
+// ---------------------------------------------------------------- master-bus loudness (cut-lite, 0.4.1)
+
+/** the sequence's integrated loudness target, LUFS (`doc.loudness.lufs`) */
+export const LOUDNESS_LUFS_MIN = -30;
+export const LOUDNESS_LUFS_MAX = -8;
+/** the true-peak ceiling, dBTP (`doc.loudness.true_peak_db`) */
+export const TRUE_PEAK_MIN = -9;
+export const TRUE_PEAK_MAX = 0;
+export const TRUE_PEAK_DEFAULT = -1;
+
+/** the doc's loudness target with the default ceiling filled in; null when it is off (absent, null, or not a target) */
+export function sequenceLoudness(doc: { loudness?: unknown }): { lufs: number; true_peak_db: number } | null {
+  const l = doc.loudness;
+  if (!l || typeof l !== "object" || Array.isArray(l)) return null;
+  const o = l as Record<string, unknown>;
+  if (typeof o.lufs !== "number" || !Number.isFinite(o.lufs)) return null;
+  const tp = typeof o.true_peak_db === "number" && Number.isFinite(o.true_peak_db) ? o.true_peak_db : TRUE_PEAK_DEFAULT;
+  return { lufs: o.lufs, true_peak_db: tp };
+}
+
+/** "-14 LUFS, true peak ≤ -1 dBTP" (null: off) */
+export function loudnessLabel(doc: { loudness?: unknown }): string | null {
+  const l = sequenceLoudness(doc);
+  if (!l) return null;
+  const n = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+  return `${n(l.lufs)} LUFS, true peak ≤ ${n(l.true_peak_db)} dBTP`;
 }

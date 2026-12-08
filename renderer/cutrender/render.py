@@ -20,7 +20,9 @@ How (frame-accurate for any number of clips):
   starts inside a ramp begins the layer's chain where the ramp begins and trims the lead frames,
   so ramps are exact across segment cuts.
 * Audio is one graph per 32 clips (sample-accurate: atrim/adelay in samples, amix normalize=0) into
-  a float WAV, mixed again when there are more batches; the encoder muxes it as AAC.
+  a float WAV, mixed again when there are more batches; the encoder muxes it as AAC. cut-lite (0.4.1): with a
+  master loudness target (doc.loudness) the mix of the exported range is mastered first (master.py: gain, and a
+  true-peak limiter when the gain alone would peak over the ceiling); without one nothing changes.
 * cut-lite: memory. The processes of a render (this python, the encoder, the segments) fit a budget
   (ORB_RENDER_MEMORY_MB, default 900 MB): see memory_plan. On ffmpeg 7.x a segment reads its videos
   with `movie` sources in its graph, not -i inputs (the same frames): see _movie_chain.
@@ -51,6 +53,7 @@ from pathlib import Path
 
 from . import doc as cutdoc
 from .errors import Cancelled, OrbError
+from .master import aac_command, master_mix
 from .probe import ffmpeg_exe, ffmpeg_major, ffprobe_exe, has_filter, probe, script_args
 from .titles import font_file, render_title
 
@@ -1374,6 +1377,20 @@ def _run_progress(cmd, seconds, on_progress, cancel, tmp, what):
         err.close()
 
 
+class _AnyEvent:
+    """Set when it is set or `other` (an Event, or None) is: a stop flag for work beside the render."""
+
+    def __init__(self, other):
+        self.other = other
+        self.own = threading.Event()
+
+    def set(self):
+        self.own.set()
+
+    def is_set(self):
+        return self.own.is_set() or (self.other is not None and self.other.is_set())
+
+
 def render_audio(sounds, r0, r1, fps, out, tmp, on_progress=None, cancel=None):
     """Mix every sound over [r0, r1) into a float WAV of exactly round((r1 - r0) * 48000 / fps) samples."""
     total = _sample(r1, r0, fps)
@@ -1539,21 +1556,38 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
     live, scratch = [], []  # cut-lite: the chunk encoders alive (_ChunkEncoder), files to remove at the end
     pending = {}  # work item index -> its running _Seg (None: a gap), started but not streamed yet
     aac = aac_err = None  # cut-lite: the mix's AAC encode, running beside the picture
+    mastering = None  # cut-lite (0.4.1): what master_mix did (doc.loudness)
+    master_thread = None  # cut-lite (0.4.1): master_mix, running beside the picture
+    master_box = {"result": None, "error": None, "warnings": []}
+    master_stop = _AnyEvent(cancel)  # stops it with the render (cancelled, or failed elsewhere)
     try:
         ctx = _Ctx(d, W, H, tmp, cancel)
         fps = ctx.fps_f
         wav = tmp / "audio.wav"
         t_prep = time.monotonic()
-        render_audio(sounds, r0, r1, fps, wav, tmp,
-                     on_progress=lambda f: report("audio", f, "mixing the audio"), cancel=cancel)
+        n_samples = render_audio(sounds, r0, r1, fps, wav, tmp,
+                                 on_progress=lambda f: report("audio", f, "mixing the audio"), cancel=cancel)
         t_audio = time.monotonic()
-        # cut-lite: the mix's AAC encode runs while the picture renders, so joining is a stream copy of both
-        # (the same samples, priming and timing as encoding in the mux: checked on ffmpeg 5.1 to 9.1)
         m4a = tmp / "audio.m4a"
-        aac_err = tempfile.TemporaryFile(dir=tmp)  # noqa: SIM115 - closed below
-        aac = subprocess.Popen([ff, "-v", "error", "-nostdin", "-y", "-i", str(wav), "-c:a", "aac", "-b:a",
-                                cfg["audio_bitrate"], "-ar", str(SR), "-ac", "2", "-f", "mp4", str(m4a)],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=aac_err)
+        loud = cutdoc.loudness_of(d)  # cut-lite (0.4.1): the master loudness target, None = off
+        if loud:
+            # cut-lite (0.4.1): master the mix of the exported range and encode it (master.py), beside the picture
+            def _master():
+                try:
+                    master_box["result"] = master_mix(wav, m4a, n_samples, loud[0], loud[1], cfg["audio_bitrate"],
+                                                      tmp=tmp, cancel=master_stop,
+                                                      warn=master_box["warnings"].append)
+                except BaseException as e:  # noqa: BLE001 - re-raised on the render's thread
+                    master_box["error"] = e
+
+            master_thread = threading.Thread(target=_master, name="orb-master", daemon=True)
+            master_thread.start()
+        else:
+            # cut-lite: the mix's AAC encode runs while the picture renders, so joining is a stream copy of both
+            # (the same samples, priming and timing as encoding in the mux: checked on ffmpeg 5.1 to 9.1)
+            aac_err = tempfile.TemporaryFile(dir=tmp)  # noqa: SIM115 - closed below
+            aac = subprocess.Popen(aac_command(wav, m4a, cfg["audio_bitrate"]),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=aac_err)
         meta = ffmetadata(man, title=name)
         meta_args = []
         if meta:
@@ -1816,15 +1850,27 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                 ch.path, ch.avcc = src.path, src.avcc
         report("video", 1.0, progress_msg())
         t_video = time.monotonic()
-        while aac.poll() is None:
+        while master_thread is not None and master_thread.is_alive():
+            if cancel.is_set():
+                raise Cancelled("render cancelled")
+            master_thread.join(0.05)
+        if master_thread is not None:
+            if master_box["error"] is not None:
+                raise master_box["error"]
+            mastering = master_box["result"]
+            for w in master_box["warnings"]:
+                if warn:
+                    warn(w)
+        while aac is not None and aac.poll() is None:
             if cancel.is_set():
                 raise Cancelled("render cancelled")
             time.sleep(0.02)
-        if aac.returncode != 0:
+        if aac is not None and aac.returncode != 0:
             aac_err.seek(0)
             raise OrbError(f"encoding the audio: ffmpeg failed: "
                            f"{aac_err.read()[-600:].decode('utf-8', 'replace').strip() or aac.returncode}")
-        aac_err.close()
+        if aac_err is not None:
+            aac_err.close()
         lst = tmp / "chunks.ffconcat"
         lst.write_text(concat_list(chunks, r0, ctx.fps), encoding="utf-8")
         mux = [ff, "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(m4a),
@@ -1843,6 +1889,9 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
                    "video": round(t_video - t_audio, 3), "finish": round(t_end - t_video, 3)}
         report("finish", 1.0, f"wrote {out}")
     except BaseException:
+        if master_thread is not None and master_thread.is_alive():
+            master_stop.set()
+            master_thread.join(10)
         if aac is not None and aac.poll() is None:
             aac.kill()
             aac.wait()
@@ -1865,4 +1914,4 @@ def render(doc, media, out_dir, *, name=None, title=None, preset="preview", chap
             "height": H, "fps": d["fps"], "seconds": round(time.monotonic() - t_start, 3), "preset": preset,
             "range": [r0, r1], "layers": len(layers), "sounds": len(sounds), "segments": len(segs), "memory": mem,
             "rendered_frames": rendered, "reused_frames": r1 - r0 - rendered, "chunks": len(chunks),
-            "chunks_reused": sum(1 for ch in chunks if ch.reused), "timings": timings}
+            "chunks_reused": sum(1 for ch in chunks if ch.reused), "timings": timings, "mastering": mastering}

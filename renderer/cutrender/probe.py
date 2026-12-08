@@ -192,6 +192,8 @@ _LEVEL_RE = {
     "lufs": re.compile(r"Integrated loudness:\s*\n\s*I:\s*(-?[\d.]+|-inf|nan)\s*LUFS"),
     "peak_db": re.compile(r"max_volume:\s*(-?[\d.]+|-inf|nan)\s*dB"),
     "mean_db": re.compile(r"mean_volume:\s*(-?[\d.]+|-inf|nan)\s*dB"),
+    # cut-lite (0.4.1): ebur128 peak=true: the true peak (4x oversampled), dBTP
+    "true_peak_db": re.compile(r"True peak:\s*\n\s*Peak:\s*(-?[\d.]+|-inf|nan)\s*dBFS"),
 }
 LUFS_GATE = -70.0
 
@@ -212,12 +214,13 @@ def _level(text, key):
 
 
 def audio_levels(path, *, timeout=600):
-    """{lufs, peak_db, mean_db} of a file's first audio stream (each a number with one decimal, or None when
-    it can't be measured: silence has no loudness). None when the file has no audio stream."""
+    """{lufs, peak_db, mean_db, true_peak_db} of a file's first audio stream (each a number with one decimal, or
+    None when it can't be measured: silence has no loudness). None when the file has no audio stream."""
     path = Path(path)
     # framelog=verbose: the per-frame lines go to the verbose level (hidden at -v info), the summary stays at
-    # info. ("quiet" only exists in newer ffmpeg: 5.1, the server's Debian ffmpeg, refuses it.)
-    graph = "ebur128=framelog=verbose:peak=none,volumedetect"
+    # info. ("quiet" only exists in newer ffmpeg: 5.1, the server's Debian ffmpeg, refuses it.) peak=true (cut-lite,
+    # 0.4.1): the true peak too (a 4x oversampled peak meter: about 300x real time).
+    graph = "ebur128=framelog=verbose:peak=true,volumedetect"
     cmd = [ffmpeg_exe(), "-hide_banner", "-nostats", "-nostdin", "-v", "info", "-i", str(path), "-map", "0:a:0",
            "-vn", "-sn", "-dn", "-af", graph, "-f", "null", "-"]
     try:
@@ -232,7 +235,7 @@ def audio_levels(path, *, timeout=600):
             return None
         tail = text.strip().splitlines()[-3:]
         raise OrbError(f"measuring the loudness of {path.name} failed: {' / '.join(tail) or r.returncode}")
-    return {k: _level(text, k) for k in ("lufs", "peak_db", "mean_db")}
+    return {k: _level(text, k) for k in ("lufs", "peak_db", "mean_db", "true_peak_db")}
 
 
 # cut-lite: audio posters draw the waveform in the bin's teal (web MediaThumb: rgba(126,224,195));

@@ -64,12 +64,18 @@ export const LIST_VIEWS: Record<string, Columns> = {
   },
 };
 
-/** measured loudness: "-23.1 LUFS / -3.2 dBFS peak", or "-" */
+/** measured loudness: "-23.1 LUFS, true peak -1.2 dBTP, peak -3.2 dB", or "-" */
 export function loudness(v: unknown): string {
-  const a = v as { lufs?: number | null; peak_db?: number | null } | null | undefined;
+  const a = v as { lufs?: number | null; peak_db?: number | null; true_peak_db?: number | null } | null | undefined;
   if (!a || (typeof a.lufs !== "number" && typeof a.peak_db !== "number")) return "-";
   const n = (x: number) => x.toFixed(1);
-  return [typeof a.lufs === "number" ? `${n(a.lufs)} LUFS` : null, typeof a.peak_db === "number" ? `peak ${n(a.peak_db)} dB` : null].filter(Boolean).join(", ");
+  return [
+    typeof a.lufs === "number" ? `${n(a.lufs)} LUFS` : null,
+    typeof a.true_peak_db === "number" ? `true peak ${n(a.true_peak_db)} dBTP` : null,
+    typeof a.peak_db === "number" ? `peak ${n(a.peak_db)} dB` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
 }
 
 /** a render's whole progress (its steps together), "-" once it stopped short */

@@ -61,6 +61,11 @@ export const cut_get = capability({
     width: z.number().int().describe("frame width, px"),
     height: z.number().int().describe("frame height, px"),
     background: z.string().describe("what shows where no clip covers the frame (#RRGGBB)"),
+    loudness: z
+      .object({ lufs: z.number().describe("integrated loudness target, LUFS"), true_peak_db: z.number().describe("true-peak ceiling, dBTP") })
+      .nullable()
+      .optional()
+      .describe("the master loudness target every export masters its mix to (set_sequence loudness_lufs / true_peak_db); null: off, the mix is exported as it is"),
     duration_frames: z.number().int().describe("the cut's length: the end of its last clip, frames"),
     duration_tc: z.string().describe('the same as "M:SS;FF"'),
     tracks: z.array(TrackOut).describe("bottom of the picture stack first (index 1)"),

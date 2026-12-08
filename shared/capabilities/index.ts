@@ -35,8 +35,9 @@ export { STORYBOARD_LIMITS } from "./look";
 // `change`, `media_frame` times as --at in the CLI, per-tool `errors`. 3: phase 3 (transform,
 // gain, modes, change reports). 4: v0.2.0 polish: cut_edit `plan_id` (in + out), remove_transition
 // `mode`, scenes_from_clips `boundary`, clips[].transition_in.made. 5: people's agents in the cut:
-// cut_presence / cut_get people[].via, client, doing, this_key.
-export const REGISTRY_VERSION = 5;
+// cut_presence / cut_get people[].via, client, doing, this_key. 6: v0.4.1 master loudness:
+// set_sequence `loudness_lufs` / `true_peak_db`, cut_get `loudness`, audio_levels `true_peak_db`.
+export const REGISTRY_VERSION = 6;
 
 /** every capability, in documentation order */
 export const CAPABILITIES = [

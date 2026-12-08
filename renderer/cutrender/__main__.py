@@ -401,7 +401,8 @@ def cmd_render(a):
                 "preset": res["preset"], "range": res["range"], "chapters": len(res["manifest"]["chapters"]),
                 "scenes": len(res["manifest"]["scenes"]), "audio_levels": res.get("audio_levels"),
                 "rendered_frames": res["rendered_frames"], "reused_frames": res["reused_frames"],
-                "chunks": res["chunks"], "chunks_reused": res["chunks_reused"], "timings": res.get("timings")}
+                "chunks": res["chunks"], "chunks_reused": res["chunks_reused"], "timings": res.get("timings"),
+                "mastering": res.get("mastering")}
 
     out.parent.mkdir(parents=True, exist_ok=True)
     return finish(*run_job(job, [lambda: shutil.rmtree(staging, ignore_errors=True)]), done=done)

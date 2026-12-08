@@ -152,7 +152,21 @@ export interface CutDoc {
   scenes: Scene[];
   chapters: Chapter[];
   markers: Marker[];
+  /** the master-bus loudness target (cut-lite; absent/null = off: the mix is exported as it is) */
+  loudness?: SequenceLoudness | null;
   ext?: Record<string, unknown>;
+}
+
+/**
+ * Master-bus loudness (cut-lite): an export masters its whole mix (after every clip is mixed) to
+ * `lufs` integrated loudness (EBU R128) with its true peak at or below `true_peak_db` (dBTP,
+ * default -1), measured on the encoded file. Bounds: shared/model/loudness.ts (LOUDNESS_*);
+ * the renderer: renderer/cutrender/master.py.
+ */
+export interface SequenceLoudness {
+  lufs: number;
+  true_peak_db?: number;
+  [key: string]: unknown;
 }
 
 /** the entity collections of a doc, addressable by the op log */
@@ -198,12 +212,14 @@ export interface CutMedia {
 /**
  * Measured loudness (cut-lite): `lufs` integrated loudness (EBU R128, LUFS), `peak_db` sample
  * peak in dBFS, `mean_db` mean volume in dB (ffmpeg volumedetect). null = could not be measured
- * (silence gives lufs null / -inf).
+ * (silence gives lufs null / -inf). `true_peak_db` (0.4.1+) the true peak in dBTP.
  */
 export interface AudioLevels {
   lufs: number | null;
   peak_db: number | null;
   mean_db: number | null;
+  /** true peak in dBTP (ebur128 peak=true); absent on levels measured before 0.4.1 */
+  true_peak_db?: number | null;
 }
 
 export interface ManifestScene {

@@ -214,7 +214,15 @@ activity feed. The ops are in [Edit ops](reference/ops.md); the common ones are 
 - **Loudness**: media with sound carry `audio_levels` (integrated `lufs`, `peak_db`,
   `mean_db`). `add_clip` / `set_clip` take `target_lufs` (the server sets the volume that
   reaches it) or `gain_db` instead of a linear `volume` (0..16). Renders report their mix's
-  `audio_levels` too.
+  `audio_levels` too (with `true_peak_db`, dBTP).
+- **Master loudness** (the whole mix, for delivery): `set_sequence` with `loudness_lufs`
+  (-30..-8; -14 for streaming and social, -16 podcasts, -23 broadcast) and `true_peak_db` (the
+  ceiling, -9..0, default -1); `loudness_lufs: null` turns it off. Every export then masters the
+  mix of what it exports (the whole cut, a range or a chapter) to that integrated loudness, with
+  a true-peak limiter only when gain alone would peak over the ceiling, and checks it on the
+  encoded file: the render's `audio_levels` shows what the MP4 measures. Off by default: the mix
+  is exported as it is. `ocl edit set-sequence --loudness -14 --true-peak -1`
+  (`--no-loudness` turns it off); `ocl show` says the target.
 - **Import**: `media_import` with `url` (a public https URL; the server fetches it) or with
   `data` (base64, up to 6 MiB, with a `name`): logos, stills, short sounds you made.
 - **Download**: `media_download` and `render_download` answer a signed GET URL that works for
@@ -588,6 +596,28 @@ music's measured loudness (`media_get` shows `audio_levels`), and a fade closes 
 
 ```sh
 ocl edit add-clip music.wav --track A1 --at 0 --end end --target-lufs -16
+```
+
+### Deliver at -14 LUFS, true peak -1 dBTP
+
+`target_lufs` levels one clip; the finished mix (music, voice and effects together) is set on the
+sequence. Every export then masters its mix to the target: gain, plus a true-peak limiter when
+the gain alone would peak over the ceiling. The render's `audio_levels` are measured on the MP4.
+
+```json
+{
+  "name": "cut_edit",
+  "arguments": {
+    "cut": "Launch teaser",
+    "ops": [{"op": "set_sequence", "loudness_lufs": -14, "true_peak_db": -1}]
+  }
+}
+```
+
+```sh
+ocl edit set-sequence --loudness -14 --true-peak -1
+ocl export --preset final        # audio_levels: about -14.0 LUFS, true peak <= -1 dBTP
+ocl edit set-sequence --no-loudness   # back to the mix as it is
 ```
 
 If you later trim the picture with `sync_lock`, the answer says when the music now runs past
