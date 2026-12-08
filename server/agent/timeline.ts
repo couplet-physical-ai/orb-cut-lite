@@ -4,6 +4,7 @@
  * reader can address clips, and only non-default clip properties are listed (short is better
  * for a model). Pure.
  */
+import { loudnessLabel } from "../../shared/model/loudness";
 import { chapterRange, sequenceDuration, trackClips } from "../../shared/model/doc";
 import { CLIP_DEFAULTS, clipEnd, type Clip, type CutDoc, type CutMedia, type TitleGenerator } from "../../shared/model/types";
 import { layerSize, presetOf } from "../../shared/model/transform";
@@ -95,7 +96,8 @@ export function timelineText(doc: CutDoc, opts: TimelineTextOptions = {}): strin
   const fps = doc.fps;
   const dur = sequenceDuration(doc);
   const L: string[] = [];
-  L.push(`Cut${opts.name ? ` “${opts.name}”` : ""}: ${doc.width}×${doc.height}, ${fps} fps, duration ${range(0, dur, fps)}, background ${doc.background}.`);
+  const loud = loudnessLabel(doc);
+  L.push(`Cut${opts.name ? ` “${opts.name}”` : ""}: ${doc.width}×${doc.height}, ${fps} fps, duration ${range(0, dur, fps)}, background ${doc.background}${loud ? `, master loudness ${loud}` : ""}.`);
   const counts = [plural(doc.clips.length, "clip"), plural(doc.scenes.length, "scene"), plural(doc.chapters.length, "chapter"), plural(doc.markers.length, "marker")];
   L.push(`${counts.join(", ")}. Times are integer frames at ${fps} fps, labelled M:SS;FF ("0:02;15" = 2 s 15 f; the time grammar reads them back); ranges are [start, end) (end exclusive). Tracks are listed top layer first.`);
   const from = opts.from ?? 0;

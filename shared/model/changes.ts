@@ -393,7 +393,7 @@ export function changeSummary(changes: readonly Change[]): string {
 // ---------------------------------------------------------------- fields the model doesn't know
 
 const KNOWN: Record<"doc" | "tracks" | "clips" | "scenes" | "chapters" | "markers", ReadonlySet<string>> = {
-  doc: new Set(["schema", "fps", "width", "height", "sample_rate", "background", "tracks", "clips", "scenes", "chapters", "markers", "ext"]),
+  doc: new Set(["schema", "fps", "width", "height", "sample_rate", "background", "loudness", "tracks", "clips", "scenes", "chapters", "markers", "ext"]),
   tracks: new Set(["id", "kind", "name", "muted", "locked", "hidden", "ext"]),
   clips: new Set(["id", "track", "media", "start", "in", "out", "speed", "volume", "opacity", "fit", "transition_in", "fade_in", "fade_out", "generator", "transform", "name", "color", "ext"]),
   scenes: new Set(["id", "name", "start", "end", "color", "notes"]),

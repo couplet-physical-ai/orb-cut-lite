@@ -1,4 +1,5 @@
 /** cut_list, cut_get, cut_create, cut_update, cut_delete */
+import { loudnessLabel, sequenceLoudness } from "../../../shared/model/loudness";
 import * as cuts from "../../../shared/capabilities/cuts";
 import { CapabilityError } from "../../../shared/capabilities/errors";
 import { resolveTrack } from "../../../shared/capabilities/resolve";
@@ -74,6 +75,7 @@ export const CUT_HANDLERS = [
       width: doc.width,
       height: doc.height,
       background: doc.background,
+      loudness: sequenceLoudness(doc),
       duration_frames: dur,
       duration_tc: tcOf(doc, dur),
       tracks: doc.tracks.map((t, i) => trackOut(doc, t, i)),
@@ -87,7 +89,7 @@ export const CUT_HANDLERS = [
     };
     const text = summaryOnly ? undefined : timelineText(doc, { name: cut.name, media: m.media, presence, from, to, maxClips: max, ...(trackIds ? { tracks: trackIds } : {}) });
     const n = (k: number, w: string) => `${k} ${w}${k === 1 ? "" : "s"}`;
-    const message = `“${cut.name}”: ${doc.width}×${doc.height} at ${doc.fps} fps, ${durLabel(dur, doc.fps)} (${tcOf(doc, dur)}), ${n(doc.clips.length, "clip")} on ${n(doc.tracks.length, "track")}, ${n(doc.scenes.length, "scene")}, ${n(doc.chapters.length, "chapter")}, ${n(doc.markers.length, "marker")}; you are ${cut.role === "owner" ? "the owner" : `an ${cut.role}`.replace("an viewer", "a viewer")}.`;
+    const message = `“${cut.name}”: ${doc.width}×${doc.height} at ${doc.fps} fps, ${durLabel(dur, doc.fps)} (${tcOf(doc, dur)}), ${n(doc.clips.length, "clip")} on ${n(doc.tracks.length, "track")}, ${n(doc.scenes.length, "scene")}, ${n(doc.chapters.length, "chapter")}, ${n(doc.markers.length, "marker")}${loudnessLabel(doc) ? `, master loudness ${loudnessLabel(doc)}` : ""}; you are ${cut.role === "owner" ? "the owner" : `an ${cut.role}`.replace("an viewer", "a viewer")}.`;
     return { data, message, ...(text ? { text } : {}) };
   }),
 

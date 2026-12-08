@@ -272,7 +272,7 @@ describe("3. the render JSON fields in the render commands' help", () => {
   it("outputFields reads them from the registry, nested objects included", () => {
     const fields = outputFields(capabilityByName("render_get")!, "render");
     expect(fields.map((f) => f.name)).toEqual(keys);
-    expect(fields.find((f) => f.name === "audio_levels")).toMatchObject({ keys: ["lufs", "peak_db", "mean_db"], list: false });
+    expect(fields.find((f) => f.name === "audio_levels")).toMatchObject({ keys: ["lufs", "peak_db", "mean_db", "true_peak_db"], list: false });
     expect(fields.find((f) => f.name === "duration_frames")!.help).toContain("length");
     expect(outputFields(capabilityByName("render_list")!, "renders").map((f) => f.name)).toEqual(keys);
     expect(outputFields(capabilityByName("render_download")!).map((f) => f.name)).toEqual(["download", "name", "size", "watch_url"]);
@@ -283,7 +283,7 @@ describe("3. the render JSON fields in the render commands' help", () => {
       const out = (await sb.run([...cmd, "--help"])).stdout;
       const tail = out.slice(out.indexOf("--json prints"));
       for (const k of keys) expect(tail, `${cmd.join(" ")}: ${k}`).toMatch(new RegExp(`\\n {2}${k}\\b`));
-      expect(tail).toMatch(/\n {2}audio_levels \{lufs, peak_db, mean_db\} +the mix's measured loudness/);
+      expect(tail).toMatch(/\n {2}audio_levels \{lufs, peak_db, mean_db, true_peak_db\} +the mix's measured loudness/);
       expect(tail).toMatch(/\n {2}duration_frames +the export's length in frames/);
     }
     const ex = (await sb.run(["export", "--help"])).stdout;
@@ -295,12 +295,12 @@ describe("3. the render JSON fields in the render commands' help", () => {
     const dl = (await sb.run(["render", "download", "--help"])).stdout;
     expect(dl).toMatch(/\n {2}watch_url +the watch page/);
     expect(dl).toMatch(/\n {2}file +where it was saved/);
-    expect(dl).toContain("audio_levels {lufs, peak_db, mean_db}");
+    expect(dl).toContain("audio_levels {lufs, peak_db, mean_db, true_peak_db}");
     expect(dl).toContain("ocl render show RENDER --json");
     for (const cmd of [["render", "ls"], ["render", "cancel"]]) {
       const out = (await sb.run([...cmd, "--help"])).stdout;
       for (const k of keys) expect(out, `${cmd.join(" ")}: ${k}`).toContain(k);
-      expect(out).toContain("audio_levels {lufs, peak_db, mean_db}");
+      expect(out).toContain("audio_levels {lufs, peak_db, mean_db, true_peak_db}");
     }
   });
 });

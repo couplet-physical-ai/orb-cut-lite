@@ -80,7 +80,7 @@ export function timelineTypes(ydoc: Y.Doc): Y.AbstractType<unknown>[] {
 const COLLECTION_SET = new Set<string>(COLLECTIONS);
 
 /** schema order of the known fields; unknown keys follow, sorted */
-const TOP_ORDER = ["schema", "fps", "width", "height", "sample_rate", "background", "tracks", "clips", "scenes", "chapters", "markers", "ext"];
+const TOP_ORDER = ["schema", "fps", "width", "height", "sample_rate", "background", "loudness", "tracks", "clips", "scenes", "chapters", "markers", "ext"];
 const FIELD_ORDER: Record<Collection, string[]> = {
   tracks: ["id", "kind", "name", "muted", "locked", "hidden", "ext"],
   clips: ["id", "track", "media", "start", "in", "out", "speed", "volume", "opacity", "fit", "transition_in", "fade_in", "fade_out", "generator", "name", "color", "ext"],

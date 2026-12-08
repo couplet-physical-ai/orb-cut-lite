@@ -156,7 +156,7 @@ first event of the first step has `done: 0`; the last Rendering event has `done 
 {"event":"done","path":"/abs/OUT.mp4","manifest":"/abs/OUT.cut.json","frames":85,"width":1920,"height":1080,
  "fps":30,"seconds":4.2,"preset":"final","range":[0,85],"chapters":2,"scenes":3,
  "rendered_frames":25,"reused_frames":60,"chunks":3,"chunks_reused":2,
- "timings":{"prepare":0.01,"audio":0.05,"video":1.9,"finish":0.3}}
+ "timings":{"prepare":0.01,"audio":0.05,"video":1.9,"finish":0.3},"mastering":null}
 ```
 
 `done`: `path` and `manifest` are absolute paths; `frames` the frame count; `width`/`height` the
@@ -167,6 +167,38 @@ output size; `fps` the document's fps (as in the doc: a number); `seconds` the w
 (reused: taken from `--chunk-cache`, or the same as an earlier chunk of this render); `chunks` /
 `chunks_reused` the picture's chunks; `timings` the seconds of each stage. Progress counts reused
 frames as done from the start (`done` never goes back).
+
+`mastering` (cut-lite, 0.4.1) is `null` unless the document has a master loudness target
+(`loudness`, below); then it says what mastering did: `{target_lufs, ceiling_db, input_lufs,
+input_true_peak_db, mode, gain_db, limit_db, master_lufs, master_true_peak_db, passes, encoder,
+margin_db, encodes, lufs, true_peak_db}` (`mode` `gain`, `limit` or `none` for a silent mix; `lufs`
+/ `true_peak_db` measured on the encoded AAC, the same numbers `audio_levels` reports).
+
+#### Master loudness (cut-lite, 0.4.1)
+
+A document may carry `"loudness": {"lufs": -14, "true_peak_db": -1}` (`lufs` -30..-8, required;
+`true_peak_db` -9..0, default -1; `null` or absent: off). Then the exported range's mix (after
+every clip is mixed, `amix normalize=0`) is mastered before it is encoded
+(`cutrender/master.py`):
+
+1. Measure it: `ebur128=peak=true` (integrated loudness and the 4x oversampled true peak).
+2. The gain that reaches `lufs`. If the true peak plus that gain stays under the internal ceiling
+   (`true_peak_db` - 0.5 dB, room for the AAC encoder), the gain is the whole master: one `volume`.
+3. Otherwise gain, then a look-ahead limiter at 192 kHz (`alimiter` attack 5 ms, release 60 ms,
+   auto-release; its delay compensated to the sample), back to 48 kHz; the gain is raised and the
+   limit lowered from the measured result until the master is within 0.1 LU with its true peak
+   under the internal ceiling (at most 8 passes).
+4. Encode to AAC and measure the encoded file. ffmpeg's AAC encoder writes isolated true-peak
+   spikes on dense, limited material, and which settings avoid them depends on the ffmpeg
+   version, so it tries the plain encode, then TNS + M/S off, then the `fast` coder (and both),
+   keeping the first one under the ceiling; when all overshoot, or the loudness ends up more than
+   0.2 LU off, it masters again with a lower internal ceiling / an adjusted aim (at most 3 rounds).
+
+The mastering runs beside the picture (it only needs the mix). Without a target nothing changes:
+the same graph and the same AAC command as before 0.4.1. The chunk cache holds only picture, so a
+changed target re-masters the audio and reuses every chunk. Targets louder than about -10 LUFS on
+dense material lean hard on the limiter and may land a few tenths low; a warning says so when an
+export misses by more than 0.5 LU.
 
 The manifest (`orb-cut-render/1`), positions in output frames:
 
@@ -448,10 +480,10 @@ One line, a plain object (no `event` key):
 python3 -m cutrender levels FILE
 ```
 
-One line, a plain object: `{"audio_levels": {"lufs": -23.1, "peak_db": -4.2, "mean_db": -27.9}, "has_audio": true}`.
+One line, a plain object: `{"audio_levels": {"lufs": -23.1, "peak_db": -4.2, "mean_db": -27.9, "true_peak_db": -3.9}, "has_audio": true}`.
 `lufs` is the integrated loudness (ffmpeg `ebur128`; `null` below the -70 LUFS gate, i.e. silence),
-`peak_db` the sample peak in dBFS and `mean_db` the mean volume in dB (`volumedetect`), each with
-one decimal. A file without audio (or an image) answers `{"audio_levels": null, "has_audio": false}`.
+`peak_db` the sample peak in dBFS and `mean_db` the mean volume in dB (`volumedetect`),
+`true_peak_db` (0.4.1) the true peak in dBTP (`ebur128` `peak=true`), each with one decimal. A file without audio (or an image) answers `{"audio_levels": null, "has_audio": false}`.
 The server stores it per media (`audio_levels`, used by `target_lufs`). Works on ffmpeg 5.1+.
 
 ### `labels` (cut-lite)

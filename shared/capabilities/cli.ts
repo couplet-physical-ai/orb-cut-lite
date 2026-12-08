@@ -506,7 +506,7 @@ export const OP_CLI_EXAMPLES: Record<string, string[]> = {
   "add-marker": ['ocl edit add-marker 12s --name Beat'],
   "set-marker": ["ocl edit set-marker Beat --at 12s", "ocl edit set-marker '#1' --no-color"],
   "delete-markers": ["ocl edit delete-markers Beat '#2'"],
-  "set-sequence": ["ocl edit set-sequence --width 1080 --height 1920", "ocl edit set-sequence --background '#101010'"],
+  "set-sequence": ["ocl edit set-sequence --width 1080 --height 1920", "ocl edit set-sequence --background '#101010'", "ocl edit set-sequence --loudness -14 --true-peak -1", "ocl edit set-sequence --no-loudness"],
   "ripple-delete": ["ocl edit ripple-delete c_ab12 V1@0:12"],
   lift: ["ocl edit lift c_ab12"],
   insert: ["ocl edit insert b-roll.mp4 --at 4s"],

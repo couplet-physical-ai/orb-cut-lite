@@ -24,6 +24,10 @@ SPEED_MIN, SPEED_MAX = 0.25, 4.0
 # cut-lite: clip.transform {x, y, scale} (shared/model/transform.ts): the layer's centre as a fraction of the
 # frame and a multiplier of its fitted size
 TRANSFORM_SCALE_MIN, TRANSFORM_SCALE_MAX = 0.05, 4.0
+# cut-lite (0.4.1): doc.loudness {lufs, true_peak_db} (shared/model/loudness.ts): the master-bus target an export
+# masters its mix to (master.py); absent or null = off
+LOUDNESS_LUFS_MIN, LOUDNESS_LUFS_MAX = -30.0, -8.0
+TRUE_PEAK_MIN, TRUE_PEAK_MAX, TRUE_PEAK_DEFAULT = -9.0, 0.0, -1.0
 MAX_FRAME = 2**31 - 1  # the cloud's integer columns and every client's int32 math
 _B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -251,6 +255,15 @@ def _problems(doc):
         c.err("doc.sample_rate", "must be an integer from 8000 to 384000")
     c.string(doc, "background", "doc", limit=100)
     c.ext(doc, "doc")
+    loud = doc.get("loudness")  # cut-lite: optional {lufs, true_peak_db} or null; other keys allowed
+    if loud is not None:
+        if not isinstance(loud, dict):
+            c.err("doc.loudness", "must be an object ({lufs, true_peak_db}) or null")
+        else:
+            if loud.get("lufs") is None:
+                c.err("doc.loudness.lufs", f"is required (a number from {LOUDNESS_LUFS_MIN:g} to {LOUDNESS_LUFS_MAX:g} LUFS)")
+            c.number(loud, "lufs", "doc.loudness", LOUDNESS_LUFS_MIN, LOUDNESS_LUFS_MAX)
+            c.number(loud, "true_peak_db", "doc.loudness", TRUE_PEAK_MIN, TRUE_PEAK_MAX)
     tracks = {}
     seen = set()
     for i, t in enumerate(c.lst(doc, "tracks", "doc")):
@@ -459,6 +472,16 @@ def normalized(doc):
         c.setdefault("generator", None)
         c.setdefault("media", None)
     return d
+
+
+def loudness_of(doc):
+    """cut-lite: the doc's master loudness target as (lufs, true_peak_db) with the default ceiling filled in, or None
+    when it is off (absent, null)."""
+    loud = doc.get("loudness")
+    if not isinstance(loud, dict) or not is_num(loud.get("lufs")):
+        return None
+    tp = loud.get("true_peak_db")
+    return float(loud["lufs"]), float(tp) if is_num(tp) else TRUE_PEAK_DEFAULT
 
 
 def transform_of(clip):

@@ -75,7 +75,7 @@ function globalLines(): string[] {
 const firstSentence = (s: string) => s.replace(/\s+/g, " ").trim();
 const SWITCHES = "Switches turn off with --no-<name>; flags may come in any order, before or after arguments.";
 
-/** a field table: `  audio_levels {lufs, peak_db, mean_db}   the mix's measured loudness, once ready` */
+/** a field table: `  audio_levels {lufs, peak_db, mean_db, true_peak_db}   the mix's measured loudness, once ready` */
 function fieldRows(fields: readonly OutputField[]): string[] {
   // long labels ("progress {step, …}") don't widen the column; their text follows after two spaces
   const w = Math.max(...fields.map((f) => outputFieldLabel(f).length).filter((n) => n <= 40), 8) + 2;
@@ -85,7 +85,7 @@ function fieldRows(fields: readonly OutputField[]): string[] {
 /** a key the CLI adds to an answer (`file`) */
 const cliField = (name: string, help: string): OutputField => ({ name, keys: [], list: false, help });
 
-/** `{id, cut_id, …, audio_levels {lufs, peak_db, mean_db}, …}` */
+/** `{id, cut_id, …, audio_levels {lufs, peak_db, mean_db, true_peak_db}, …}` */
 const compactFields = (fields: readonly OutputField[]): string => `{${fields.map(outputFieldLabel).join(", ")}}`;
 
 /** the render object's fields, from the registry (RenderOut, as render_get answers it) */
@@ -97,7 +97,7 @@ function renderFields(): OutputField[] {
 /**
  * Lines under `--json prints …` that spell out an answer's object, generated from the output
  * schema so they never drift: the render's fields (status, range, duration_frames, size,
- * audio_levels {lufs, peak_db, mean_db}, watch_url, …) on every render command.
+ * audio_levels {lufs, peak_db, mean_db, true_peak_db}, watch_url, …) on every render command.
  */
 function jsonDetail(e: Entry): string[] {
   switch (e.cap.name) {
@@ -116,7 +116,7 @@ function jsonDetail(e: Entry): string[] {
     case "render_download":
       return [
         ...fieldRows([...outputFields(e.cap), cliField("file", "where it was saved (not with --url-only)")]),
-        `The render itself (status, duration_frames, size, audio_levels {lufs, peak_db, mean_db}): \`ocl render show RENDER --json\` prints {render: ${compactFields(renderFields())}}.`,
+        `The render itself (status, duration_frames, size, audio_levels {lufs, peak_db, mean_db, true_peak_db}): \`ocl render show RENDER --json\` prints {render: ${compactFields(renderFields())}}.`,
       ];
     default:
       return [];

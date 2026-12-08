@@ -188,7 +188,7 @@ class CliRender(unittest.TestCase):
                                  "--preset", preset)
             self.assertEqual(rc, 0, (err, lines[-1]))
             self.assertEqual((lines[-1]["frames"], lines[-1]["range"]), (25, [60, 85]))
-            self.assertEqual(set(lines[-1]["audio_levels"]), {"lufs", "peak_db", "mean_db"})  # the mix, measured
+            self.assertEqual(set(lines[-1]["audio_levels"]), {"lufs", "peak_db", "mean_db", "true_peak_db"})  # the mix, measured
             fr = S.frames(out)
             for n in (0, 20, 22, 24):  # timeline 60, 80, 82, 84
                 self.assertTrue(near(px(fr, n), EXPECT[60 + n]), (preset, n, px(fr, n)))
@@ -354,6 +354,7 @@ class CliTools(unittest.TestCase):
         self.assertTrue(t["has_audio"])
         self.assertAlmostEqual(lv["peak_db"], -18.1, delta=0.5)  # lavfi's sine: amplitude 1/8
         self.assertAlmostEqual(lv["mean_db"], -21.1, delta=0.5)
+        self.assertAlmostEqual(lv["true_peak_db"], lv["peak_db"], delta=0.5)  # a sine: true peak ~ sample peak
         self.assertTrue(-30 < lv["lufs"] < -15, lv)
         rc, (s,), _ = cli("levels", self.src["still"])
         self.assertEqual((rc, s), (0, {"audio_levels": None, "has_audio": False}))

@@ -37,7 +37,7 @@ import {
 } from "../../shared/capabilities/resolve";
 import { parseTime, timeLabel } from "../../shared/capabilities/time";
 import { changeReport, type Change } from "../../shared/model/changes";
-import { gainDbToVolume, volumeForTarget, volumeToGainDb } from "../../shared/model/loudness";
+import { gainDbToVolume, loudnessLabel, sequenceLoudness, TRUE_PEAK_DEFAULT, volumeForTarget, volumeToGainDb } from "../../shared/model/loudness";
 import { clampTransform, IDENTITY_TRANSFORM, layerSize, presetTransform, titleLayout, type PositionPreset } from "../../shared/model/transform";
 import { clipById, contentEnd, normalizeDoc, sceneAt, sceneOrder, trackClips } from "../../shared/model/doc";
 import {
@@ -1664,12 +1664,29 @@ const HANDLERS: { [K in OpName]: Handler<K> } = {
       patch.background = op.background;
       said.push(`background ${op.background}`);
     }
-    if (!said.length) return { next: doc, summary: "left the sequence settings as they were" };
+    // cut-lite (0.4.1): the master loudness target, `doc.loudness` (null / absent: off)
+    const cur = sequenceLoudness(doc);
+    let loud: string | null = null;
+    if (op.loudness_lufs === null) {
+      if (op.true_peak_db !== undefined) throw new OpFail("true_peak_db goes with a loudness target: give loudness_lufs too, or leave true_peak_db out to turn mastering off.");
+      if (doc.loudness !== undefined) {
+        patch.loudness = undefined;
+        loud = "turned the master loudness target off (the mix is exported as it is)";
+      }
+    } else if (op.loudness_lufs !== undefined || op.true_peak_db !== undefined) {
+      if (op.loudness_lufs === undefined && !cur) throw new OpFail(`true_peak_db is the ceiling of a loudness target: give loudness_lufs too (e.g. {"op": "set_sequence", "loudness_lufs": -14, "true_peak_db": ${op.true_peak_db}}).`);
+      const want = { lufs: op.loudness_lufs ?? cur!.lufs, true_peak_db: op.true_peak_db ?? cur?.true_peak_db ?? TRUE_PEAK_DEFAULT };
+      if (!cur || cur.lufs !== want.lufs || cur.true_peak_db !== want.true_peak_db) {
+        patch.loudness = want;
+        loud = `set the master loudness to ${loudnessLabel({ loudness: want })} (every export masters its mix to it)`;
+      }
+    }
+    if (!said.length && !loud) return { next: doc, summary: "left the sequence settings as they were" };
     const { next } = apply(doc, setDocProps(doc, patch), "Couldn't change the sequence settings.");
     // item 14: clips the new shape letterboxes (fit contain) that filled the frame before
     const boxed = next.clips.filter((c) => letterboxed(next, c, ctx.media) && !letterboxed(doc, c, ctx.media));
     const box = boxed.length ? ` (${plural(boxed.length, "clip")} ${boxed.length === 1 ? "is" : "are"} letterboxed now (fit contain): ${idList(boxed, ctx.media, 4)}; set_clip ${LETTERBOX_FIX})` : "";
-    return { next, summary: `set the sequence to ${said.join(", ")}${box}` };
+    return { next, summary: joinPhrases([...(said.length ? [`set the sequence to ${said.join(", ")}${box}`] : []), ...(loud ? [loud] : [])]) };
   },
 };
 
