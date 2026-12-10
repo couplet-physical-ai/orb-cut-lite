@@ -31,7 +31,7 @@
 # Publishing (needs `gh` signed in with write access, and the feed token
 # $FORCA_FEED_UPLOAD_TOKEN or ~/.config/exowatt/forca-feed-upload-token, mode 0600):
 #   1. GitHub: the zip and its .sha256 are attached to the existing vX.Y.Z release of
-#      Exowatt-Labs/orb-cut-lite (made by the tag pipeline; this script never creates releases or
+#      couplet-physical-ai/orb-cut-lite (made by the tag pipeline; this script never creates releases or
 #      tags). Same bytes already there: left alone.
 #   2. Release feed: product orb-cut-lite-app, release X.Y.Z-g<tag commit 12>, status lkg. A feed
 #      release is immutable per product and source target, and the tag pipeline already finalized
@@ -45,7 +45,7 @@
 # tag's commit. No Docker, no GitHub Actions.
 set -euo pipefail
 
-REPO=Exowatt-Labs/orb-cut-lite
+REPO=couplet-physical-ai/orb-cut-lite
 TAP_REPO=Exowatt-PhysicalAI/homebrew-orb
 PRODUCT=orb-cut-lite-app
 FEED=${OCL_FEED_BASE_URL:-https://forca.apps.exowatt.com}

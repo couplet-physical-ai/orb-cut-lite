@@ -4,7 +4,7 @@
 INHERIT: !ENV EXOWATT_MKDOCS_BASE
 
 site_name: "Orb Cut Lite"
-repo_url: https://github.com/Exowatt-Labs/orb-cut-lite
+repo_url: https://github.com/couplet-physical-ai/orb-cut-lite
 
 nav:
   - Home: index.md

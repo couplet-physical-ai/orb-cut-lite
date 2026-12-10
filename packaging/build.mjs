@@ -147,7 +147,7 @@ const out = {
   bin: { ocl: "cli/ocl.mjs", "orb-cut-lite": "cli/ocl.mjs" },
   gitHead: commit,
   homepage: "https://orb-cut-lite.apps.exowatt.com",
-  repository: "github:Exowatt-Labs/orb-cut-lite",
+  repository: "github:couplet-physical-ai/orb-cut-lite",
 };
 writeFileSync(join(stage, "package.json"), `${JSON.stringify(out, null, 2)}\n`);
 

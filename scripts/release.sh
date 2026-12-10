@@ -20,7 +20,7 @@
 # (the formula for this tarball).
 #
 # Publishing (needs `gh` signed in with write access; GH_TOKEN works):
-#   1. GitHub release vX.Y.Z of Exowatt-Labs/orb-cut-lite with the tarball, its .sha256 and
+#   1. GitHub release vX.Y.Z of couplet-physical-ai/orb-cut-lite with the tarball, its .sha256 and
 #      install.sh. A release that already has the tarball is left alone (the formula's sha256 must
 #      keep matching it) unless --clobber; an existing release without it gets the files uploaded.
 #      Laptop runs need a clean tree whose HEAD is on origin/main (the tag is created there).
@@ -34,7 +34,7 @@
 # on a pushed vX.Y.Z tag. No Docker, no GitHub Actions.
 set -euo pipefail
 
-REPO=Exowatt-Labs/orb-cut-lite
+REPO=couplet-physical-ai/orb-cut-lite
 TAP_REPO=Exowatt-PhysicalAI/homebrew-orb
 FEED=${OCL_FEED_BASE_URL:-https://forca.apps.exowatt.com}
 FEED=${FEED%/}

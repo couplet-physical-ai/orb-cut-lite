@@ -184,3 +184,7 @@ To re-sync: extract the new upstream (`cd ~/exowatt/orb && git archive <sha> app
 orb/cut | tar -x -C /tmp/orbsrc`), copy the files over, re-apply the local changes listed in the
 two VENDORED.md files, update the pinned sha there, and run the full test suite including
 `npm run test:renderer`.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The vendored Orb pieces come from [couplet-physical-ai/orb](https://github.com/couplet-physical-ai/orb) (Apache-2.0).

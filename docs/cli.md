@@ -124,4 +124,4 @@ ocl serve             # http://127.0.0.1:8790
 
 The CLI talks to it without a key: `ocl --url http://127.0.0.1:8790 ls`. Details (database,
 data folder, `--lan`, the agent's model settings) are in the
-[CLI README](https://github.com/Exowatt-Labs/orb-cut-lite/blob/main/cli/README.md).
+[CLI README](https://github.com/couplet-physical-ai/orb-cut-lite/blob/main/cli/README.md).

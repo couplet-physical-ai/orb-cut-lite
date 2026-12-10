@@ -52,7 +52,7 @@ a clean tree whose HEAD is on `origin/main`; it creates the tag on GitHub).
 
 Publishing does, in order:
 
-1. **GitHub release** `vX.Y.Z` of `Exowatt-Labs/orb-cut-lite` with the tarball, its `.sha256` and
+1. **GitHub release** `vX.Y.Z` of `couplet-physical-ai/orb-cut-lite` with the tarball, its `.sha256` and
    `orb-cut-lite-install.sh`. A release that already has the tarball keeps it (the formula's
    sha256 must keep matching what is downloadable), unless `--clobber`.
 2. **Release feed** (when an upload token is available): product `orb-cut-lite`, release
@@ -142,14 +142,14 @@ brew uninstall orb-cut-lite && brew untap ocltest/local && brew untrust --tap $t
 
 1. **Put the repo on Roadrunner**: make the bot an admin; the outage watcher onboards it within a
    minute (`gh rr status` then works):
-   `gh api -X PUT repos/Exowatt-Labs/orb-cut-lite/collaborators/exowatt-woodpecker-bot -f permission=admin`
+   `gh api -X PUT repos/couplet-physical-ai/orb-cut-lite/collaborators/exowatt-woodpecker-bot -f permission=admin`
 2. **`github_release_token`** (repo secret, tag events only): the bot's GitHub token. It creates the
    release here and commits the formula to the tap (the `woodpecker-bot` team already has push on
    `Exowatt-PhysicalAI/homebrew-orb`). The token is never printed:
 
    ```sh
    WP=https://ci.dev.exowatt.com/api; AUTH="Authorization: Bearer $(cat ~/.config/exowatt/ci/woodpecker-api-token)"
-   id=$(curl -fsS -H "$AUTH" "$WP/repos/lookup/Exowatt-Labs/orb-cut-lite" | jq .id)
+   id=$(curl -fsS -H "$AUTH" "$WP/repos/lookup/couplet-physical-ai/orb-cut-lite" | jq .id)
    jq -n --rawfile v ~/.config/exowatt/ci/woodpecker-bot-github-token \
      '{name: "github_release_token", value: ($v | rtrimstr("\n")), events: ["tag"]}' |
      curl -fsS -X POST -H "$AUTH" -H 'Content-Type: application/json' -d @- "$WP/repos/$id/secrets" >/dev/null

@@ -29,11 +29,11 @@ done
 [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "render-formula: sha256 must be 64 hex characters" >&2; exit 2; }
 
 if [ -z "$url" ]; then
-  header='# Why the require: the tarball is an asset of the PRIVATE Exowatt-Labs/orb-cut-lite GitHub
+  header='# Why the require: the tarball is an asset of the PRIVATE couplet-physical-ai/orb-cut-lite GitHub
 # release, so its download needs the tap'"'"'s vendored GitHub API strategy (HOMEBREW_GITHUB_API_TOKEN).
 require_relative "../lib/private_strategy"
 '
-  url_stanza="  url \"https://github.com/Exowatt-Labs/orb-cut-lite/releases/download/v$version/orb-cut-lite-$version.tar.gz\",
+  url_stanza="  url \"https://github.com/couplet-physical-ai/orb-cut-lite/releases/download/v$version/orb-cut-lite-$version.tar.gz\",
       using: GitHubPrivateRepositoryReleaseDownloadStrategy"
 else
   header=''
@@ -41,7 +41,7 @@ else
 fi
 
 cat <<EOF
-# Rendered by packaging/render-formula.sh in Exowatt-Labs/orb-cut-lite (scripts/release.sh): do not hand-edit.
+# Rendered by packaging/render-formula.sh in couplet-physical-ai/orb-cut-lite (scripts/release.sh): do not hand-edit.
 # Orb Cut Lite ships one platform-neutral tarball (bundled JavaScript + the Python renderer), so
 # this is a formula, not a cask: Homebrew supplies Node, ffmpeg and Python, and the wrappers pin
 # the renderer to them.
@@ -56,7 +56,7 @@ ${url_stanza}
   # No livecheck polling: the release is private and scripts/release.sh re-renders this file for
   # every version. The explicit skip keeps \`brew audit --strict\` from guessing a GitHub livecheck.
   livecheck do
-    skip "versions come from the private Exowatt-Labs/orb-cut-lite releases"
+    skip "versions come from the private couplet-physical-ai/orb-cut-lite releases"
   end
 
   # Why node and not node@22: node@22 is deprecated in Homebrew; the bundles need Node >= 22.12.

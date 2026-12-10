@@ -7,7 +7,7 @@ timeline, with no simulation behind it.
 
 - App: <https://orb-cut-lite.apps.exowatt.com> (Exowatt SSO: anyone at Exowatt can sign in), or
   [Orb Cut Lite for Mac](desktop.md) (`brew install --cask orb-cut-lite-app`)
-- Repo: [Exowatt-Labs/orb-cut-lite](https://github.com/Exowatt-Labs/orb-cut-lite)
+- Repo: [couplet-physical-ai/orb-cut-lite](https://github.com/couplet-physical-ai/orb-cut-lite)
 - Docs: <https://orb-cut-lite.docs.exowatt.com>
 
 ## Drive it from your agent
@@ -105,7 +105,7 @@ ocl ls
 
 The commands are in [The command line](cli.md) and the [CLI reference](reference/cli.md);
 `ocl serve` (native PostgreSQL, never Docker) and the files it writes are in the
-[CLI README](https://github.com/Exowatt-Labs/orb-cut-lite/blob/main/cli/README.md).
+[CLI README](https://github.com/couplet-physical-ai/orb-cut-lite/blob/main/cli/README.md).
 
 ## Relation to Orb Studio
 

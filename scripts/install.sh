@@ -20,7 +20,7 @@
 # or set OCL_SHA256), OCL_FEED (https://forca.apps.exowatt.com), OCL_TAP / OCL_TAP_URL (another tap).
 set -eu
 
-REPO=Exowatt-Labs/orb-cut-lite
+REPO=couplet-physical-ai/orb-cut-lite
 TAP=${OCL_TAP:-exowatt-physicalai/orb}
 TAP_URL=${OCL_TAP_URL:-https://github.com/Exowatt-PhysicalAI/homebrew-orb.git}
 FEED=${OCL_FEED:-https://forca.apps.exowatt.com}

@@ -35,7 +35,7 @@ else
 fi
 
 cat <<EOF
-# Rendered by packaging/render-cask.sh in Exowatt-Labs/orb-cut-lite (scripts/release-mac.sh): do not hand-edit.
+# Rendered by packaging/render-cask.sh in couplet-physical-ai/orb-cut-lite (scripts/release-mac.sh): do not hand-edit.
 # Why a plain url: the archive lives on forca.apps.exowatt.com, the internal release feed, which is
 # internal-network-only DNS and deliberately not behind SSO, so Homebrew's stock curl fetch works
 # (no vendored download strategy, no GitHub token). Why the immutable release URL and not
